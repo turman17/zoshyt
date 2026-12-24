@@ -116,9 +116,25 @@ def test_the_pane_where_the_selection_moved_last_counts(path: Path) -> None:
 
 def test_a_pane_that_just_opened_does_not_hide_the_selection_of_another(path: Path) -> None:
     first = selection.Publisher(path)
+    first.set("z")
     first.set("a")
     second = selection.Publisher(path)
     assert selection.read(path) == "a"
+    second.set("b")  # the cell it starts with; nobody moved there
+    assert selection.read(path) == "a"
+    second.set("c")
+    assert selection.read(path) == "c"
+    first.close()
+    second.close()
+
+
+def test_a_first_cell_in_an_empty_notebook_is_not_a_move(path: Path) -> None:
+    first, second = selection.Publisher(path), selection.Publisher(path)
+    first.set("a")
+    first.set("b")
+    second.set(None)
+    second.set("z")
+    assert selection.read(path) == "b"
     first.close()
     second.close()
 
@@ -145,6 +161,7 @@ def test_a_pane_that_starts_during_a_clean_up_keeps_its_file(
     pane = selection.Publisher(path)
     [other] = others
     other.set("other")
+    pane.set("first")
     pane.set("mine")
     assert selection.read(path) == "mine"
     pane.close()

@@ -4,6 +4,7 @@ import pty
 import re
 import struct
 import threading
+import time
 import tty
 import zlib
 from collections.abc import Iterator
@@ -269,7 +270,9 @@ def test_detects_the_background_colour(
 ) -> None:
     outer, inner = terminal
     thread = answer(outer, *parts)
+    start = time.monotonic()
     assert detect_background(inner, inner, timeout=5) == expected
+    assert time.monotonic() - start < 2.5  # the reply ends the wait, not the timeout
     thread.join(5)
 
 

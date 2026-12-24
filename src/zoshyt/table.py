@@ -8,8 +8,16 @@ _TAGS = frozenset(
     "a b br caption col colgroup div em i p span strong style".split()
     + "table tbody td tfoot th thead tr".split()
 )
-# Untrusted HTML can ask for billions of columns.
+# These start a new line, and so does the text after them.
+_BREAKS = frozenset({"br", "div", "p"})
+# Untrusted HTML can ask for billions of columns, or for millions of cells with one wide row.
 _MAX_COLUMNS = 200
+_MAX_CELLS = 100_000
+# Pieces of text and line breaks; a table within the limits above needs far fewer.
+_MAX_PIECES = 400_000
+# With more text beside it, the table is only a part of the output.
+_MAX_BESIDE_LINES = 10
+_MAX_BESIDE_LENGTH = 2000
 
 
 class Table(NamedTuple):
@@ -18,22 +26,40 @@ class Table(NamedTuple):
     caption: str
     head: list[list[str]]
     body: list[list[str]]
+    above: tuple[str, ...] = ()  # lines of text before the table
+    below: tuple[str, ...] = ()  # and after it, such as the size of a shortened pandas table
 
 
 def parse_table(html: str) -> Table | None:
-    """Return the table if the HTML is one table and nothing else worth showing."""
+    """Return the table if the HTML is one table, and at most a little text beside it.
+
+    Never raises: HTML that cannot be read, or is too large, counts as no table.
+    """
     if "<table" not in html:
         return None
     parser = _Parser()
-    parser.feed(html)
-    parser.close()
-    rows = [*parser.head, *parser.body]
-    width = max(map(len, rows), default=0)
-    if parser.other or parser.tables != 1 or not width:
+    try:
+        parser.feed(html)
+        parser.close()
+    except Exception:
+        # Not only _NotATable: HTMLParser itself fails on some input, such as "<![note]".
         return None
-    for row in rows:
-        row += [""] * (width - len(row))
-    return Table(parser.caption, _join_index_names(parser.head), parser.body)
+    if parser.tables != 1 or not parser.width:
+        return None
+    above, below = _lines(parser.above), _lines(parser.below)
+    beside = [*above, *below]
+    if len(beside) > _MAX_BESIDE_LINES or sum(map(len, beside)) > _MAX_BESIDE_LENGTH:
+        return None
+    head, body = (
+        [["".join(cell) for cell in row] + [""] * (parser.width - len(row)) for row in rows]
+        for rows in (parser.head, parser.body)
+    )
+    return Table("".join(parser.caption), _join_index_names(head), body, above, below)
+
+
+def _lines(pieces: list[str]) -> tuple[str, ...]:
+    lines = (" ".join(line.split()) for line in "".join(pieces).split("\n"))
+    return tuple(line for line in lines if line)
 
 
 def _join_index_names(head: list[list[str]]) -> list[list[str]]:
@@ -46,71 +72,106 @@ def _join_index_names(head: list[list[str]]) -> list[list[str]]:
     return [*head[:-2], [a if a.strip() else b for a, b in zip(above, last, strict=True)]]
 
 
+class _NotATable(Exception):
+    """The HTML has something that a table of text cannot show. Ends the parsing early."""
+
+
 class _Parser(HTMLParser):
+    """Collects texts as lists of pieces: there can be a million, too many to add one by one."""
+
     def __init__(self) -> None:
         super().__init__()
-        self.head: list[list[str]] = []
-        self.body: list[list[str]] = []
-        self.caption = ""
+        self.head: list[list[list[str]]] = []
+        self.body: list[list[list[str]]] = []
+        self.caption: list[str] = []
+        self.above: list[str] = []
+        self.below: list[str] = []
         self.tables = 0
-        self.other = False
+        self.width = 0  # of the widest row
+        self._pieces = 0
         self._in_head = False
-        self._in_caption = False
-        self._row: list[str] | None = None
-        self._in_cell = False
-        self._columns = 1  # how many the open cell spans
+        self._in_style = False
+        self._row: list[list[str]] | None = None
+        self._beside = self.above
+        self._text = self._beside  # where text goes: a cell, the caption or beside the table
         self._spans: dict[int, int] = {}  # column: rows still covered by a cell further up
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        self.other |= tag not in _TAGS
+        if tag not in _TAGS:
+            raise _NotATable
         if tag == "table":
             self.tables += 1
+            if self.tables > 1:
+                raise _NotATable
         elif tag == "thead":
             self._in_head = True
         elif tag == "tbody":
             self._in_head = False
         elif tag == "caption":
-            self._in_caption = True
+            self._text = self.caption
+        elif tag == "style":
+            self._in_style = True
         elif tag == "tr":
             self._row = []
+            self._text = self._beside
             (self.head if self._in_head else self.body).append(self._row)
+            self._check_size()
         elif tag in ("td", "th") and self._row is not None:
-            self._skip_covered(self._row)
-            self._in_cell = len(self._row) < _MAX_COLUMNS
-            if self._in_cell:
-                spans = dict(attrs)
-                start = len(self._row)
-                columns = min(_span(spans.get("colspan")), _MAX_COLUMNS - start)
-                self._row += [""] * columns
-                self._columns = columns
-                if (rows := _span(spans.get("rowspan"))) > 1:
-                    self._spans |= dict.fromkeys(range(start, start + columns), rows - 1)
-        elif tag == "br":
-            self.handle_data(" ")
+            self._add_cell(self._row, dict(attrs))
+        elif tag in _BREAKS:
+            self._add("\n")
 
     def handle_endtag(self, tag: str) -> None:
-        if tag in ("td", "th"):
-            self._in_cell = False
+        if tag in ("td", "th", "caption"):
+            self._text = self._beside
         elif tag == "tr" and self._row is not None:
             self._skip_covered(self._row)
             self._row = None
+            self._text = self._beside
         elif tag == "thead":
             self._in_head = False
-        elif tag == "caption":
-            self._in_caption = False
+        elif tag == "table":
+            self._row = None
+            self._text = self._beside = self.below
+        elif tag == "style":
+            self._in_style = False
+        elif tag in _BREAKS:
+            self._add("\n")
 
     def handle_data(self, data: str) -> None:
-        if self._in_caption:
-            self.caption += data
-        elif self._in_cell and self._row:
-            self._row[-self._columns] += data
+        if not self._in_style:
+            # In HTML the end of a line is only a space; "\n" stands for a real break.
+            self._add(data.replace("\n", " "))
 
-    def _skip_covered(self, row: list[str]) -> None:
+    def _add(self, piece: str) -> None:
+        self._text.append(piece)
+        self._pieces += 1
+        if self._pieces > _MAX_PIECES:
+            raise _NotATable
+
+    def _add_cell(self, row: list[list[str]], attrs: dict[str, str | None]) -> None:
+        self._skip_covered(row)
+        start = len(row)
+        if start >= _MAX_COLUMNS:
+            raise _NotATable
+        columns = min(_span(attrs.get("colspan")), _MAX_COLUMNS - start)
+        self._text = []
+        row += [self._text, *([] for _ in range(columns - 1))]
+        if (rows := _span(attrs.get("rowspan"))) > 1:
+            self._spans |= dict.fromkeys(range(start, start + columns), rows - 1)
+        self.width = max(self.width, len(row))
+        self._check_size()
+
+    def _check_size(self) -> None:
+        if (len(self.head) + len(self.body)) * self.width > _MAX_CELLS:
+            raise _NotATable
+
+    def _skip_covered(self, row: list[list[str]]) -> None:
         """Leave the places empty that a cell of an earlier row covers."""
         while (left := self._spans.pop(len(row), 0)) > 0:
             if left > 1:
                 self._spans[len(row)] = left - 1
-            row.append("")
+            row.append([])
 
 
 def _span(value: str | None) -> int:

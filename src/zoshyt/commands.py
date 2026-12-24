@@ -173,11 +173,11 @@ def _table(data: NotebookNode) -> str | None:
         return None
     rows = [[_one_line(text) for text in row] for row in [*table.head, *table.body]]
     widths = [max(map(_width, column)) for column in zip(*rows, strict=True)]
-    lines = [_one_line(table.caption)] if table.caption.strip() else []
+    lines = [_one_line(text) for text in [*table.above, table.caption] if text.strip()]
     for row in rows:
         cells = (c + " " * (size - _width(c)) for c, size in zip(row, widths, strict=True))
         lines.append("  ".join(cells).rstrip())
-    return "\n".join(lines)
+    return "\n".join([*lines, *map(_one_line, table.below)])
 
 
 def _one_line(text: str) -> str:
@@ -186,6 +186,8 @@ def _one_line(text: str) -> str:
 
 def _width(text: str) -> int:
     """How many terminal columns a text takes; rich knows better, but takes long to load."""
+    if text.isascii():
+        return len(text)
     return sum(
         0 if unicodedata.combining(c) else 2 if unicodedata.east_asian_width(c) in "WF" else 1
         for c in text

@@ -58,7 +58,7 @@ _SHADE = 0.06
 # How long quitting may wait for a kernel that is just being launched.
 _QUIT_SECONDS = 1.0
 _HINTS = "q quit  j/k cell  r run  i interrupt  ⏎ fold  c code  z open  ↑↓ scroll  g/G ends"
-_SHEET_HINTS = "z close  ↑↓←→ scroll  g/G ends"
+_SHEET_HINTS = "↑↓←→ scroll  g/G ends"
 _PLOT_HINTS = "any key closes"
 
 _SELECTED = Style(color="cyan", bold=True)
@@ -171,7 +171,7 @@ class Sheet(NamedTuple):
         parts = [f"{name} {min(shown.row + 1, total)}–{end}/{total}"]
         if width > columns:
             parts.append(f"columns {shown.column + 1}–{shown.column + columns}/{width}")
-        return [*parts, "old output"] if self.old else parts
+        return ["old output", *parts] if self.old else parts
 
 
 class Job:
@@ -739,8 +739,8 @@ class View:
         news = [self._run_state(), ended, self._message, self._note]
         place, hints = [name.plain, f"cell {number}/{len(self._ids)}"], _HINTS
         if self._sheet:
-            # Without the file's name, so that a narrow pane has room for the keys.
-            place = [place[1], *self._sheet.place(self._columns, self._pane_rows)]
+            # How to leave comes first, and no file name: a pane beside an agent is narrow.
+            place = ["z close", place[1], *self._sheet.place(self._columns, self._pane_rows)]
             hints = _SHEET_HINTS
         elif self._zoom:
             hints = _PLOT_HINTS

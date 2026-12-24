@@ -803,7 +803,11 @@ def test_the_status_line_of_an_opened_output_says_where_and_how(path: Path) -> N
     assert "rows 2–9/100" in status
     assert "columns 1–80/99" in status
     assert "z close" in status
+    assert "scroll" in status
     assert "r run" not in status
+    view.resize(40, 11, CELL)
+    assert "z close" in _text(view)[-1]
+    assert "rows 2–9/100" in _text(view)[-1]
 
 
 def test_a_tall_head_leaves_rows_of_the_body(path: Path) -> None:

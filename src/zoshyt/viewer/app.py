@@ -25,6 +25,7 @@ from types import FrameType
 from typing import NamedTuple
 
 from nbformat import NotebookNode
+from rich.cells import cell_len, split_text
 from rich.segment import Segment
 from rich.style import Style
 from rich.text import Text
@@ -33,17 +34,32 @@ from zoshyt import store
 from zoshyt.text import plain
 from zoshyt.viewer.kitty import Images, detect_background, detect_cell_size, png_size
 from zoshyt.viewer.layout import CellSize, Slice, fit_image, visible_slice
-from zoshyt.viewer.render import Page, Plot, Renderer, Row, to_ansi
+from zoshyt.viewer.render import (
+    Full,
+    Output,
+    Page,
+    Plot,
+    Renderer,
+    Row,
+    Table,
+    join_streams,
+    open_full,
+    to_ansi,
+)
 
 _POLL_SECONDS = 0.25
 # How long the rest of an escape sequence may take to arrive.
 _ESCAPE_SECONDS = 0.05
 _WHEEL_ROWS = 3
+# How far a key moves an opened table or text sideways.
+_SIDE_COLUMNS = 8
 # How far the background of code is from the terminal's: 0 is the same, 1 is white or black.
 _SHADE = 0.06
 # How long quitting may wait for a kernel that is just being launched.
 _QUIT_SECONDS = 1.0
-_HINTS = "q quit  j/k cell  r run  i interrupt  ⏎ fold  z zoom  ↑↓ scroll  g/G ends"
+_HINTS = "q quit  j/k cell  r run  i interrupt  ⏎ fold  c code  z open  ↑↓ scroll  g/G ends"
+_SHEET_HINTS = "↑↓←→ scroll  g/G ends"
+_PLOT_HINTS = "any key closes"
 
 _SELECTED = Style(color="cyan", bold=True)
 _REVERSE = Style(reverse=True)
@@ -76,6 +92,86 @@ class Zoom(NamedTuple):
     png: bytes
     number: int
     count: int
+
+
+class Sheet(NamedTuple):
+    """An opened table or text, and the first row and column of it in view.
+
+    The position is where the reader went, which can be past the end after the content got
+    shorter: a new run starts with a few lines, and the place is right again when it has more.
+    `within` gives the position to show.
+    """
+
+    output: Output
+    source: str  # of the cell, when the output was last there
+    full: Full
+    row: int = 0
+    column: int = 0
+    old: bool = False  # the notebook does not have the output now
+
+    def size(self, rows: int) -> tuple[int, int]:
+        """How many rows of the head and of the body a pane shows. The body gets half or more."""
+        body = len(self.full.body)
+        head = min(len(self.full.head), rows - min(body, max(1, rows // 2)))
+        return head, min(body, rows - head)
+
+    def within(self, columns: int, rows: int) -> "Sheet":
+        last_row = len(self.full.body) - self.size(rows)[1]
+        last_column = max(0, self.full.width - columns)
+        return self._replace(
+            row=min(max(0, self.row), last_row), column=min(max(0, self.column), last_column)
+        )
+
+    def scrolled(self, key: str, columns: int, rows: int) -> "Sheet":
+        """The sheet after a key; the same one if the key does not scroll."""
+        shown = self.within(columns, rows)
+        row, column = shown.row, shown.column
+        page = max(1, self.size(rows)[1] - 1)
+        match key:
+            case "up" | "k":
+                row -= 1
+            case "down" | "j":
+                row += 1
+            case "wheelup":
+                row -= _WHEEL_ROWS
+            case "wheeldown":
+                row += _WHEEL_ROWS
+            case "pageup":
+                row -= page
+            case "pagedown":
+                row += page
+            case "g":
+                row = 0
+            case "G":
+                row = len(self.full.body)
+            case "left" | "h":
+                column -= _SIDE_COLUMNS
+            case "right" | "l":
+                column += _SIDE_COLUMNS
+            case _:
+                return self
+        return self._replace(row=row, column=column).within(columns, rows)
+
+    def lines(self, columns: int, rows: int) -> list[Row]:
+        """The rows in view. If the head is too tall, its end is shown: the column names."""
+        shown = self.within(columns, rows)
+        head, body = self.size(rows)
+        top = self.full.head[len(self.full.head) - head :]
+        return [
+            _part(row, shown.column, columns)
+            for row in [*top, *self.full.body[shown.row : shown.row + body]]
+        ]
+
+    def place(self, columns: int, rows: int) -> list[str]:
+        """What is in view, for the status line."""
+        shown = self.within(columns, rows)
+        total, width = len(self.full.body), self.full.width
+        name = "rows" if isinstance(self.output.content, Table) else "lines"
+        end = shown.row + self.size(rows)[1]
+        parts = [f"{name} {min(shown.row + 1, total)}–{end}/{total}"]
+        if width > columns:
+            parts.append(f"columns {shown.column + 1}–{shown.column + columns}/{width}")
+        return ["old output", *parts] if self.old else parts
 
 
 class Job:
@@ -208,7 +304,7 @@ class Runner:
 
 
 class View:
-    """The state of the pane: position, selection, folding, zoom and the last good notebook.
+    """The state of the pane: position, selection, folding, opened output, last good notebook.
 
     `changed` is set when the pane must be drawn again; whoever draws it clears it.
     """
@@ -218,8 +314,10 @@ class View:
         self.changed = True
         self.scroll = 0
         self._selected = 0
-        self._folded: set[str] = set()
-        self._zoom: Zoom | None = None
+        self._hidden = False  # whether code cells are folded, except
+        self._toggled: set[str] = set()  # these, by id, which are the other way round
+        self._zoom: Zoom | None = None  # the opened output is a plot,
+        self._sheet: Sheet | None = None  # or a table or text; never both
         self._note = ""  # about the file; stays until the file is good again
         self._message = ""  # about the last key; the next key clears it
         self._ended: Report | None = None  # the last run; the next key clears it
@@ -228,7 +326,7 @@ class View:
         self._stamp: tuple[int, int, int] | None = None
         self._nb: NotebookNode | None = None
         self._ids: list[str] = []
-        self._page = Page([], [], [])
+        self._page = Page([], [], [], [])
         self._renderer = Renderer()
         self._columns, self._lines, self.cell = 80, 24, None
         self.shade: str | None = None  # the background of code; set before the first resize
@@ -236,6 +334,11 @@ class View:
     @property
     def _pane_rows(self) -> int:
         return max(1, self._lines - 1)
+
+    @property
+    def opened(self) -> bool:
+        """Whether an output fills the pane."""
+        return self._zoom is not None or self._sheet is not None
 
     def close(self) -> None:
         """Abandon the runs; the process must end after this."""
@@ -292,6 +395,13 @@ class View:
         self._message, self._ended = "", None
         if self._zoom:
             self._zoom = None  # any key closes the zoomed plot
+        elif self._sheet:
+            if key in ("z", "esc", "q"):
+                self._sheet = None
+            else:
+                self._sheet = self._sheet.scrolled(key, self._columns, self._pane_rows)
+        elif key == "c":
+            self._hide_code()  # also before there are cells
         elif self._ids:
             self._act(key)
         self.changed |= self._state() != before
@@ -299,18 +409,14 @@ class View:
     def click(self, row: int, column: int) -> None:
         """Handle a left click on this terminal line and column."""
         before = self._state()
-        if self._zoom:
-            self._zoom = None
+        if self.opened:
+            self._zoom = self._sheet = None
         elif (index := self._cell_at(row)) is not None:
             self._message, self._ended = "", None
             self._selected = index  # it is in view already, so the view does not move
-            page_row = self.scroll + row
-            plots = self._cell_plots(index)
-            for number, plot in enumerate(plots):
-                rows = range(plot.row, plot.row + plot.size.rows)
-                columns = range(plot.column, plot.column + plot.size.columns)
-                if page_row in rows and column in columns:
-                    self._zoom = Zoom(self._ids[index], plot.png, number, len(plots))
+            for output in self._page.outputs:
+                if self.scroll + row in output.rows and column in output.columns:
+                    self._open(output)
             if column < self._number_width():
                 self._fold()
         self.changed |= self._state() != before
@@ -320,9 +426,11 @@ class View:
             self.scroll,
             self._selected,
             self._zoom,
+            self._sheet,
             self._message,
             self._ended,
-            len(self._folded),
+            self._hidden,
+            len(self._toggled),
             len(self._runs),
         )
 
@@ -354,7 +462,7 @@ class View:
             case "enter":
                 self._fold()
             case "z":
-                self._zoom_in()
+                self._open_first()
             case "r":
                 self._run()
             case "i":
@@ -415,8 +523,13 @@ class View:
     # Layout
 
     def _render(self, nb: NotebookNode) -> Page:
+        folded = {
+            cell.id
+            for cell in nb.cells
+            if cell.cell_type == "code" and (cell.id in self._toggled) != self._hidden
+        }
         return self._renderer.render(
-            nb, self._columns, self._pane_rows, self.cell, self._folded, shade=self.shade
+            nb, self._columns, self._pane_rows, self.cell, folded, shade=self.shade
         )
 
     def _show(self, nb: NotebookNode, *, follow: bool) -> None:
@@ -433,6 +546,7 @@ class View:
             self._selected = min(self._selected, max(0, len(self._ids) - 1))
         self._scroll_to(self._max_scroll() if follow else self._same_place(old, old_ids))
         self._zoom = self._zoom and self._find_zoomed(self._zoom)
+        self._sheet = self._sheet and self._find_opened(self._sheet)
 
     def _same_place(self, old: Page, old_ids: list[str]) -> int:
         """Return the scroll position that keeps the content of page `old` where it was."""
@@ -458,10 +572,21 @@ class View:
     def _fold(self) -> None:
         if self._nb is None or self._nb.cells[self._selected].cell_type != "code":
             return
-        self._folded ^= {self._ids[self._selected]}
+        self._toggled ^= {self._ids[self._selected]}
         self._page = self._render(self._nb)
         # The cell's start stays in place, or comes into view if it was above the pane.
         self._scroll_to(min(self.scroll, self._page.starts[self._selected]))
+
+    def _hide_code(self) -> None:
+        """Fold every code cell, or show all code again."""
+        self._hidden = not self._hidden
+        self._toggled.clear()
+        if self._nb is None or not self._ids:
+            return
+        line = self._page.starts[self._selected] - self.scroll
+        self._page = self._render(self._nb)
+        # The selected cell's start stays on its line, or comes into view if it was above.
+        self._scroll_to(self._page.starts[self._selected] - max(0, line))
 
     # Running
 
@@ -489,7 +614,7 @@ class View:
         waiting = f", {len(self._runs) - 1} waiting" if len(self._runs) > 1 else ""
         return f"running {self._name(self._runs[0])}{waiting}"
 
-    # Plots
+    # Plots and opened outputs
 
     def _cell_plots(self, index: int) -> list[Plot]:
         start, end = self._extent(index)
@@ -499,16 +624,29 @@ class View:
         top = plot.row - self.scroll
         return visible_slice(png_size(plot.png), plot.size, top, self._pane_rows)
 
-    def _zoom_in(self) -> None:
-        """Zoom the selected cell's first plot in view, or its first plot."""
-        plots = self._cell_plots(self._selected)
+    def _open_first(self) -> None:
+        """Open the first output in view that can be opened."""
+        end = self.scroll + self._pane_rows
+        for output in self._page.outputs:
+            if output.openable and output.rows.start < end and output.rows.stop > self.scroll:
+                self._open(output)
+                return
+        self._message = "no plot or shortened output in view"
         if self.cell is None:
-            self._message = "this terminal cannot show images"
-        elif not plots:
-            self._message = "no plot in this cell"
+            self._message = "nothing to open, no images here"
+
+    def _open(self, output: Output) -> None:
+        """Fill the pane with this output, if it can be opened, and select its cell."""
+        if self._nb is None or not output.openable:
+            return
+        self._selected = self._ids.index(output.cell_id)
+        if isinstance(output.content, bytes):
+            plots = self._cell_plots(self._selected)
+            number = [plot.row for plot in plots].index(output.rows.start)
+            self._zoom = Zoom(output.cell_id, output.content, number, len(plots))
         else:
-            number = next((i for i, plot in enumerate(plots) if self._slice(plot)), 0)
-            self._zoom = Zoom(self._ids[self._selected], plots[number].png, number, len(plots))
+            source = self._nb.cells[self._selected].source
+            self._sheet = Sheet(output, source, open_full(output.content))
 
     def _find_zoomed(self, zoom: Zoom) -> Zoom | None:
         """Find the zoomed plot after a change, or the one that took its place."""
@@ -524,12 +662,36 @@ class View:
             return None  # any choice would be a guess
         return Zoom(zoom.cell_id, pngs[number], number, len(pngs))
 
+    def _find_opened(self, sheet: Sheet) -> Sheet | None:
+        """Find the opened table or text after a change, or the one that took its place.
+
+        A run first clears the outputs of its cell, so one that is missing stays open as it was.
+        """
+        old = sheet.output
+        if self._nb is None or old.cell_id not in self._ids:
+            return None
+        cell = self._nb.cells[self._ids.index(old.cell_id)]
+        outputs = [output for output in self._page.outputs if output.cell_id == old.cell_id]
+        if same := [output for output in outputs if output.content == old.content]:
+            output = min(same, key=lambda o: abs(o.number - old.number))
+            return sheet._replace(output=output, source=cell.source, old=False)
+        for output in outputs:
+            if output.number == old.number and not isinstance(output.content, bytes):
+                if type(output.content) is not type(old.content):
+                    return None
+                full = open_full(output.content)
+                return sheet._replace(output=output, source=cell.source, full=full, old=False)
+        replaced = old.number < len(join_streams(cell.get("outputs", [])))
+        return None if replaced or cell.source != sheet.source else sheet._replace(old=True)
+
     # What to draw
 
     def lines(self) -> list[str]:
         """The text of every terminal line, the status line last. Lines are not padded."""
         rows: list[Row] = []
-        if not self._zoom:
+        if self._sheet:
+            rows = self._sheet.lines(self._columns, self._pane_rows)
+        elif not self._zoom:
             rows = self._page.rows[self.scroll : self.scroll + self._pane_rows]
             if self._ids:
                 rows = self._mark(rows)
@@ -541,6 +703,8 @@ class View:
         """The plots in view, as `Images.frame` takes them."""
         if self._lines < 2:
             return []  # the status line has the only row
+        if self._sheet:
+            return []
         if self._zoom and self.cell is not None:
             png = self._zoom.png
             pixels, rows = png_size(png), self._pane_rows
@@ -573,12 +737,19 @@ class View:
         number = self._selected + 1 if self._ids else 0
         ended = self._name(self._ended.cell_id) + self._ended.text if self._ended else ""
         news = [self._run_state(), ended, self._message, self._note]
-        parts = [name.plain, f"cell {number}/{len(self._ids)}", *news]
+        place, hints = [name.plain, f"cell {number}/{len(self._ids)}"], _HINTS
+        if self._sheet:
+            # How to leave comes first, and no file name: a pane beside an agent is narrow.
+            place = ["z close", place[1], *self._sheet.place(self._columns, self._pane_rows)]
+            hints = _SHEET_HINTS
+        elif self._zoom:
+            hints = _PLOT_HINTS
+        parts = [*place, *news]
         text = Text(" " + " · ".join(_printable(part) for part in parts if part))
         if ended and text.cell_len > self._columns:
             # In a narrow pane, how the run ended matters more than where we are.
             text = Text(" " + " · ".join(_printable(part) for part in [ended, *news[:1]] if part))
-        text.append(f" · {_HINTS}")
+        text.append(f" · {hints}")
         text.truncate(self._columns, overflow="ellipsis", pad=True)
         return [Segment(text.plain, _REVERSE)]
 
@@ -591,6 +762,24 @@ def _same_rows(old: Page, old_start: int, new: Page, start: int, offset: int) ->
     after = new.rows[start : start + offset + 1]
     # The first row holds the cell number, which changes when the cell moves.
     return before[1:] == after[1:] and before[0][1:] == after[0][1:]
+
+
+def _part(row: Row, column: int, columns: int) -> Row:
+    """What a row shows from `column` on. Half of a wide character at an edge becomes a space."""
+    shown = []
+    at = 0  # the column of the row where the segment starts
+    for text, style, _ in row:
+        start, at = at - column, at + cell_len(text)
+        if at <= column or start >= columns:
+            continue
+        # `Segment.split_cells` would also cut joined emoji apart, which changes their width.
+        if start < 0:
+            _, text = split_text(text, -start)
+        room = columns - max(0, start)
+        if cell_len(text) > room:
+            text, _ = split_text(text, room)
+        shown.append(Segment(text, style))
+    return shown
 
 
 def _printable(text: str) -> str:
@@ -629,6 +818,10 @@ class Keys:
         b"\x1b[B": "down",
         b"\x1bOA": "up",
         b"\x1bOB": "down",
+        b"\x1b[C": "right",
+        b"\x1b[D": "left",
+        b"\x1bOC": "right",
+        b"\x1bOD": "left",
         b"\x1b[5~": "pageup",
         b"\x1b[6~": "pagedown",
         b"\r": "enter",
@@ -752,7 +945,7 @@ def _loop(
             events = keys.flush()
         # All events of one read share the next frame, so fast scrolling does not lag.
         for event in events:
-            if event == "q":
+            if event == "q" and not view.opened:
                 return 0
             if isinstance(event, Click):
                 view.click(*event)

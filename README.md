@@ -66,7 +66,8 @@ again, the last one stays and the status line says `old output`.
 ### Mouse
 
 The wheel scrolls and a click selects a cell. A click on a plot or a shortened table or text opens
-it, and the next click closes it. A click on a code cell's number folds the cell.
+it, and the next click closes it. The wheel also scrolls an opened table or text, sideways too. A
+click on a code cell's number folds the cell.
 
 ### Commands
 

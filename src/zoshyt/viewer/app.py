@@ -54,14 +54,17 @@ _ESCAPE_SECONDS = 0.05
 _WHEEL_ROWS = 3
 # How far a key moves an opened table or text sideways.
 _SIDE_COLUMNS = 8
+# One movement of a trackpad sends many sideways wheel steps.
+_WHEEL_COLUMNS = 3
 # How far the background of code is from the terminal's: 0 is the same, 1 is white or black.
 _SHADE = 0.06
 # How long quitting may wait for a kernel that is just being launched.
 _QUIT_SECONDS = 1.0
 # A narrow pane shows only the first ones.
 _HINTS = "z open  c code  j/k cell  q quit  r run  ⏎ fold  i interrupt  ↑↓ scroll  g/G ends"
+_SHEET_CLOSE = "z close"
 _SHEET_HINTS = "↑↓←→ scroll  g/G ends"
-_PLOT_HINTS = "any key closes"
+_PLOT_CLOSE = "any key closes"
 
 _SELECTED = Style(color="cyan", bold=True)
 _REVERSE = Style(reverse=True)
@@ -125,7 +128,10 @@ class Sheet(NamedTuple):
         )
 
     def scrolled(self, key: str, columns: int, rows: int) -> "Sheet":
-        """The sheet after a key; the same one if the key does not scroll."""
+        """The sheet after a key; the same one if the key does not scroll.
+
+        Only the way it moves is brought within the content; the other place may be past the end.
+        """
         shown = self.within(columns, rows)
         row, column = shown.row, shown.column
         page = max(1, self.size(rows)[1] - 1)
@@ -148,17 +154,29 @@ class Sheet(NamedTuple):
                 row = len(self.full.body)
             case "left" | "h":
                 column -= _SIDE_COLUMNS
+            case "wheelleft":
+                column -= _WHEEL_COLUMNS
+            case "wheelright":
+                column += _WHEEL_COLUMNS
             case "right" | "l":
                 column += _SIDE_COLUMNS
             case _:
                 return self
-        return self._replace(row=row, column=column).within(columns, rows)
+        moved = self._replace(row=row, column=column).within(columns, rows)
+        if key in ("left", "right", "h", "l", "wheelleft", "wheelright"):
+            return self._replace(column=moved.column)
+        return self._replace(row=moved.row)
 
     def lines(self, columns: int, rows: int) -> list[Row]:
-        """The rows in view. If the head is too tall, its end is shown: the column names."""
+        """The rows in view. A head that is too tall loses its rule, then rows from the top."""
         shown = self.within(columns, rows)
         head, body = self.size(rows)
-        top = self.full.head[len(self.full.head) - head :]
+        top = self.full.head
+        if head < len(top):
+            content = self.output.content
+            if isinstance(content, Table) and content.head:
+                top = top[:-1]  # the rule below the column names
+            top = top[len(top) - head :]
         return [
             _part(row, shown.column, columns)
             for row in [*top, *self.full.body[shown.row : shown.row + body]]
@@ -402,15 +420,17 @@ class View:
 
     def press(self, key: str) -> None:
         """Handle one key or wheel step, as named by `Keys`; unknown keys do nothing."""
-        if self._zoom and key in ("wheelup", "wheeldown"):
+        if self._zoom and key.startswith("wheel"):
+            return
+        if not self._sheet and key in ("wheelleft", "wheelright"):
             return
         before = self._state()
         self._message, self._ended = "", None
         if self._zoom:
-            self._zoom = None  # any key closes the zoomed plot
+            self._close_opened()  # any key closes the zoomed plot
         elif self._sheet:
             if key in ("z", "esc", "q"):
-                self._sheet = None
+                self._close_opened()
             else:
                 self._sheet = self._sheet.scrolled(key, self._columns, self._pane_rows)
         elif key == "c":
@@ -423,7 +443,7 @@ class View:
         """Handle a left click on this terminal line and column."""
         before = self._state()
         if self.opened:
-            self._zoom = self._sheet = None
+            self._close_opened()
         elif (index := self._cell_at(row)) is not None:
             self._message, self._ended = "", None
             self._selected = index  # it is in view already, so the view does not move
@@ -548,9 +568,11 @@ class View:
     def _show(self, nb: NotebookNode, *, follow: bool) -> None:
         """Lay out `nb`, then go to the bottom or keep the same content in place.
 
-        While an output is open, its cell stays selected and the page behind it does not follow.
+        While an output is open, its cell stays selected, and the page behind it does not follow
+        and may be scrolled past its end: closing puts that right.
         """
-        follow = follow and not self.opened
+        opened = self.opened
+        follow = follow and not opened
         old, old_ids = self._page, self._ids
         chosen = old_ids[self._selected] if old_ids else None
         on_last = self._selected >= len(old_ids) - 1
@@ -561,13 +583,15 @@ class View:
             self._selected = self._ids.index(chosen)
         else:
             self._selected = min(self._selected, max(0, len(self._ids) - 1))
-        self._scroll_to(self._max_scroll() if follow else self._same_place(old, old_ids))
+        place = self._max_scroll() if follow else self._same_place(old, old_ids)
+        if not opened:
+            self._scroll_to(place)
+            return
+        self.scroll = max(0, place)
         self._zoom = self._zoom and self._find_zoomed(self._zoom)
         self._sheet = self._sheet and self._find_opened(self._sheet)
-        if opened := self._zoom or (self._sheet and self._sheet.output):
-            index = self._ids.index(opened.cell_id)
-            if index != self._selected:
-                self._select(index)
+        if not self.opened:
+            self._close_opened()
 
     def _same_place(self, old: Page, old_ids: list[str]) -> int:
         """Return the scroll position that keeps the content of page `old` where it was."""
@@ -661,6 +685,14 @@ class View:
         self._message = "no plot or shortened output in view"
         if self.cell is None:
             self._message = "nothing to open, no images here"
+
+    def _close_opened(self) -> None:
+        """Go back to the page, with the same cell selected and in view."""
+        self._zoom = self._sheet = None
+        index = self._selected
+        self._scroll_to(self.scroll)
+        if index != self._selected:
+            self._select(index)
 
     def _open(self, output: Output) -> None:
         """Fill the pane with this output, if it can be opened, and select its cell."""
@@ -767,16 +799,19 @@ class View:
         place, hints = [name.plain, f"cell {number}/{len(self._ids)}"], _HINTS
         if self._sheet:
             # How to leave comes first, and no file name: a pane beside an agent is narrow.
-            place = ["z close", place[1], *self._sheet.place(self._columns, self._pane_rows)]
+            place = [_SHEET_CLOSE, place[1], *self._sheet.place(self._columns, self._pane_rows)]
             hints = _SHEET_HINTS
         elif self._zoom:
-            hints = _PLOT_HINTS
+            place, hints = [_PLOT_CLOSE, *place], ""
         parts = [*place, *news]
         text = Text(" " + " · ".join(_printable(part) for part in parts if part))
         if ended and text.cell_len > self._columns:
             # In a narrow pane, how the run ended matters more than where we are.
-            text = Text(" " + " · ".join(_printable(part) for part in [ended, *news[:1]] if part))
-        text.append(f" · {hints}")
+            close = place[:1] if self.opened else []
+            parts = [*close, ended, *news[:1]]
+            text = Text(" " + " · ".join(_printable(part) for part in parts if part))
+        if hints:
+            text.append(f" · {hints}")
         text.truncate(self._columns, overflow="ellipsis", pad=True)
         return [Segment(text.plain, _REVERSE)]
 
@@ -837,7 +872,7 @@ def draw(view: View, images: Images) -> bytes:
 class Keys:
     """Turns terminal input into key names and clicks, joining sequences split over reads.
 
-    Wheel steps are the keys "wheelup" and "wheeldown".
+    Wheel steps are the keys "wheelup", "wheeldown", "wheelleft" and "wheelright".
     """
 
     _NAMES = {
@@ -864,7 +899,7 @@ class Keys:
     _MOUSE_PRESS = re.compile(rb"\x1b\[<(\d{1,5});(\d{1,5});(\d{1,5})M")
     # Shift, Alt and Ctrl are added to the button number.
     _MODIFIERS = 4 | 8 | 16
-    _WHEEL = {64: "wheelup", 65: "wheeldown"}
+    _WHEEL = {64: "wheelup", 65: "wheeldown", 66: "wheelleft", 67: "wheelright"}
 
     def __init__(self) -> None:
         self._buffer = b""

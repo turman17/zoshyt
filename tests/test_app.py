@@ -172,6 +172,8 @@ def test_unknown_sequences_are_ignored() -> None:
         (b"\x1b[<64;5;7M", "wheelup"),
         (b"\x1b[<65;5;7M", "wheeldown"),
         (b"\x1b[<81;5;7M", "wheeldown"),  # with Ctrl
+        (b"\x1b[<66;5;7M", "wheelleft"),
+        (b"\x1b[<67;5;7M", "wheelright"),
         (b"\x1b[<0;5;7M", Click(row=6, column=4)),
         (b"\x1b[<0;223;1000M", Click(row=999, column=222)),
     ],
@@ -192,7 +194,6 @@ def test_mouse_events_are_read_even_one_byte_at_a_time(data: bytes, event: str |
         b"\x1b[<8;5;7M",  # Alt
         b"\x1b[<16;5;7M",  # Ctrl
         b"\x1b[<32;5;7M",  # motion
-        b"\x1b[<66;5;7M",  # wheel to the left
         b"\x1b[<128;5;7M",  # extra button
         b"\x1b[<0;5M",
         b"\x1b[<0;" + b"9" * 5000 + b";7M",
@@ -751,6 +752,114 @@ def test_z_opens_the_first_output_in_view_and_selects_its_cell(path: Path) -> No
     view.resize(60, 11, CELL)
     _press(view, "g", *["down"] * 27, "z")
     assert _text(view)[0] == "second 0"
+
+
+def test_moving_one_way_keeps_the_place_the_other_way(path: Path) -> None:
+    wide = "x" * 200
+    _save(path, _printed("p", f"{wide}\n{_numbered(50)}"))
+    view = _open(path)
+    _press(view, "z", *["down"] * 20, *["right"] * 5)
+    _save(path, _printed("p", "short"))  # the first line of a new run
+    view.poll()
+    _press(view, "right")  # nowhere to go, and row 20 is not there yet
+    _save(path, _printed("p", f"{wide}\n{_numbered(50)}"))
+    view.poll()
+    assert "lines 21–30/51" in _text(view)[-1]
+    _press(view, *["right"] * 5)
+    view.resize(300, 11, CELL)  # wide enough to need no sideways scroll
+    _press(view, "down")
+    view.resize(60, 11, CELL)
+    status = _text(view)[-1]
+    assert "lines 22–31/51" in status
+    assert "columns 41–" in status
+
+
+def test_g_during_a_short_new_run_goes_to_the_top_and_stays_there(path: Path) -> None:
+    text = f"{'x' * 200}\n{_numbered(50)}"
+    _save(path, _printed("p", text))
+    view = _open(path)
+    _press(view, "z", *["down"] * 20, *["right"] * 5)
+    _save(path, _printed("p", "short"))
+    view.poll()
+    _press(view, "g")
+    _save(path, _printed("p", text))
+    view.poll()
+    assert "lines 1–10/51 · columns 41–" in _text(view)[-1]
+
+
+def test_the_wheel_scrolls_an_opened_text_sideways(path: Path) -> None:
+    wide = "".join(f"{i:<10}" for i in range(20))
+    _save(path, _printed("p", f"{wide}\n{_numbered(50)}"))
+    view = _open(path)
+    _press(view, "z", "wheelright", "wheelright")
+    assert _text(view)[0] == wide[6:66]
+    _press(view, "wheelleft")
+    assert _text(view)[0] == wide[3:63]
+    _press(view, "wheelleft", "wheelleft")
+    assert _text(view)[0] == wide[:60]
+
+
+def test_a_sideways_wheel_does_nothing_elsewhere(path: Path) -> None:
+    _save(path, _plot("p", _png()), _code("b"))
+    view = _open(path)
+    _press(view, "j")
+    view._message = "a message"
+    view.changed = False
+    _press(view, "wheelleft", "wheelright")
+    assert not view.changed
+    assert "a message" in _text(view)[-1]
+    _press(view, "k", "z")
+    view.changed = False
+    _press(view, "wheelleft", "wheelright")
+    assert view.opened
+    assert not view.changed
+
+
+def test_a_tiny_pane_shows_the_column_names_and_not_the_rule(path: Path) -> None:
+    _save(path, _table("t", 50))
+    view = _open(path)
+    _press(view, "z")
+    view.resize(60, 3, CELL)
+    assert [line.split() for line in _text(view)[:2]] == [["head0", "value"], ["n0", "0"]]
+
+
+@pytest.mark.parametrize(
+    ("cell", "hint"),
+    [(_printed("p", _numbered(50)), "z close"), (_plot("p", _png()), "any key closes")],
+    ids=["text", "plot"],
+)
+def test_the_end_of_a_run_leaves_the_close_hint(
+    path: Path, fake: "FakeKernel", cell: NotebookNode, hint: str
+) -> None:
+    _save(path, cell)
+    view = _open(path, columns=40)
+    _press(view, "r", "z")
+    _wait_for(lambda: fake.started)
+    error = new_output("error", ename="ValueError", evalue="a long message " * 5, traceback=[])
+    fake.finish(kernel.Outcome.FAILED, error)
+    _wait_for(lambda: view.poll() or "failed" in _text(view)[-1])
+    assert hint in _text(view)[-1]
+    assert "cell 1 failed" in _text(view)[-1]
+
+
+@pytest.mark.parametrize("sizes", [[(60, 4)], [(60, 60)], [(60, 4), (60, 60), (60, 3)]])
+@pytest.mark.parametrize("down", [0, 4, 9, 99])
+def test_an_opened_output_closes_at_the_same_place_after_resizes(
+    path: Path, sizes: list[tuple[int, int]], down: int
+) -> None:
+    _save(path, _code("a", 9), _code("b", 1), _printed("p", _numbered(50)), _code("c", 1))
+    view = _open(path, lines=18)
+    _press(view, *["down"] * down, "z")
+    assert view.opened
+    _press(view, "z")
+    before = view.lines()
+    _press(view, "z")
+    for columns, lines in sizes:
+        view.resize(columns, lines, CELL)
+        assert "cell 3/4" in _text(view)[-1]
+    view.resize(60, 18, CELL)
+    _press(view, "z")
+    assert view.lines() == before
 
 
 def test_z_prefers_the_selected_cell(path: Path) -> None:

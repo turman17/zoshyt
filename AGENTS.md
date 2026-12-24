@@ -9,11 +9,17 @@ Zoshyt (зошит, "notebook") is a terminal notebook pane that sits beside a c
 ## Map
 - `src/zoshyt/store.py`: the only module that reads or writes the `.ipynb`
 - `src/zoshyt/cli.py`: commands; imports heavy modules only when needed
-- Being built: `docs/plans/first-version.md`
+- `src/zoshyt/commands.py`: `run`, `show` and `stop`, as plain text for the agent
+- `src/zoshyt/kernel.py`: start, reuse, interrupt and stop the kernel; run cells and save outputs
+- `src/zoshyt/viewer/app.py`: state of the pane, its loop, and running cells in the background
+- `src/zoshyt/viewer/{render,layout,kitty}.py`: cells to styled rows, plot sizes, Kitty graphics
+- `tests/test_e2e.py`: the installed program with a real kernel in a pseudo-terminal
 
 ## Commands
 - Install: `uv sync`; run with `uv run zoshyt --help`
-- Fast checks (lint + types + unit): `scripts/verify.sh`
+- All checks (lint, format and tests side by side, about 30 s): `scripts/verify.sh`
+- One test file: `uv run pytest tests/test_app.py` (in the foreground: background jobs of a script
+  ignore SIGINT, which fails the Ctrl+C tests)
 
 ## Language and tools
 - Python 3.12+, type hints on all functions. Code, docs, commits and CLI text are in English.

@@ -31,7 +31,7 @@
 - [x] C4 (S) Mouse: wheel, select, zoom, fold (requested by the user during the build).   group: C   needs: C3
       owns: src/zoshyt/viewer/app.py, tests/test_app.py
       verify: view tests per action; pseudo-terminal test that mouse reporting is off after every kind of exit
-- [ ] D1 (M) Join the groups: `r` runs a cell in the background without freezing the view; end-to-end test; README.   needs: B2, C4
+- [x] D1 (M) Join the groups: `r` runs a cell in the background without freezing the view; end-to-end test; README.   needs: B2, C4
       owns: src/zoshyt/viewer/app.py, tests/test_e2e.py, README.md, AGENTS.md (map and commands)
       verify: `scripts/verify.sh`, then the spec's Herdr check by eye
 

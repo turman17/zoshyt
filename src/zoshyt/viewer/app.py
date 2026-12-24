@@ -1,21 +1,25 @@
 """The notebook pane: what is on screen, and the loop that keeps it up to date.
 
 `View` holds all state and never touches the terminal. `open` reads keys, signals and the file,
-and writes a frame only when the view changed.
+and writes a frame only when the view changed. `Runner` runs cells on threads of its own, which
+never touch the view: their outputs arrive through the file, and how they ended through a queue.
 """
 
+import fcntl
 import os
 import re
 import select
 import signal
 import sys
 import termios
+import threading
 import time
 import tty
 from bisect import bisect_right
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
+from queue import Empty, SimpleQueue
 from types import FrameType
 from typing import NamedTuple
 
@@ -33,7 +37,9 @@ _POLL_SECONDS = 0.25
 # How long the rest of an escape sequence may take to arrive.
 _ESCAPE_SECONDS = 0.05
 _WHEEL_ROWS = 3
-_HINTS = "q quit  j/k cell  ⏎ fold  z zoom  ↑↓ scroll  g/G ends"
+# How long quitting may wait for a kernel that is just being launched.
+_QUIT_SECONDS = 1.0
+_HINTS = "q quit  j/k cell  r run  i interrupt  ⏎ fold  z zoom  ↑↓ scroll  g/G ends"
 
 _SELECTED = Style(color="cyan", bold=True)
 _REVERSE = Style(reverse=True)
@@ -52,6 +58,100 @@ class Click(NamedTuple):
     column: int
 
 
+class Report(NamedTuple):
+    """News for the status line; `cell_id` is the cell whose run ended, if it is about one."""
+
+    cell_id: str | None
+    text: str
+
+
+class Runner:
+    """Runs and interrupts cells on daemon threads, so that neither can hold up the viewer.
+
+    Quitting abandons them. The kernel finishes its current cell, but output after the last save
+    (at most about a second old) is not saved, and waiting cells are not run.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self._path = path
+        self._cells: SimpleQueue[str] = SimpleQueue()
+        self._reports: SimpleQueue[Report] = SimpleQueue()
+        self._worker: threading.Thread | None = None
+
+    def run(self, cell_id: str) -> None:
+        """Run this cell after those already asked for."""
+        self._cells.put(cell_id)
+        if self._worker is None:
+            self._worker = threading.Thread(target=self._work, daemon=True)
+            self._worker.start()
+
+    def interrupt(self) -> None:
+        """Interrupt whatever cell the kernel runs, also one that another process started."""
+        threading.Thread(target=self._interrupt, daemon=True).start()
+
+    def close(self) -> None:
+        """Make it safe to end the process. Call last: no kernel can start here afterwards."""
+        if self._worker is None:
+            return
+        from zoshyt import kernel
+
+        # A kernel is launched and recorded under this lock. Ending in between would leave one
+        # that nobody can find, so take the lock and let the end of the process free it.
+        lock = os.open(store.runtime_path(self._path, kernel.KERNEL_LOCK), os.O_RDWR | os.O_CREAT)
+        deadline = time.monotonic() + _QUIT_SECONDS
+        while time.monotonic() < deadline:
+            with suppress(BlockingIOError):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            time.sleep(0.01)
+
+    def reports(self) -> Iterator[Report]:
+        """Take the reports that arrived since the previous call."""
+        with suppress(Empty):
+            while True:
+                yield self._reports.get_nowait()
+
+    def _work(self) -> None:
+        while True:
+            cell_id = self._cells.get()
+            self._reports.put(Report(cell_id, self._execute(cell_id)))
+
+    def _execute(self, cell_id: str) -> str:
+        """Run a cell and return how it ended, to be read after its number."""
+        try:
+            from zoshyt import kernel  # here, because it takes long to load
+
+            result = kernel.execute(self._path, cell_id)
+        except Exception as e:  # a traceback would end up in the middle of the pane
+            return f": {self._reason(e).replace(f'cell {cell_id}', 'the cell')}"
+        match result.outcome:
+            case kernel.Outcome.OK:
+                return " done"
+            case kernel.Outcome.FAILED:
+                errors = [o for o in result.outputs if o.output_type == "error"]
+                if not errors:
+                    return " failed"
+                value = _first_line(errors[-1].evalue)
+                return f" failed: {_first_line(errors[-1].ename)}" + (f": {value}" if value else "")
+            case _:
+                return " was interrupted"
+
+    def _interrupt(self) -> None:
+        try:
+            from zoshyt import kernel
+
+            text = "interrupt sent" if kernel.interrupt(self._path) else "no kernel is running"
+        except Exception as e:
+            text = self._reason(e)
+        self._reports.put(Report(None, text))
+
+    def _reason(self, error: Exception) -> str:
+        """The first line of an error, without the folder that the pane is about anyway."""
+        folder = os.path.realpath(self._path.parent)
+        text = str(error).removeprefix(f"{self._path}: ").replace(f"{folder}/", "")
+        return _first_line(text).removesuffix(":") or type(error).__name__
+
+
 class View:
     """The state of the pane: position, selection, folding, zoom and the last good notebook.
 
@@ -68,6 +168,9 @@ class View:
         self._zoom: tuple[str, int] | None = None
         self._note = ""  # about the file; stays until the file is good again
         self._message = ""  # about the last key; the next key clears it
+        self._ended: Report | None = None  # the last run; the next key clears it
+        self._runner = Runner(path)
+        self._runs: list[str] = []  # cells to run, by id; the first one is running
         self._stamp: tuple[int, int, int] | None = None
         self._nb: NotebookNode | None = None
         self._ids: list[str] = []
@@ -78,6 +181,10 @@ class View:
     @property
     def _pane_rows(self) -> int:
         return max(1, self._lines - 1)
+
+    def close(self) -> None:
+        """Abandon the runs; the process must end after this."""
+        self._runner.close()
 
     # Events
 
@@ -90,7 +197,14 @@ class View:
         self.changed = True
 
     def poll(self) -> None:
-        """Reload the file if it changed; on an error keep the last good notebook."""
+        """Take in finished runs and a changed file; on an error keep the last good notebook."""
+        for report in self._runner.reports():
+            if report.cell_id is None:
+                self._message = report.text
+            else:
+                self._runs.remove(report.cell_id)
+                self._message, self._ended = "", report
+            self.changed = True
         try:
             info = self.path.stat()
             stamp = (info.st_mtime_ns, info.st_size, info.st_ino)
@@ -120,7 +234,7 @@ class View:
         if self._zoom and key in ("wheelup", "wheeldown"):
             return
         before = self._state()
-        self._message = ""
+        self._message, self._ended = "", None
         if self._zoom:
             self._zoom = None  # any key closes the zoomed plot
         elif self._ids:
@@ -133,7 +247,7 @@ class View:
         if self._zoom:
             self._zoom = None
         elif (index := self._cell_at(row)) is not None:
-            self._message = ""
+            self._message, self._ended = "", None
             self._selected = index  # it is in view already, so the view does not move
             page_row = self.scroll + row
             for number, plot in enumerate(self._cell_plots(index)):
@@ -146,7 +260,15 @@ class View:
         self.changed |= self._state() != before
 
     def _state(self) -> tuple[object, ...]:
-        return self.scroll, self._selected, self._zoom, self._message, len(self._folded)
+        return (
+            self.scroll,
+            self._selected,
+            self._zoom,
+            self._message,
+            self._ended,
+            len(self._folded),
+            len(self._runs),
+        )
 
     def _act(self, key: str) -> None:
         page = max(1, self._pane_rows - 1)
@@ -177,6 +299,11 @@ class View:
                 self._fold()
             case "z":
                 self._zoom_in()
+            case "r":
+                self._run()
+            case "i":
+                self._message = "interrupting"
+                self._runner.interrupt()
 
     # Position
 
@@ -279,6 +406,32 @@ class View:
         # The cell's start stays in place, or comes into view if it was above the pane.
         self._scroll_to(min(self.scroll, self._page.starts[self._selected]))
 
+    # Running
+
+    def _run(self) -> None:
+        if self._nb is None:
+            return
+        cell = self._nb.cells[self._selected]
+        name = self._name(cell.id)
+        if cell.cell_type != "code":
+            self._message = f"{name} is {cell.cell_type}; nothing to run"
+        elif cell.id in self._runs:
+            state = "running" if cell.id == self._runs[0] else "waiting"
+            self._message = f"{name} is already {state}"
+        else:
+            self._runs.append(cell.id)
+            self._runner.run(cell.id)
+
+    def _name(self, cell_id: str | None) -> str:
+        """What to call a cell now: its number changes when cells above come or go."""
+        return f"cell {self._ids.index(cell_id) + 1}" if cell_id in self._ids else "a deleted cell"
+
+    def _run_state(self) -> str:
+        if not self._runs:
+            return ""
+        waiting = f", {len(self._runs) - 1} waiting" if len(self._runs) > 1 else ""
+        return f"running {self._name(self._runs[0])}{waiting}"
+
     # Plots
 
     def _cell_plots(self, index: int) -> list[Plot]:
@@ -351,14 +504,14 @@ class View:
         name = Text(_printable(self.path.name))
         name.truncate(max(1, self._columns // 2), overflow="ellipsis")
         number = self._selected + 1 if self._ids else 0
-        parts = [
-            name.plain,
-            f"cell {number}/{len(self._ids)}",
-            _printable(self._note),
-            self._message,
-            _HINTS,
-        ]
-        text = Text(" " + " · ".join(part for part in parts if part))
+        ended = self._name(self._ended.cell_id) + self._ended.text if self._ended else ""
+        news = [self._run_state(), ended, self._message, self._note]
+        parts = [name.plain, f"cell {number}/{len(self._ids)}", *news]
+        text = Text(" " + " · ".join(_printable(part) for part in parts if part))
+        if ended and text.cell_len > self._columns:
+            # In a narrow pane, how the run ended matters more than where we are.
+            text = Text(" " + " · ".join(_printable(part) for part in [ended, *news[:1]] if part))
+        text.append(f" · {_HINTS}")
         text.truncate(self._columns, overflow="ellipsis", pad=True)
         return [Segment(text.plain, _REVERSE)]
 
@@ -376,6 +529,13 @@ def _same_rows(old: Page, old_start: int, new: Page, start: int, offset: int) ->
 def _printable(text: str) -> str:
     """Replace control codes, line breaks and text direction overrides."""
     return "".join(c if c.isprintable() else "\ufffd" for c in text)
+
+
+def _first_line(text: str) -> str:
+    """The first line with text in it, without terminal codes."""
+    from zoshyt.commands import plain
+
+    return next((line.strip() for line in plain(text).splitlines() if line.strip()), "")
 
 
 def draw(view: View, images: Images) -> bytes:
@@ -476,8 +636,13 @@ def open(path: Path) -> int:
     in_fd, out_fd = sys.stdin.fileno(), sys.stdout.fileno()
     images = Images()
     # Signals outermost, so that a second one cannot interrupt restoring the terminal.
-    with _signals() as (wake_fd, caught), _terminal(in_fd, out_fd, images):
-        return _loop(View(path), images, in_fd, out_fd, wake_fd, caught)
+    with _signals() as (wake_fd, caught):
+        view = View(path)
+        try:
+            with _terminal(in_fd, out_fd, images):
+                return _loop(view, images, in_fd, out_fd, wake_fd, caught)
+        finally:
+            view.close()
 
 
 def _loop(

@@ -1,12 +1,14 @@
 import base64
 import fcntl
 import os
+import queue
 import select
 import signal
 import struct
 import subprocess
 import sys
 import termios
+import threading
 import time
 import zlib
 from collections.abc import Callable, Iterator
@@ -17,6 +19,8 @@ import pytest
 from nbformat import NotebookNode
 from nbformat.v4 import new_code_cell, new_markdown_cell, new_notebook, new_output
 
+from zoshyt import kernel
+from zoshyt.store import NotebookError
 from zoshyt.viewer.app import Click, Keys, View, draw
 from zoshyt.viewer.kitty import Images
 from zoshyt.viewer.layout import CellSize
@@ -639,6 +643,208 @@ def test_a_click_does_not_fold_without_a_number_column(ten: Path) -> None:
     assert "c1_2" in _text(view)[6]
 
 
+# Running cells. The kernel is replaced here; tests/test_e2e.py uses a real one.
+
+
+class FakeKernel:
+    """Runs a cell until `finish` says how it ended."""
+
+    def __init__(self) -> None:
+        self.ran: list[str] = []
+        self.interrupts = 0
+        self.alive = True
+        self._ends: queue.Queue[kernel.Result | Exception] = queue.Queue()
+
+    def execute(self, _: Path, cell_id: str) -> kernel.Result:
+        self.ran.append(cell_id)
+        end = self._ends.get(timeout=10)
+        if isinstance(end, Exception):
+            raise end
+        return end
+
+    def interrupt(self, _: Path) -> bool:
+        self.interrupts += 1
+        return self.alive
+
+    def finish(self, end: kernel.Outcome | Exception, *outputs: NotebookNode) -> None:
+        self._ends.put(end if isinstance(end, Exception) else kernel.Result(end, list(outputs)))
+
+
+@pytest.fixture
+def fake(monkeypatch: pytest.MonkeyPatch) -> FakeKernel:
+    fake = FakeKernel()
+    monkeypatch.setattr(kernel, "execute", fake.execute)
+    monkeypatch.setattr(kernel, "interrupt", fake.interrupt)
+    return fake
+
+
+def _status_with(view: View, text: str) -> str:
+    """Poll as the loop does until the status line has `text`."""
+    deadline = time.monotonic() + 10
+    while text not in (status := _text(view)[-1]):
+        assert time.monotonic() < deadline, f"no {text!r} in {status!r}"
+        time.sleep(0.01)
+        view.poll()
+    return status
+
+
+def _error(name: str, value: str) -> NotebookNode:
+    return new_output("error", ename=name, evalue=value, traceback=[])
+
+
+def test_r_runs_the_selected_cell_without_blocking(ten: Path, fake: FakeKernel) -> None:
+    view = _open(ten, columns=100)
+    _press(view, "j")
+    view.changed = False
+    _press(view, "r")
+    assert view.changed
+    assert "running cell 2" in _text(view)[-1]
+    _press(view, "j", "j")
+    assert "cell 4/10 · running cell 2" in _text(view)[-1]
+    view.changed = False
+    fake.finish(kernel.Outcome.OK)
+    status = _status_with(view, "cell 2 done")
+    assert view.changed
+    assert "running" not in status
+    assert fake.ran == ["c1"]
+    _press(view, "j")
+    assert "done" not in _text(view)[-1]
+
+
+def test_the_running_cell_is_named_by_its_current_number(ten: Path, fake: FakeKernel) -> None:
+    view = _open(ten, columns=100)
+    _press(view, "r")
+    _save(ten, _code("new"), _code("c0"))
+    view.poll()
+    assert "running cell 2" in _text(view)[-1]
+    _save(ten, _code("new"))
+    view.poll()
+    assert "running a deleted cell" in _text(view)[-1]
+    _save(ten, _code("new"), _code("newer"), _code("c0"))
+    fake.finish(kernel.Outcome.OK)
+    _status_with(view, "cell 3 done")
+
+
+def test_r_on_a_running_or_waiting_cell_only_says_so(ten: Path, fake: FakeKernel) -> None:
+    view = _open(ten, columns=100)
+    _press(view, "r", "r")
+    assert "cell 1 is already running" in _text(view)[-1]
+    _press(view, "j", "r")
+    assert "running cell 1, 1 waiting" in _text(view)[-1]
+    _press(view, "r")
+    assert "cell 2 is already waiting" in _text(view)[-1]
+    fake.finish(kernel.Outcome.OK)
+    _status_with(view, "running cell 2")
+    fake.finish(kernel.Outcome.OK)
+    _status_with(view, "cell 2 done")
+    assert fake.ran == ["c0", "c1"]
+    _press(view, "r")
+    fake.finish(kernel.Outcome.OK)
+    _status_with(view, "cell 2 done")
+    assert fake.ran == ["c0", "c1", "c1"]
+
+
+def test_r_on_markdown_says_there_is_nothing_to_run(path: Path, fake: FakeKernel) -> None:
+    _save(path, new_markdown_cell("text"))
+    view = _open(path, columns=100)
+    _press(view, "r")
+    assert "cell 1 is markdown; nothing to run" in _text(view)[-1]
+    assert "running" not in _text(view)[-1]
+
+
+@pytest.mark.parametrize(
+    ("end", "outputs", "expected"),
+    [
+        (kernel.Outcome.FAILED, [_error("ValueError", "bad")], "cell 1 failed: ValueError: bad"),
+        (
+            kernel.Outcome.FAILED,
+            [_error("E", "\x1b[31mred\x1b[0m\x1b]0;title\x07\nsecond\u202e line")],
+            "cell 1 failed: E: red ·",
+        ),
+        (kernel.Outcome.FAILED, [_error("AssertionError", "")], "cell 1 failed: AssertionError ·"),
+        (kernel.Outcome.FAILED, [], "cell 1 failed ·"),
+        (
+            kernel.Outcome.INTERRUPTED,
+            [_error("KeyboardInterrupt", "")],
+            "cell 1 was interrupted ·",
+        ),
+        (
+            NotebookError("{path}: cell c0 was edited while it ran; output not saved"),
+            [],
+            "cell 1: the cell was edited while it ran; output not saved",
+        ),
+        (
+            NotebookError("{path}: {folder}/.venv/bin/python has no ipykernel. Install it:\n  uv"),
+            [],
+            "cell 1: .venv/bin/python has no ipykernel. Install it ·",
+        ),
+        (RuntimeError(""), [], "cell 1: RuntimeError ·"),
+    ],
+)
+def test_the_result_of_a_run_is_short_and_clean(
+    ten: Path,
+    fake: FakeKernel,
+    end: kernel.Outcome | Exception,
+    outputs: list[NotebookNode],
+    expected: str,
+) -> None:
+    if isinstance(end, Exception):
+        text = str(end).replace("{path}", str(ten))
+        end = type(end)(text.replace("{folder}", os.path.realpath(ten.parent)))
+    view = _open(ten, columns=120)
+    _press(view, "r")
+    fake.finish(end, *outputs)
+    _status_with(view, expected)
+
+
+def test_a_long_error_fits_on_the_status_line_of_a_narrow_pane(
+    tmp_path: Path, fake: FakeKernel
+) -> None:
+    path = tmp_path / "a-rather-long-notebook-name.ipynb"
+    _save(path, _code("c0"))
+    view = _open(path, columns=40)
+    _press(view, "r")
+    fake.finish(kernel.Outcome.FAILED, _error("ValueError", "x" * 5000))
+    status = _status_with(view, "failed")
+    assert len(status) == 40
+    assert "cell 1 failed: ValueError: xx" in status
+
+
+def test_i_interrupts_without_blocking(ten: Path, fake: FakeKernel) -> None:
+    view = _open(ten, columns=100)
+    _press(view, "i")  # the CLI may have started the running cell, so this always tries
+    assert "interrupting" in _text(view)[-1]
+    _status_with(view, "interrupt sent")
+    assert fake.interrupts == 1
+    fake.alive = False
+    _press(view, "i")
+    _status_with(view, "no kernel is running")
+
+
+def test_an_interrupt_that_fails_says_why(
+    ten: Path, fake: FakeKernel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(_: Path) -> bool:
+        raise NotebookError("cannot check the kernel process: no\x1b[31m way")
+
+    monkeypatch.setattr(kernel, "interrupt", fail)
+    view = _open(ten, columns=100)
+    _press(view, "i")
+    _status_with(view, "cannot check the kernel process: no way")
+
+
+def test_the_view_is_only_changed_by_its_own_thread(ten: Path, fake: FakeKernel) -> None:
+    view = _open(ten, columns=100)
+    _press(view, "r")
+    before = {t for t in threading.enumerate() if t.daemon}
+    assert before  # a run can never keep the process alive
+    view.changed = False
+    fake.finish(kernel.Outcome.OK)
+    time.sleep(0.1)
+    assert not view.changed
+    assert "running cell 1" in _text(view)[-1]
+
+
 # The real loop in a pseudo-terminal
 
 _START = """
@@ -686,7 +892,7 @@ class Pane:
         os.write(self.master, data)
 
     def _read(self, done: Callable[[], bool], what: str) -> None:
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + 20  # starting a kernel is slow on a busy computer
         while not done():
             assert time.monotonic() < deadline, f"no {what} in {self.output[-2000:]!r}"
             if select.select([self.master], [], [], 0.02)[0]:
@@ -717,6 +923,13 @@ class Pane:
             assert self.log.rindex(b"\x1b[?%sl" % mode) > self.log.index(b"\x1b[?%sh" % mode)
         assert b"settings restored: True" in self.output
 
+    def close(self) -> None:
+        self.process.kill()
+        # Closed first: a process cannot exit while its output waits to be read.
+        os.close(self.master)
+        os.close(self.slave)
+        self.process.wait(10)
+
 
 @pytest.fixture
 def start() -> Iterator[Callable[..., Pane]]:
@@ -728,11 +941,7 @@ def start() -> Iterator[Callable[..., Pane]]:
 
     yield start
     for pane in panes:
-        pane.process.kill()
-        # Closed first: a process cannot exit while its output waits to be read.
-        os.close(pane.master)
-        os.close(pane.slave)
-        pane.process.wait(10)
+        pane.close()
 
 
 def test_pane_reloads_survives_a_broken_file_and_quits(
@@ -821,6 +1030,11 @@ def test_a_crash_restores_the_terminal_and_shows_the_error(
     assert pane.wait_exit() == 1
     assert pane.output.index(b"\x1b[?1049l") < pane.output.index(b"boom")
     pane.assert_restored()
+
+
+def test_opening_does_not_load_the_kernel_client() -> None:
+    code = "import sys, zoshyt.viewer.app; sys.exit('jupyter_client' in sys.modules)"
+    assert subprocess.run([sys.executable, "-c", code]).returncode == 0
 
 
 def test_open_needs_a_terminal(ten: Path) -> None:

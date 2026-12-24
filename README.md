@@ -1,0 +1,105 @@
+# zoshyt
+
+Zoshyt (зошит, "notebook") is a terminal notebook pane that sits beside a coding agent. The agent
+adds and runs cells with commands; you watch code, text and plots appear in one scrolling view.
+Everything is kept in a standard `.ipynb` file, and all commands share one live Python kernel.
+
+## Needs
+
+- macOS or Linux, and [uv](https://docs.astral.sh/uv/). So far it has only been tested on macOS.
+- A terminal with the Kitty graphics protocol to see plots. Elsewhere a plot is a one-line
+  placeholder.
+- Python with `ipykernel` in your project. Cells run in the nearest `.venv` at or above the
+  notebook: `uv add --dev ipykernel`, or `uv pip install ipykernel`. Without a `.venv`, zoshyt uses
+  the Jupyter kernel named in the notebook.
+
+## Install
+
+From a clone of this repository:
+
+```sh
+uv tool install .
+```
+
+## Use
+
+Open the pane; the file does not have to exist yet:
+
+```sh
+zoshyt open notes.ipynb
+```
+
+Then add cells from another pane, or let your agent do it:
+
+```sh
+echo 'print("hello")' | zoshyt add notes.ipynb --run
+```
+
+### Keys
+
+| Key | Action |
+|---|---|
+| `j` / `k` | next / previous cell |
+| `↑` `↓` `PgUp` `PgDn` | scroll |
+| `g` / `G` | top / bottom |
+| `r` | run the selected cell; further cells wait their turn |
+| `i` | interrupt the running cell, also one that a command started |
+| `enter` | fold or unfold the cell's code |
+| `z` | zoom the cell's plot; any key closes it |
+| `q` or `Ctrl+C` | quit; the kernel stays |
+
+### Mouse
+
+The wheel scrolls and a click selects a cell. A click on a plot zooms it, and the next click closes
+it. A click on a code cell's number folds the cell.
+
+### Commands
+
+Cells are numbered from 1. Cell source is read from stdin.
+
+| Command | Action |
+|---|---|
+| `zoshyt add FILE [--run]` | append a code cell and print its number; `--run` also runs it |
+| `zoshyt add FILE --markdown` | append a text cell |
+| `zoshyt edit FILE N` | replace a cell's source and clear its output |
+| `zoshyt run FILE N` | run a cell, save its output and print the text |
+| `zoshyt run FILE --all` | run every cell on a fresh kernel, up to the first failure |
+| `zoshyt show FILE [N]` | print source and output; save plots as PNG files and print their paths |
+| `zoshyt stop FILE` | end the kernel |
+
+A cell that fails makes the command exit with status 1, an interrupted one with 130.
+
+## Tell your agent
+
+Paste this into your project's `AGENTS.md`:
+
+````markdown
+## Notebook
+I watch `notes.ipynb` in a zoshyt pane. Use these commands and do not edit the file directly.
+- Add and run a cell (prints its number, then its output):
+  ```sh
+  zoshyt add notes.ipynb --run <<'EOF'
+  print("hello")
+  EOF
+  ```
+- Add text: the same with `--markdown` in place of `--run`.
+- Fix cell 3: `zoshyt edit notes.ipynb 3` with the new source on stdin, then
+  `zoshyt run notes.ipynb 3`.
+- See cell 3 with its plots: `zoshyt show notes.ipynb 3` prints the paths of PNG files; open them.
+- Variables persist between cells. `zoshyt run notes.ipynb --all` starts afresh.
+````
+
+## Known limits
+
+- JupyterLab does not know zoshyt's file lock. With the same notebook open in both, either can
+  overwrite the other's changes.
+- The pane uses the mouse, so selecting text needs your terminal's bypass key. That is often
+  `Shift`, but it depends on the terminal.
+- Quitting the pane while a cell started with `r` is running leaves the cell running in the kernel.
+  Its output after the last save (about once a second) is lost, and waiting cells are not run. Runs
+  started with a command are not affected.
+- The kernel lives until `zoshyt stop`, or until its code ends it.
+- One run at a time: a cell started during another run waits, and the pane shows it as running.
+- The status line shows only the start of an error. If a cell does not start at all,
+  `zoshyt run FILE N` prints the full message.
+- No editing inside the pane, and no widgets, HTML or LaTeX output. Python kernels only.

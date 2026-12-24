@@ -25,7 +25,7 @@
 - [x] C2 (M) Cell rendering: markdown, one-line headings, code, text, tables, tracebacks, placeholder.   group: C   needs: C1
       owns: src/zoshyt/viewer/render.py, tests/test_render.py
       verify: row tests per output type; terminal control codes in outputs are stripped, colours kept
-- [ ] C3 (M) App loop: keys, folding, zoom, resize, live reload, follow mode, terminal restored on exit or crash.   group: C   needs: C2
+- [x] C3 (M) App loop: keys, folding, zoom, resize, live reload, follow mode, terminal restored on exit or crash.   group: C   needs: C2
       owns: src/zoshyt/viewer/app.py, tests/test_app.py
       verify: pseudo-terminal test for reload, half-written file and quit
 - [ ] D1 (M) Join the groups: `r` runs a cell in the background without freezing the view; end-to-end test; README.   needs: B2, C3

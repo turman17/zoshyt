@@ -8,6 +8,7 @@ import base64
 import io
 import re
 from collections.abc import Collection, Iterable, Sequence
+from functools import lru_cache
 from typing import NamedTuple
 
 from nbformat import NotebookNode
@@ -39,6 +40,11 @@ _CONTINUATION = 4
 _TABLE_GAP = "  "
 # Text columns of a table that is too wide are not made narrower than this.
 _MIN_TABLE_COLUMN = 8
+# Longer outputs are shortened on the page.
+_TABLE_ROWS = 20
+_TEXT_LINES = 30
+# How many lines a shortened text keeps at its start, and as many at its end.
+_TEXT_ENDS = 10
 
 _SGR = r"\x1b\[[0-9;]{0,64}m"
 _CONTROLS = re.compile(
@@ -49,13 +55,14 @@ _CONTROLS = re.compile(
     # Single codes, then line separators and text direction overrides. Not tab and newline.
     r"|[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]"
 )
+_SGR_CODES = re.compile(f"({_SGR})")
 _CONTROLS_BUT_SGR = re.compile(rf"({_SGR})|{_CONTROLS.pattern}")
 # Also money, percentages, thousands separators and missing values.
 _NUMBER = re.compile(
     r"[-+−(]?[$€£₴]?[-+−]?\d[\d,_ ]*(?:\.\d*)?(?:[eE][-+]?\d+)?[%)]?|[Nn]a[Nn]|NaT|None|<NA>|[-–—]"
 )
 _SURROGATE = re.compile(r"[\ud800-\udfff]")
-_ERASE_LINE = re.compile(r"^.*\x1b\[2K")
+_ERASE_LINE = re.compile(r"^.*\x1b\[2K", re.MULTILINE)
 _ERASE_TO_END = re.compile(r"\x1b\[0?K")
 
 
@@ -68,12 +75,36 @@ class Plot(NamedTuple):
     size: Size
 
 
+class Output(NamedTuple):
+    """A plot, table or text on the page. `open_full` lays out the last two in full.
+
+    Those that the page shows whole are listed too, but not `openable`: an opened output can be
+    found again while a new run has written only its first lines, or after the pane got wider.
+    """
+
+    cell_id: str
+    number: int  # its place among all outputs of the cell, where pieces of a stream are one
+    rows: range  # on the page
+    columns: range
+    content: bytes | Table | str  # the PNG, the table, or the text with its control codes
+    openable: bool
+
+
 class Page(NamedTuple):
     """The whole notebook: `starts` has the first row of each cell, in order."""
 
     rows: list[Row]
     plots: list[Plot]
     starts: list[int]
+    outputs: list[Output]
+
+
+class Full(NamedTuple):
+    """A table or text with nothing shortened or wrapped. `head` is to stay in view."""
+
+    head: list[Row]
+    body: list[Row]
+    width: int  # of the widest row
 
 
 class _Settings(NamedTuple):
@@ -88,12 +119,13 @@ class _Settings(NamedTuple):
 
 
 class _Rendered(NamedTuple):
-    """A cached cell. Plot rows are relative to the cell."""
+    """A cached cell. The rows of plots and outputs are relative to the cell."""
 
     settings: _Settings
     content: tuple[str, str, list[NotebookNode]]
     rows: list[Row]
     plots: list[Plot]
+    outputs: list[Output]
 
 
 class Renderer:
@@ -121,14 +153,14 @@ class Renderer:
         gutter = max(3, len(str(len(nb.cells)))) + 1
         if width < gutter + _MIN_TEXT_WIDTH:
             gutter = 0
-        page = Page([], [], [])
+        page = Page([], [], [], [])
         cells = {}
         for number, node in enumerate(nb.cells, 1):
             settings = _Settings(gutter, width - gutter, pane_rows, cell, node.id in folded, shade)
             content = (node.cell_type, node.source, node.get("outputs", []))
             done = self._cells.get(node.id)
             if done is None or done.settings != settings or done.content != content:
-                done = _render_cell(content, settings)
+                done = _render_cell(node.id, content, settings)
             cells[node.id] = done
             if page.rows:
                 page.rows.append([])
@@ -139,8 +171,22 @@ class Renderer:
                 label = Segment(f"{number:>{gutter - 1}} ", _DIM)
                 page.rows[start] = [label, *done.rows[0][1:]]
             page.plots.extend(plot._replace(row=start + plot.row) for plot in done.plots)
+            page.outputs.extend(
+                output._replace(rows=range(start + output.rows.start, start + output.rows.stop))
+                for output in done.outputs
+            )
         self._cells = cells
         return page
+
+
+def open_full(content: Table | str) -> Full:
+    """Lay out the content of an output that is not a plot, however wide and long it is."""
+    if isinstance(content, Table):
+        head, body, _ = _table(content, None)
+    else:
+        head, (body, _) = [], _terminal_text(content, None)
+    width = max(map(Segment.get_line_length, [*head, *body]), default=0)
+    return Full(head, body, width)
 
 
 def to_ansi(row: Row) -> str:
@@ -151,7 +197,9 @@ def to_ansi(row: Row) -> str:
     )
 
 
-def _render_cell(content: tuple[str, str, list[NotebookNode]], settings: _Settings) -> _Rendered:
+def _render_cell(
+    cell_id: str, content: tuple[str, str, list[NotebookNode]], settings: _Settings
+) -> _Rendered:
     kind, source, outputs = content
     width = settings.width
     if kind == "markdown":
@@ -164,29 +212,40 @@ def _render_cell(content: tuple[str, str, list[NotebookNode]], settings: _Settin
         rows = _wrap(Text(_clean(source)), width)
     rows = rows or [[]]
     plots = []
+    shown = []
     rows.append([])
     code_rows = len(rows)
-    for output in _join_streams(outputs):
+    for number, output in enumerate(_join_streams(outputs)):
+        start, right = len(rows), settings.gutter + width
+        full: bytes | Table | str | None = None
+        openable = False
         if output.output_type == "stream":
-            rows += _terminal_text(output.text, width)
+            full = output.text
+            new, openable = _short_text(full, width)
         elif output.output_type == "error":
             trace = "\n".join(output.traceback) or f"{output.ename}: {output.evalue}"
-            rows += _terminal_text(trace, width)
+            new, _ = _terminal_text(trace, width)
         elif "image/png" in output.data:
-            shown = _plot(output.data["image/png"], settings)
-            if isinstance(shown, Text):
-                rows += _cut(shown, width)
+            plot = _plot(output.data["image/png"], settings)
+            if isinstance(plot, Text):
+                new = _cut(plot, width)
             else:
-                plots.append(shown._replace(row=len(rows)))
-                rows += [[] for _ in range(shown.size.rows)]
+                plots.append(plot._replace(row=start))
+                new = [[] for _ in range(plot.size.rows)]
+                full, openable = plot.png, True
+                right = plot.column + plot.size.columns
         else:
-            rows += _data(output.data, width)
+            new, full, openable = _data(output.data, width)
+        rows += new
+        if full is not None:
+            place = range(start, len(rows)), range(settings.gutter, right)
+            shown.append(Output(cell_id, number, *place, full, openable))
     if len(rows) == code_rows:
         rows.pop()
     if settings.gutter:
         blank = Segment(" " * settings.gutter)
         rows = [[blank, *row] for row in rows]
-    return _Rendered(settings, content, rows, plots)
+    return _Rendered(settings, content, rows, plots, shown)
 
 
 def _join_streams(outputs: Iterable[NotebookNode]) -> list[NotebookNode]:
@@ -214,17 +273,28 @@ def _plot(data: str, settings: _Settings) -> Plot | Text:
     return Plot(png, 0, settings.gutter, size)
 
 
-def _data(data: NotebookNode, width: int) -> list[Row]:
+def _data(data: NotebookNode, width: int) -> tuple[list[Row], Table | str | None, bool]:
+    """Return the rows, the table or text they show if any, and whether it is shortened."""
     if "text/markdown" in data:
-        return _markdown(data["text/markdown"], width)
+        return _markdown(data["text/markdown"], width), None, False
     if table := parse_table(data.get("text/html", "")):
-        return _table(table, width)
+        head, body, shortened = _table(table, width)
+        return head + body, table, shortened
     if "text/plain" in data:
         # Other objects with an HTML form are mostly tables, which wrapping would make unreadable.
-        return _terminal_text(data["text/plain"], width, cut="text/html" in data)
+        text = data["text/plain"]
+        rows, shortened = _short_text(text, width, cut="text/html" in data)
+        return rows, text, shortened
     if not data:
-        return []
-    return _cut(Text.styled(_clean(f"[output not shown: {', '.join(data)}]"), _DIM), width)
+        return [], None, False
+    note = Text.styled(_clean(f"[output not shown: {', '.join(data)}]"), _DIM)
+    return _cut(note, width), None, False
+
+
+def _more(count: int, what: str, width: int) -> list[Row]:
+    """The line that stands for what is left out."""
+    note = f"… {count} more {what}{'s' if count > 1 else ''} · z opens"
+    return _cut(Text.styled(note, _DIM), width)
 
 
 # Text
@@ -236,24 +306,88 @@ def _clean(text: str) -> str:
     return _SURROGATE.sub("\ufffd", text)
 
 
-def _terminal_text(text: str, width: int, *, cut: bool = False) -> list[Row]:
-    """Show program output as a terminal would, with colours and carriage returns."""
-    if not text:
-        return []
+def _short_text(text: str, width: int, *, cut: bool = False) -> tuple[list[Row], bool]:
+    """Show program output, or only its first and last lines; also return if it is shortened."""
+    lines = text.removesuffix("\n").split("\n")
+    if len(lines) <= _TEXT_LINES:
+        return _terminal_text(text, width, cut=cut)
     decoder = AnsiDecoder()
+    first, _ = _terminal_lines(lines[:_TEXT_ENDS], width, decoder, cut=cut)
+    # Colours set in the lines left out still apply after them.
+    left_out = "\n".join(lines[_TEXT_ENDS:-_TEXT_ENDS])
+    if "\x1b" in left_out:
+        for found in _CONTROLS_BUT_SGR.finditer(_ERASE_LINE.sub("", left_out)):
+            if found[1]:
+                decoder.style = _restyle(decoder.style, found[1])
+    last, _ = _terminal_lines(lines[-_TEXT_ENDS:], width, decoder, cut=cut)
+    return first + _more(len(lines) - 2 * _TEXT_ENDS, "line", width) + last, True
+
+
+def _terminal_text(text: str, width: int | None, *, cut: bool = False) -> tuple[list[Row], bool]:
+    """Show all of a program's output; see `_terminal_lines`."""
+    if not text:
+        return [], False
+    return _terminal_lines(text.removesuffix("\n").split("\n"), width, AnsiDecoder(), cut=cut)
+
+
+def _terminal_lines(
+    lines: Iterable[str], width: int | None, decoder: AnsiDecoder, *, cut: bool = False
+) -> tuple[list[Row], bool]:
+    """Show lines as a terminal would, with colours and carriage returns.
+
+    Lines wider than `width` wrap, or are cut if `cut` is set. Also return whether any was cut.
+    Without a width, every line is one row.
+    """
     rows: list[Row] = []
-    for line in text.removesuffix("\n").split("\n"):
-        # Most output is plain; this keeps very long logs fast.
-        if not decoder.style and len(line) <= width and line.isascii() and line.isprintable():
-            rows.append([Segment(line)] if line else [])
+    shortened = False
+    for line in lines:
+        # Most output is plain or has only colours; this keeps very long logs fast.
+        simple = line.expandtabs(_TAB) if line.isascii() else line
+        fits = width is None or (len(simple) <= width and simple.isascii())
+        if not decoder.style and fits and simple.isprintable():
+            rows.append([Segment(simple)] if simple else [])
+            continue
+        if width is None and (row := _coloured(line, decoder)) is not None:
+            rows.append(row)
             continue
         shown = _overwrite(line, decoder)
-        # Tracebacks start with a rule of dashes that is wider than most panes.
+        if width is None:
+            rows.append(list(shown.render(_CONSOLE)))
+            continue
+        # Tracebacks start with a rule of dashes that is wider than most panes. A shorter one
+        # says as much, so it does not count as cut.
         rule = shown.plain and not shown.plain.strip("-")
         if rule:
             shown.truncate(width, overflow="crop")
-        rows += _cut(shown, width) if cut else _wrap(shown, width)
-    return rows
+        if cut:
+            shortened |= shown.cell_len > width
+            rows += _cut(shown, width)
+        else:
+            rows += _wrap(shown, width)
+    return rows, shortened
+
+
+def _coloured(line: str, decoder: AnsiDecoder) -> Row | None:
+    """Decode a line with no other codes than colours; None if it has any."""
+    parts = _SGR_CODES.split(line)  # text and codes by turns
+    if not all(text.isprintable() for text in parts[::2]):
+        return None
+    row = []
+    for i, part in enumerate(parts):
+        if i % 2:
+            decoder.style = _restyle(decoder.style, part)
+        elif part:
+            row.append(Segment(part, decoder.style))
+    return row
+
+
+@lru_cache(maxsize=1024)
+def _restyle(style: Style, code: str) -> Style:
+    """The style after a colour code. Long logs repeat a few of them very often."""
+    decoder = AnsiDecoder()
+    decoder.style = style
+    decoder.decode_line(code)
+    return decoder.style
 
 
 def _overwrite(line: str, decoder: AnsiDecoder) -> Text:
@@ -336,16 +470,23 @@ def _highlight(source: str) -> Text:
 # Tables
 
 
-def _table(table: Table, width: int) -> list[Row]:
-    """Align the columns, and shorten text columns if the table is wider than the pane."""
+def _table(table: Table, width: int | None) -> tuple[list[Row], list[Row], bool]:
+    """Align the columns. Return the head, the body and whether anything is shortened.
+
+    With a width, only the first rows are shown, and text columns are made narrower if needed.
+    """
+    body = table.body if width is None else table.body[:_TABLE_ROWS]
     head = [[_cell(text) for text in row] for row in table.head]
-    lines = [[_cell(text) for text in row] for row in table.body]
+    lines = [[_cell(text) for text in row] for row in body]
     columns = list(zip(*head, *lines, strict=True))
     widths = [max(map(cell_len, column)) for column in columns]
     values = [[text for text in column if text] for column in zip(*lines, strict=True)]
     numeric = [bool(column) and all(map(_NUMBER.fullmatch, column)) for column in values]
     numeric = numeric or [False] * len(columns)
-    excess = sum(widths) + len(_TABLE_GAP) * (len(widths) - 1) - width
+    gaps = len(_TABLE_GAP) * (len(widths) - 1)
+    excess = 0 if width is None else sum(widths) + gaps - width
+    left_out = len(table.body) - len(body)
+    shortened = excess > 0 or left_out > 0
     while excess > 0:
         text_columns = [i for i, number in enumerate(numeric) if not number]
         widest = max(text_columns, key=widths.__getitem__, default=None)
@@ -353,22 +494,33 @@ def _table(table: Table, width: int) -> list[Row]:
             break
         widths[widest] -= 1
         excess -= 1
+    total = sum(widths) + gaps
+    if width is not None:
+        total = min(total, width)
 
-    def show(row: list[str], style: str) -> Row:
-        line = Text(style=style)
-        for i, (text, size, number) in enumerate(zip(row, widths, numeric, strict=True)):
-            part = Text(text)
-            part.truncate(size, overflow="ellipsis")
-            part.align("right" if number else "left", size)
-            line.append(_TABLE_GAP if i else "").append_text(part)
-        return _cut(line, width)[0]
+    def show(row: list[str], style: Style | None = None) -> Row:
+        parts = []
+        for text, size, number in zip(row, widths, numeric, strict=True):
+            text = _shorten(text, size)
+            blank = " " * (size - cell_len(text))
+            parts.append(blank + text if number else text + blank)
+        return [Segment(_shorten(_TABLE_GAP.join(parts), total), style)]
 
-    rows = _wrap(Text(_cell(table.caption), "dim"), width) if table.caption else []
-    rows += [show(row, "bold") for row in head]
+    top = []
+    if table.caption:
+        caption = Text(_cell(table.caption), _DIM)
+        top = [list(caption.render(_CONSOLE))] if width is None else _wrap(caption, width)
+    top += [show(row, Style(bold=True)) for row in head]
     if head:
-        rule = sum(widths) + len(_TABLE_GAP) * (len(widths) - 1)
-        rows.append([Segment("─" * min(rule, width), _DIM)])
-    return rows + [show(row, "") for row in lines]
+        top.append([Segment("─" * total, _DIM)])
+    rows = [show(row) for row in lines]
+    if width is not None and left_out:
+        rows += _more(left_out, "row", width)
+    return top, rows, shortened
+
+
+def _shorten(text: str, width: int) -> str:
+    return text if cell_len(text) <= width else set_cell_size(text, width - 1) + "…"
 
 
 def _cell(text: str) -> str:

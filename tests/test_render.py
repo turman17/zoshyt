@@ -2,6 +2,7 @@ import base64
 import re
 import struct
 import zlib
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -13,7 +14,8 @@ from rich.segment import Segment
 from zoshyt import store
 from zoshyt.viewer import render
 from zoshyt.viewer.layout import CellSize, Size
-from zoshyt.viewer.render import Page, Renderer, to_ansi
+from zoshyt.viewer.render import Page, Renderer, open_full, to_ansi
+from zoshyt.viewer.table import Table
 
 CELL = CellSize(width=10, height=20)
 WIDTH = 44
@@ -87,7 +89,7 @@ def test_first_row_of_each_cell_is_reported() -> None:
 
 
 def test_empty_notebook_has_no_rows() -> None:
-    assert page() == Page(rows=[], plots=[], starts=[])
+    assert page() == Page(rows=[], plots=[], starts=[], outputs=[])
 
 
 def test_number_column_grows_for_large_notebooks() -> None:
@@ -334,6 +336,145 @@ def test_wide_characters_wrap_at_the_column_width() -> None:
     assert [cell_len(row) for row in rows] == [40, 20]
 
 
+# Shortened outputs
+
+
+def table_html(rows: int, name: str = "n") -> str:
+    lines = "".join(f"<tr><td>{name}{i}</td><td>{i}</td></tr>" for i in range(rows))
+    head = "<thead><tr><th>name</th><th>value</th></tr></thead>"
+    return f"<table>{head}<tbody>{lines}</tbody></table>"
+
+
+def table(rows: int, name: str = "n") -> NotebookNode:
+    return display(text_html=table_html(rows, name), text_plain="x")
+
+
+def numbered(count: int) -> str:
+    return "".join(f"line {i}\n" for i in range(count))
+
+
+def texts(rows: list[render.Row]) -> list[str]:
+    return ["".join(s.text for s in row).rstrip() for row in rows]
+
+
+def test_long_table_shows_its_head_and_first_rows() -> None:
+    shown = page(code("x", table(100)))
+    rows = body(shown)[2:]
+    assert rows[:3] == ["name  value", "─" * 11, "n0        0"]
+    assert rows[21:] == ["n19      19", "… 80 more rows · z opens"]
+    note = style_of(shown, "more rows").style
+    assert note is not None and note.dim
+
+
+def test_table_is_shortened_only_above_the_limit() -> None:
+    assert output(table(20))[-1] == "n19      19"
+    assert output(table(21))[-2:] == ["n19      19", "… 1 more row · z opens"]
+
+
+@pytest.mark.parametrize("make", [stream, lambda text: display(text_plain=text)])
+def test_long_text_shows_its_first_and_last_lines(make: Callable[[str], NotebookNode]) -> None:
+    assert output(make(numbered(30))) == numbered(30).splitlines()
+    lines = numbered(31).splitlines()
+    assert output(make(numbered(31))) == [*lines[:10], "… 11 more lines · z opens", *lines[-10:]]
+
+
+def test_colour_continues_over_the_lines_left_out() -> None:
+    lines = [f"line {i}" for i in range(40)]
+    lines[5] = "\x1b[31m" + lines[5]
+    lines[15] = "\x1b[32m" + lines[15]
+    shown = page(code("x", stream("\n".join(lines))))
+    assert "\x1b[31mline 9" in to_ansi(shown.rows[11])
+    assert "\x1b[32mline 30" in to_ansi(shown.rows[13])
+
+
+def test_traceback_is_never_shortened() -> None:
+    error = new_output("error", ename="E", evalue="", traceback=[numbered(200)])
+    shown = page(code("x", error))
+    assert body(shown)[2:] == numbered(200).splitlines()
+    assert shown.outputs == []
+
+
+def test_outputs_report_where_they_are_and_whether_they_can_be_opened() -> None:
+    image = png(400, 200)
+    cell = code("a", stream("short\n"), table(21), plot(image), stream(numbered(31)))
+    shown = page(code("first"), cell)
+    assert [(o.cell_id, o.number, o.openable) for o in shown.outputs] == [
+        (cell.id, 0, False),
+        (cell.id, 1, True),
+        (cell.id, 2, True),
+        (cell.id, 3, True),
+    ]
+    rows = [o.rows for o in shown.outputs]
+    assert rows == [range(4, 5), range(5, 28), range(28, 38), range(38, 59)]
+    assert plain(shown)[rows[1][-1]].endswith("1 more row · z opens")
+    assert rows[2][0] == shown.plots[0].row
+    assert {o.columns for o in shown.outputs} == {range(GUTTER, WIDTH)}
+    _, second, third, last = (o.content for o in shown.outputs)
+    assert isinstance(second, Table) and len(second.body) == 21
+    assert third == image
+    assert last == numbered(31)
+
+
+def test_table_with_only_shortened_names_can_be_opened() -> None:
+    name = "long name " * 10
+    [shown] = page(code("x", table(2, name))).outputs
+    assert shown.openable
+    full = open_full(shown.content)
+    assert texts(full.body) == [f"{name}0      0", f"{name}1      1"]
+
+
+def test_text_that_wraps_is_whole_but_a_cut_line_can_be_opened() -> None:
+    long = "word " * 20 + "end"
+    [wrapped] = page(code("x", stream(long))).outputs
+    [cut] = page(code("x", display(text_html="<b>x</b>", text_plain=long))).outputs
+    assert not wrapped.openable
+    assert cut.openable
+    assert texts(open_full(cut.content).body) == [long]
+
+
+def test_output_without_a_full_form_is_not_reported() -> None:
+    cell = code("x", plot(b"bad"), display(text_markdown="# a"), display(text_html="<b>a</b>"))
+    assert page(cell).outputs == []
+    assert page(code("x", plot(png(4, 2))), cell=None).outputs == []
+
+
+def test_full_table_has_its_head_apart_and_nothing_shortened() -> None:
+    [shown] = page(code("x", table(100, "name " * 20))).outputs
+    full = open_full(shown.content)
+    assert texts(full.head) == ["name" + " " * 100 + "value", "─" * 109]
+    assert len(full.body) == 100
+    assert full.width == 109
+    assert {Segment.get_line_length(row) for row in [*full.head, *full.body]} == {109}
+    assert not any("…" in row for row in texts(full.body))
+
+
+def test_full_text_has_one_row_for_each_line() -> None:
+    text = "\x1b[31mred " + "日本" * 50 + "\nstill\x1b[0m\n10%\r99%\n\na\tb\n" + "-" * 90
+    full = open_full(text)
+    assert full.head == []
+    assert texts(full.body) == ["red " + "日本" * 50, "still", "99%", "", "a       b", "-" * 90]
+    assert "\x1b[31mstill" in to_ansi(full.body[1])
+    assert full.width == 204
+
+
+def test_opened_empty_text_has_no_rows() -> None:
+    assert open_full("") == ([], [], 0)
+
+
+@pytest.mark.parametrize("width", [1, 5, 14, 20])
+def test_shortened_outputs_fit_a_narrow_pane(width: int) -> None:
+    shown = page(code("x", table(30, "日本 "), stream(numbered(40))), width=width)
+    assert max(Segment.get_line_length(row) for row in shown.rows) <= width
+
+
+def test_cached_outputs_move_with_their_cell() -> None:
+    cell = code("x", stream(numbered(31)))
+    renderer = Renderer()
+    renderer.render(new_notebook(cells=[cell]), WIDTH, 50, CELL)
+    moved = renderer.render(new_notebook(cells=[code("new"), cell]), WIDTH, 50, CELL)
+    assert [o.rows for o in moved.outputs] == [range(4, 25)]
+
+
 # Untrusted content
 
 EVIL = [
@@ -369,7 +510,10 @@ def test_only_colour_codes_survive(evil: str) -> None:
             for form in ("{}", "# {}", "`{}`", "```{0}\n{0}\n```", "[{0}](<http://{0}>)", "- {}")
         ],
     )
-    sent = "".join(to_ansi(row) for row in shown.rows)
+    opened = [open_full(o.content) for o in shown.outputs]
+    opened.append(open_full(Table(text, [[text]], [[text]])))
+    rows = [row for full in opened for row in [*full.head, *full.body]]
+    sent = "".join(to_ansi(row) for row in [*shown.rows, *rows])
     sent.encode()  # what the viewer writes must be valid UTF-8
     left = re.sub(r"\x1b\[[0-9;]*m", "", sent)
     assert not re.search(r"[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]", left)

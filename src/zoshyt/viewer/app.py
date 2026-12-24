@@ -228,7 +228,7 @@ class View:
         self._stamp: tuple[int, int, int] | None = None
         self._nb: NotebookNode | None = None
         self._ids: list[str] = []
-        self._page = Page([], [], [])
+        self._page = Page([], [], [], [])
         self._renderer = Renderer()
         self._columns, self._lines, self.cell = 80, 24, None
         self.shade: str | None = None  # the background of code; set before the first resize

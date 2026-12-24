@@ -17,7 +17,7 @@ import pytest
 from nbformat import NotebookNode
 from nbformat.v4 import new_code_cell, new_markdown_cell, new_notebook, new_output
 
-from zoshyt.viewer.app import Keys, View, draw
+from zoshyt.viewer.app import Click, Keys, View, draw
 from zoshyt.viewer.kitty import Images
 from zoshyt.viewer.layout import CellSize
 
@@ -134,6 +134,42 @@ def test_a_late_terminal_reply_is_not_read_as_keys() -> None:
 
 def test_unknown_sequences_are_ignored() -> None:
     assert Keys().feed(b"\x1b[1;5C\x1b[200~\xd0\xb9j") == ["j"]
+
+
+@pytest.mark.parametrize(
+    ("data", "event"),
+    [
+        (b"\x1b[<64;5;7M", "wheelup"),
+        (b"\x1b[<65;5;7M", "wheeldown"),
+        (b"\x1b[<81;5;7M", "wheeldown"),  # with Ctrl
+        (b"\x1b[<0;5;7M", Click(row=6, column=4)),
+        (b"\x1b[<0;223;1000M", Click(row=999, column=222)),
+    ],
+)
+def test_mouse_events_are_read_even_one_byte_at_a_time(data: bytes, event: str | Click) -> None:
+    keys = Keys()
+    assert keys.feed(data) == [event]
+    assert [e for i in range(len(data)) for e in keys.feed(data[i : i + 1])] == [event]
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        b"\x1b[<0;5;7m",  # release
+        b"\x1b[<1;5;7M",  # middle button
+        b"\x1b[<2;5;7M",  # right button
+        b"\x1b[<4;5;7M",  # Shift
+        b"\x1b[<8;5;7M",  # Alt
+        b"\x1b[<16;5;7M",  # Ctrl
+        b"\x1b[<32;5;7M",  # motion
+        b"\x1b[<66;5;7M",  # wheel to the left
+        b"\x1b[<128;5;7M",  # extra button
+        b"\x1b[<0;5M",
+        b"\x1b[<0;" + b"9" * 5000 + b";7M",
+    ],
+)
+def test_other_mouse_events_are_ignored(data: bytes) -> None:
+    assert Keys().feed(data + b"j") == ["j"]
 
 
 # Scrolling and selection
@@ -486,6 +522,123 @@ def test_a_frame_is_synchronized_with_text_before_images(path: Path) -> None:
     assert b"a=d,d=I" in draw(view, images)
 
 
+# Mouse
+
+
+def test_the_wheel_scrolls_three_rows(ten: Path) -> None:
+    view = _open(ten)
+    _press(view, "wheeldown", "wheeldown")
+    assert view.scroll == 6
+    _press(view, "wheelup")
+    assert view.scroll == 3
+    _press(view, "wheelup", "wheelup")
+    assert view.scroll == 0
+
+
+def test_a_click_selects_without_moving_the_view(ten: Path) -> None:
+    view = _open(ten, lines=12)
+    _press(view, "down", "down")
+    view.changed = False
+    view.click(10, 20)  # the last row in view, where only the start of cell 4 is visible
+    assert view.changed
+    assert "cell 4/10" in _text(view)[-1]
+    assert view.scroll == 2
+    view.click(0, 20)  # the last visible row of cell 1
+    assert "cell 1/10" in _text(view)[-1]
+    assert view.scroll == 2
+
+
+@pytest.mark.parametrize("column", [1, 20])
+def test_clicks_outside_the_cells_do_nothing(path: Path, column: int) -> None:
+    _save(path, _code("a"), _code("b"))
+    view = _open(path)
+    _press(view, "j", "z")  # leaves a message in the status line
+    before = view.lines()
+    view.changed = False
+    for row in (3, 7, 9, 10, 500):  # between the cells, below them, the status line, outside
+        view.click(row, column)
+    assert not view.changed
+    assert view.lines() == before
+
+
+def test_clicks_on_an_empty_view_do_nothing(path: Path) -> None:
+    view = _open(path)
+    view.click(0, 0)
+    _press(view, "wheeldown", "wheelup")
+    assert "cell 0/0" in _text(view)[-1]
+
+
+def test_a_click_on_a_plot_zooms_that_plot(path: Path) -> None:
+    first, second = _png(400, 200), _png(400, 210)
+    _save(path, _code("a", 1), _plot("p", first, second, first))
+    view = _open(path, lines=61)
+    shown = view.plots()
+    assert [png for png, _, _ in shown] == [first, second, first]
+    _, column, part = shown[1]
+    corners = [
+        (part.row, column),
+        (part.row + part.rows - 1, column + part.columns - 1),
+    ]
+    for row, col in corners:
+        view.click(row, col)
+        assert [png for png, _, _ in view.plots()] == [second]
+        assert "cell 2/2" in _text(view)[-1]
+        view.click(row, col)
+        assert view.plots() == shown
+
+
+def test_a_click_beside_a_narrow_plot_only_selects(path: Path) -> None:
+    _save(path, _code("a", 1), _plot("p", _png(100, 400)))
+    view = _open(path)
+    [(_, column, part)] = shown = view.plots()
+    view.click(part.row, column + part.columns)
+    assert view.plots() == shown
+    assert "cell 2/2" in _text(view)[-1]
+
+
+@pytest.mark.parametrize("row", [0, 9, 10])
+def test_any_click_closes_the_zoom_but_the_wheel_does_nothing(path: Path, row: int) -> None:
+    _save(path, _plot("p", _png()), _code("b", 30))
+    view = _open(path)
+    small = view.plots()
+    _press(view, "z")
+    view.changed = False
+    _press(view, "wheeldown", "wheelup", "wheeldown")
+    assert not view.changed
+    assert view.plots() != small
+    view.click(row, 1)
+    assert view.changed
+    assert view.plots() == small
+    assert "cell 1/2" in _text(view)[-1]
+    assert "p_0" in _text(view)[0]
+
+
+def test_a_click_on_the_number_column_folds_and_unfolds(ten: Path) -> None:
+    view = _open(ten)
+    view.click(4, 3)
+    assert "3 lines" in _text(view)[4]
+    assert "cell 2/10" in _text(view)[-1]
+    view.click(4, 0)
+    assert "c1_2" in _text(view)[6]
+    view.click(4, 4)  # the first column of the code
+    assert "c1_2" in _text(view)[6]
+
+
+def test_a_click_on_the_number_of_a_markdown_cell_only_selects(path: Path) -> None:
+    _save(path, _code("a"), new_markdown_cell("one\n\ntwo"))
+    view = _open(path)
+    before = _text(view)
+    view.click(4, 1)
+    assert "cell 2/2" in _text(view)[-1]
+    assert [line[4:] for line in _text(view)[:-1]] == [line[4:] for line in before[:-1]]
+
+
+def test_a_click_does_not_fold_without_a_number_column(ten: Path) -> None:
+    view = _open(ten, columns=10)
+    view.click(4, 0)
+    assert "c1_2" in _text(view)[6]
+
+
 # The real loop in a pseudo-terminal
 
 _START = """
@@ -515,7 +668,8 @@ class Pane:
     def __init__(self, path: Path, setup: str) -> None:
         self.master, self.slave = os.openpty()
         self.size(60, 11)
-        self.output = b""
+        self.output = b""  # since the last `send`
+        self.log = b""  # everything
         self.process = subprocess.Popen(
             [sys.executable, "-c", _START.format(setup=setup), str(path)],
             stdin=self.slave,
@@ -538,6 +692,7 @@ class Pane:
             if select.select([self.master], [], [], 0.02)[0]:
                 data = os.read(self.master, 65536)
                 self.output += data
+                self.log += data
                 if b"\x1b[16t" in data:
                     os.write(self.master, _REPLY)
 
@@ -551,11 +706,15 @@ class Pane:
             if not data:
                 break
             self.output += data
+            self.log += data
         return self.process.returncode
 
     def assert_restored(self) -> None:
         assert self.output.count(b"\x1b[?1049l") == 1
         assert b"\x1b[?25h" in self.output
+        for mode in (b"1000", b"1006"):
+            assert self.log.count(b"\x1b[?%sh" % mode) == 1
+            assert self.log.rindex(b"\x1b[?%sl" % mode) > self.log.index(b"\x1b[?%sh" % mode)
         assert b"settings restored: True" in self.output
 
 
@@ -614,6 +773,22 @@ def test_pane_joins_an_arrow_key_split_over_reads(ten: Path, start: Callable[...
     pane.send(b"\x1b")
     os.write(pane.master, b"[6~")
     pane.wait_for(b"c4_0")
+
+
+def test_pane_draws_a_burst_of_wheel_events_together(ten: Path, start: Callable[..., Pane]) -> None:
+    pane = start(ten)
+    pane.wait_for(b"cell 1/10")
+    pane.send(b"\x1b[<65;5;5M" * 9)
+    pane.wait_for(b"c9_0")
+    assert pane.output.count(b"\x1b[?2026h") < 4
+
+
+def test_pane_joins_a_click_split_over_reads(ten: Path, start: Callable[..., Pane]) -> None:
+    pane = start(ten)
+    pane.wait_for(b"cell 1/10")
+    pane.send(b"\x1b[<0;1")
+    os.write(pane.master, b"0;5M")
+    pane.wait_for(b"cell 2/10")
 
 
 @pytest.mark.parametrize(

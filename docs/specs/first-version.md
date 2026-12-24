@@ -11,6 +11,7 @@ Viewer: `zoshyt open <file.ipynb>`
 - [ ] A file change from any program appears within 1 second. The view follows new cells if it was at the bottom; otherwise it keeps its position.
 - [ ] A half-written file never crashes the viewer or blanks the last good view.
 - [ ] Keys: `j/k` cell, arrows/PgUp/PgDn scroll, `g/G` top/bottom, `enter` fold code, `r` rerun cell, `z` zoom plot, `q` quit.
+- [ ] Mouse: the wheel scrolls, a click selects a cell, a click on a plot zooms it (any click closes the zoom), a click on a code cell's number folds it.
 - [ ] Without Kitty graphics, plots show as a one-line placeholder.
 
 CLI for the agent

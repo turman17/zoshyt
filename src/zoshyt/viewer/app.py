@@ -17,6 +17,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from types import FrameType
+from typing import NamedTuple
 
 from nbformat import NotebookNode
 from rich.segment import Segment
@@ -31,15 +32,24 @@ from zoshyt.viewer.render import Page, Plot, Renderer, Row, to_ansi
 _POLL_SECONDS = 0.25
 # How long the rest of an escape sequence may take to arrive.
 _ESCAPE_SECONDS = 0.05
+_WHEEL_ROWS = 3
 _HINTS = "q quit  j/k cell  ⏎ fold  z zoom  ↑↓ scroll  g/G ends"
 
 _SELECTED = Style(color="cyan", bold=True)
 _REVERSE = Style(reverse=True)
 
 # Alternate screen, hidden cursor, no automatic wrap: a line that is too wide must not scroll.
-_ENTER = b"\x1b[?1049h\x1b[?25l\x1b[?7l"
-_LEAVE = b"\x1b[?2026l\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l"
+# Then mouse buttons and wheel (1000), with coordinates as decimal numbers (1006).
+_ENTER = b"\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?1000h\x1b[?1006h"
+_LEAVE = b"\x1b[?1006l\x1b[?1000l\x1b[?2026l\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l"
 _QUIT_SIGNALS = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
+
+
+class Click(NamedTuple):
+    """A press of the left mouse button; row and column count from 0."""
+
+    row: int
+    column: int
 
 
 class View:
@@ -106,13 +116,33 @@ class View:
         self.changed = True
 
     def press(self, key: str) -> None:
-        """Handle one key, as named by `Keys`; unknown keys do nothing."""
+        """Handle one key or wheel step, as named by `Keys`; unknown keys do nothing."""
+        if self._zoom and key in ("wheelup", "wheeldown"):
+            return
         before = self._state()
         self._message = ""
         if self._zoom:
             self._zoom = None  # any key closes the zoomed plot
         elif self._ids:
             self._act(key)
+        self.changed |= self._state() != before
+
+    def click(self, row: int, column: int) -> None:
+        """Handle a left click on this terminal line and column."""
+        before = self._state()
+        if self._zoom:
+            self._zoom = None
+        elif (index := self._cell_at(row)) is not None:
+            self._message = ""
+            self._selected = index  # it is in view already, so the view does not move
+            page_row = self.scroll + row
+            for number, plot in enumerate(self._cell_plots(index)):
+                rows = range(plot.row, plot.row + plot.size.rows)
+                columns = range(plot.column, plot.column + plot.size.columns)
+                if page_row in rows and column in columns:
+                    self._zoom = self._ids[index], number
+            if column < self._number_width():
+                self._fold()
         self.changed |= self._state() != before
 
     def _state(self) -> tuple[object, ...]:
@@ -129,6 +159,10 @@ class View:
                 self._scroll_to(self.scroll - 1)
             case "down":
                 self._scroll_to(self.scroll + 1)
+            case "wheelup":
+                self._scroll_to(self.scroll - _WHEEL_ROWS)
+            case "wheeldown":
+                self._scroll_to(self.scroll + _WHEEL_ROWS)
             case "pageup":
                 self._scroll_to(self.scroll - page)
             case "pagedown":
@@ -157,6 +191,21 @@ class View:
         starts = self._page.starts
         last = index == len(starts) - 1
         return starts[index], len(self._page.rows) if last else starts[index + 1] - 1
+
+    def _cell_at(self, line: int) -> int | None:
+        """The cell on this terminal line; None on a blank row between cells or the status line."""
+        row = self.scroll + line
+        if not self._ids or line >= self._lines - 1:
+            return None
+        index = bisect_right(self._page.starts, row) - 1
+        return index if row < self._extent(index)[1] else None
+
+    def _number_width(self) -> int:
+        """The width of the cell number column; 0 if the pane is too narrow to have one."""
+        # With the column, the page's first row begins with a label such as "  1 ".
+        first = self._page.rows[0] if self._page.rows else []
+        label = first[0].text if first else ""
+        return len(label) if len(label) > 3 and label.strip() == "1" else 0
 
     def _scroll_to(self, row: int) -> None:
         """Scroll, and move the selection to the nearest cell in view."""
@@ -288,9 +337,7 @@ class View:
     def _mark(self, rows: list[Row]) -> list[Row]:
         """Draw a bar beside the selected cell; `rows` are the ones in view."""
         start, end = self._extent(self._selected)
-        # The page's first row begins with the label "  1 " unless the pane is too narrow.
-        label = self._page.rows[0][0].text if self._page.rows[0] else ""
-        numbered = len(label) > 3 and label.strip() == "1"
+        numbered = self._number_width() > 0
         marked = list(rows)
         for i in range(max(0, start - self.scroll), min(len(rows), end - self.scroll)):
             row = rows[i]
@@ -347,7 +394,10 @@ def draw(view: View, images: Images) -> bytes:
 
 
 class Keys:
-    """Turns terminal input into key names, joining sequences that are split over reads."""
+    """Turns terminal input into key names and clicks, joining sequences split over reads.
+
+    Wheel steps are the keys "wheelup" and "wheeldown".
+    """
 
     _NAMES = {
         b"\x1b[A": "up",
@@ -366,6 +416,11 @@ class Keys:
     )
     _PARTIAL = re.compile(rb"\x1b(?:\[[0-?]*[ -/]*|O|[P\]X^_][^\x07\x1b]*\x1b?)?")
 
+    _MOUSE_PRESS = re.compile(rb"\x1b\[<(\d{1,5});(\d{1,5});(\d{1,5})M")
+    # Shift, Alt and Ctrl are added to the button number.
+    _MODIFIERS = 4 | 8 | 16
+    _WHEEL = {64: "wheelup", 65: "wheeldown"}
+
     def __init__(self) -> None:
         self._buffer = b""
 
@@ -374,30 +429,43 @@ class Keys:
         """Whether an unfinished sequence is waiting for more input."""
         return bool(self._buffer)
 
-    def feed(self, data: bytes) -> list[str]:
-        """Return the keys completed by `data`."""
+    def feed(self, data: bytes) -> list[str | Click]:
+        """Return the keys and clicks completed by `data`."""
         data = self._buffer + data
         self._buffer = b""
-        keys = []
+        events: list[str | Click] = []
         at = 0
         while at < len(data):
             found = self._TOKEN.match(data, at)
             if found:
                 at = found.end()
-                keys.append(self._NAMES.get(found[0]) or found[0].decode("ascii", "ignore"))
+                event = self._event(found[0])
+                if event:
+                    events.append(event)
             elif self._PARTIAL.fullmatch(data, at):
                 self._buffer = data[at:]
                 break
             else:
                 at += 1
-                keys.append("esc")
-        return [key for key in keys if key and (key in self._NAMES.values() or key.isprintable())]
+                events.append("esc")
+        return events
 
-    def flush(self) -> list[str]:
+    def _event(self, token: bytes) -> str | Click | None:
+        if token in self._NAMES:
+            return self._NAMES[token]
+        if mouse := self._MOUSE_PRESS.fullmatch(token):
+            button, column, row = (int(number) for number in mouse.groups())
+            if button == 0:
+                return Click(row - 1, column - 1)
+            return self._WHEEL.get(button & ~self._MODIFIERS)
+        key = token.decode("ascii", "ignore")
+        return key if key.isprintable() else None
+
+    def flush(self) -> list[str | Click]:
         """Give up on an unfinished sequence; a single escape code is the Esc key."""
-        keys = ["esc"] if self._buffer == b"\x1b" else []
+        escape = self._buffer == b"\x1b"
         self._buffer = b""
-        return keys
+        return ["esc"] if escape else []
 
 
 def open(path: Path) -> int:
@@ -434,20 +502,24 @@ def _loop(
             _write(out_fd, draw(view, images))
         wait = _ESCAPE_SECONDS if keys.pending else max(0.0, next_poll - time.monotonic())
         ready = select.select([in_fd, wake_fd], [], [], wait)[0]
-        pressed: list[str] = []
+        events: list[str | Click] = []
         if wake_fd in ready:
             os.read(wake_fd, 1024)
         if in_fd in ready:
             data = _read(in_fd)
             if not data:
                 return 128 + signal.SIGHUP
-            pressed = keys.feed(data)
+            events = keys.feed(data)
         elif not ready and keys.pending:
-            pressed = keys.flush()
-        for key in pressed:
-            if key == "q":
+            events = keys.flush()
+        # All events of one read share the next frame, so fast scrolling does not lag.
+        for event in events:
+            if event == "q":
                 return 0
-            view.press(key)
+            if isinstance(event, Click):
+                view.click(*event)
+            else:
+                view.press(event)
 
 
 def _fit_terminal(view: View, out_fd: int, cell: CellSize | None) -> None:

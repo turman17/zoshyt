@@ -47,6 +47,28 @@ def zoshyt(*args: str | Path, stdin: str = "") -> tuple[int, str, str]:
     return done.returncode, done.stdout, done.stderr
 
 
+def slow_launch(launched: Path) -> str:
+    """Setup for a pane that creates this file when a kernel is launched, then takes a while."""
+    # The process id is recorded right after this first look at the new process.
+    return f"""
+import pathlib, time
+from zoshyt import kernel
+look = kernel._process
+def slow(pid):
+    pathlib.Path({str(launched)!r}).touch()
+    time.sleep(0.5)
+    return look(pid)
+kernel._process = slow
+"""
+
+
+def wait_for_file(file: Path) -> None:
+    deadline = time.monotonic() + 20
+    while not file.exists():
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+
+
 def assert_clean_exit(pane: Pane, code: int) -> None:
     assert pane.wait_exit() == code
     pane.assert_restored()
@@ -93,6 +115,27 @@ def test_the_view_does_not_freeze_during_a_run(path: Path, start: Callable[..., 
     assert slowest < 1
     pane.send(b"i")
     pane.wait_for(b"cell 1 was interrupted")
+
+
+@pytest.mark.parametrize("launch_first", [False, True])
+def test_i_while_the_kernel_starts_cancels_the_run(
+    path: Path, start: Callable[..., Pane], launch_first: bool
+) -> None:
+    ran = path.with_name("ran")
+    store.add_cell(path, f"open({str(ran)!r}, 'w').close()")
+    store.add_cell(path, "'next'")
+    launched = path.with_name("launched")
+    pane = start(path, slow_launch(launched))
+    pane.send(b"r")
+    if launch_first:
+        wait_for_file(launched)
+    pane.send(b"i")
+    pane.wait_for(b"cell 1 was cancelled")
+    pane.send(b"jr")
+    pane.wait_for(b"cell 2 done")
+    assert not ran.exists()
+    pane.send(b"q")
+    assert_clean_exit(pane, 0)
 
 
 def test_i_interrupts_a_cell_that_a_background_job_started(
@@ -164,23 +207,9 @@ def test_quitting_never_loses_a_kernel_that_was_just_launched(
 ) -> None:
     store.add_cell(path, "1 + 1")
     launched = path.with_name("launched")
-    # The process id is recorded right after this first look at the new process.
-    slow = f"""
-import pathlib, time
-from zoshyt import kernel
-look = kernel._process
-def slow(pid):
-    pathlib.Path({str(launched)!r}).touch()
-    time.sleep(0.5)
-    return look(pid)
-kernel._process = slow
-"""
-    pane = start(path, slow)
+    pane = start(path, slow_launch(launched))
     pane.send(b"r")
-    deadline = time.monotonic() + 20
-    while not launched.exists():
-        assert time.monotonic() < deadline
-        time.sleep(0.01)
+    wait_for_file(launched)
     pane.send(b"q")
     assert_clean_exit(pane, 0)
     assert kernel.stop(path)

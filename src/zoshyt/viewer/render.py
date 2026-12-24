@@ -276,13 +276,14 @@ def _fit(segments: Iterable[Segment], width: int) -> Row:
 def _code(source: str, width: int, folded: bool) -> list[Row]:
     source = _clean(source).rstrip("\n")
     lines = source.split("\n")
-    if folded and len(lines) > 1:
+    rows = _wrap(_highlight(source), width)
+    if folded and len(rows) > 1:
         first = next((line for line in lines if line.strip()), "")
-        label = Text(f" … {len(lines)} lines", _DIM)
+        label = Text(f" … {len(lines)} line{'s' if len(lines) > 1 else ''}", _DIM)
         text = _highlight(first)
         text.truncate(max(0, width - label.cell_len), overflow="ellipsis")
         return _cut(text.append_text(label), width)
-    return _wrap(_highlight(source), width)
+    return rows
 
 
 def _highlight(source: str) -> Text:

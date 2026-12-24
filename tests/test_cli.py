@@ -150,3 +150,13 @@ def test_cli_import_stays_light() -> None:
         "print([m for m in ('nbformat', 'jupyter_client', 'rich') if m in sys.modules])"
     )
     assert subprocess.check_output([sys.executable, "-c", code], env=ENV) == b"[]\n"
+
+
+@pytest.mark.parametrize("args", [["show"], ["edit", "1"], ["run", "1"], ["show", "1", "FILE"]])
+def test_errors_do_not_pass_on_terminal_codes(tmp_path: Path, args: list[str]) -> None:
+    file = tmp_path / "a\x1b[31mb\x1b]0;title\x07\x9b1mc.ipynb"
+    # The last case is an unknown argument, which argparse reports.
+    result = zoshyt(args[0], file, *(str(file) if a == "FILE" else a for a in args[1:]))
+    assert result.returncode in (1, 2)
+    assert "abc.ipynb" in result.stderr.decode()
+    assert not any(code in result.stderr.decode() for code in "\x1b\x07\x9b")

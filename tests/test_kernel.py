@@ -717,3 +717,42 @@ def kernel_process(pid: int) -> str:
     argv = ["ps", "-o", "command=", "-p", str(pid)]
     command = subprocess.run(argv, capture_output=True, text=True).stdout
     return command if "ipykernel_launcher" in command else ""
+
+
+def test_other_spelling_of_the_name_uses_the_same_kernel(path: Path) -> None:
+    first, second = add(path, "import os; x = os.getpid(); print(x)"), add(path, "print(x)")
+    other = path.with_name("NB.ipynb")
+    if not other.exists():
+        pytest.skip("names are case-sensitive here")
+    assert kernel.run_cell(path, first)
+    assert kernel.run_cell(other, second)
+    assert text(path, first) == text(path, second)
+    assert kernel.stop(other)
+    assert not kernel.stop(path)
+
+
+# Cancelling from another thread
+
+
+def test_a_run_cancelled_before_it_is_sent_never_executes(path: Path) -> None:
+    cell_id = add(path, "print('ran')")
+    asked: list[bool] = []
+
+    def stop(started: bool) -> bool:
+        asked.append(started)
+        return True
+
+    assert kernel.execute(path, cell_id, stop) == (kernel.Outcome.CANCELLED, [])
+    assert asked == [False]
+    ok, outputs = run(path, "print(len(In))")
+    assert ok
+    assert outputs[0].text == "2\n"  # In[0] is always empty, so this is the first cell
+    assert cell(path, cell_id).outputs == []
+
+
+def test_a_run_stopped_while_it_is_sent_is_interrupted_when_it_starts(shared: Path) -> None:
+    cell_id = add(shared, "import time; time.sleep(60)")
+    begun = time.monotonic()
+    result = kernel.execute(shared, cell_id, lambda started: started)
+    assert result.outcome is kernel.Outcome.INTERRUPTED
+    assert time.monotonic() - begun < 30

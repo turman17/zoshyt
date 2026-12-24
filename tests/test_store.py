@@ -178,3 +178,64 @@ def test_runtime_path_is_the_same_through_a_symlink(path: Path, tmp_path: Path) 
     link = tmp_path / "link.ipynb"
     link.symlink_to(path)
     assert store.runtime_path(link, ".json") == store.runtime_path(path, ".json")
+
+
+def other_spellings(path: Path) -> list[Path]:
+    """Names that some file systems treat as the same file."""
+    return [path.with_name("ЗОШИТ É.ipynb"), path.with_name("зошит e\u0301.ipynb")]
+
+
+def test_simultaneous_adds_through_other_spellings_lose_no_cell(tmp_path: Path) -> None:
+    path = tmp_path / "Зошит é.ipynb"
+    spellings = [path, *other_spellings(path)]
+    # Also where they are different files: then each file must get all of its own cells.
+    code = "import sys; from zoshyt import store; print(store.add_cell(*sys.argv[1:])[0])"
+    procs = [
+        subprocess.Popen(
+            [sys.executable, "-c", code, str(spellings[i % 3]), f"c{i}"], stdout=subprocess.PIPE
+        )
+        for i in range(16)
+    ]
+    numbers = [int(p.communicate(timeout=60)[0]) for p in procs]
+    files = list(tmp_path.glob("*.ipynb"))
+    assert sum(len(store.load(f).cells) for f in files) == 16
+    if len(files) == 1:
+        assert sorted(numbers) == list(range(1, 17))
+
+
+def test_runtime_path_is_shared_only_by_spellings_of_one_file(tmp_path: Path) -> None:
+    folder = tmp_path / "Folder"
+    folder.mkdir()
+    path = folder / "Зошит é.ipynb"
+    store.add_cell(path, "x")
+    spellings = other_spellings(path)
+    spellings += [tmp_path / "FOLDER" / p.name for p in spellings]
+    for other in spellings:
+        same_file = other.exists()
+        same_key = store.runtime_path(other, ".pid") == store.runtime_path(path, ".pid")
+        assert same_key == same_file
+        if same_file:
+            store.add_cell(other, "y")  # replaces the file, but must not rename it
+    assert [p.name for p in folder.iterdir()] == [path.name]
+
+
+def test_runtime_path_survives_a_listing_that_misses_the_file(
+    path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Listing a folder while the file in it is replaced may skip the file."""
+    other = path.with_name("NB.ipynb")
+    store.add_cell(path, "x")
+    if not other.exists():
+        pytest.skip("names are case-sensitive here")
+    wanted = store.runtime_path(path, "")
+    listdir, missed = os.listdir, []
+
+    def miss_once(folder: str) -> list[str]:
+        names = listdir(folder)
+        if path.name in names and not missed:
+            missed.append(names.remove(path.name))
+        return names
+
+    monkeypatch.setattr(os, "listdir", miss_once)
+    assert store.runtime_path(other, "") == wanted
+    assert missed

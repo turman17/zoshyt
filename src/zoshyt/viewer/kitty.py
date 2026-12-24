@@ -1,6 +1,6 @@
 """Draw PNG images with the Kitty graphics protocol.
 
-Each PNG is sent to the terminal once; scrolling only sends a new source rectangle. Every
+A PNG stays in the terminal while there is room; scrolling only sends a new source rectangle. Every
 command suppresses the terminal's reply (`q=2`), because replies would arrive as key presses.
 Protocol: https://sw.kovidgoyal.net/kitty/graphics-protocol/
 """
@@ -17,6 +17,9 @@ from collections.abc import Collection, Iterable
 from zoshyt.viewer.layout import CellSize, ImageSize, Slice
 
 _CHUNK = 4096
+# What the images may take in the terminal, which holds them decoded: 4 bytes per pixel. Above
+# its own limit (320 MB in Kitty), a terminal silently deletes images.
+_MAX_BYTES = 64_000_000
 _QUERY_ID = 31
 # Ask whether a 1x1 image would be accepted, then for the cell size in pixels.
 _QUERY = b"\x1b_Gi=%d,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[16t" % _QUERY_ID
@@ -24,14 +27,18 @@ _GRAPHICS_REPLY = re.compile(rb"\x1b_Gi=%d[^;\x1b]*;([^\x1b]*)\x1b\\" % _QUERY_I
 _CELL_REPLY = re.compile(rb"\x1b\[6;(\d+);(\d+)t")
 
 
-def detect_cell_size(in_fd: int, out_fd: int, timeout: float = 0.5) -> CellSize | None:
+def detect_cell_size(
+    in_fd: int, out_fd: int, timeout: float = 0.5
+) -> tuple[CellSize | None, bytes]:
     """Return the cell size in pixels, or None if the terminal cannot show images.
 
-    The terminal must already be in cbreak or raw mode without echo. Keys pressed during the
-    query are lost. Call again after a resize: the font size may have changed.
+    The second value is all other input that arrived meanwhile, such as keys.
+
+    The terminal must already be in cbreak or raw mode without echo. Call again after a resize:
+    the font size may have changed.
     """
     os.write(out_fd, _QUERY)
-    reply = b""
+    size, reply = None, b""
     deadline = time.monotonic() + timeout
     while (left := deadline - time.monotonic()) > 0 and select.select([in_fd], [], [], left)[0]:
         data = os.read(in_fd, 1024)
@@ -41,8 +48,10 @@ def detect_cell_size(in_fd: int, out_fd: int, timeout: float = 0.5) -> CellSize 
         graphics, cell = _GRAPHICS_REPLY.search(reply), _CELL_REPLY.search(reply)
         if graphics and cell:
             height, width = int(cell[1]), int(cell[2])
-            return CellSize(width, height) if graphics[1] == b"OK" and width and height else None
-    return None
+            if graphics[1] == b"OK" and width and height:
+                size = CellSize(width, height)
+            break
+    return size, _CELL_REPLY.sub(b"", _GRAPHICS_REPLY.sub(b"", reply))
 
 
 def png_size(png: bytes) -> ImageSize:
@@ -62,7 +71,7 @@ class Images:
     """
 
     def __init__(self) -> None:
-        self._ids: dict[bytes, int] = {}
+        self._ids: dict[bytes, int] = {}  # the most recently shown last
         self._placed: set[tuple[int, int]] = set()
         # Other programs may share the terminal's ids, so do not start at 1.
         self._next_id = random.randrange(1 << 10, 1 << 31)
@@ -73,6 +82,8 @@ class Images:
         Write the frame's text first: text drawn over a plot can erase it. For the same reason
         every visible plot is placed again in each frame. Moves the cursor.
         """
+        plots = list(plots)
+        freed = self._make_room({png for png, _, _ in plots})
         uploads, places = [], []
         placed: set[tuple[int, int]] = set()
         uses: Counter[int] = Counter()
@@ -88,7 +99,16 @@ class Images:
             places.append(_place(*placement, column, part))
         removed = [_command(f"a=d,d=i,i={i},p={p}") for i, p in sorted(self._placed - placed)]
         self._placed = placed
-        return b"".join(uploads + removed + places)
+        return b"".join([freed, *uploads, *removed, *places])
+
+    def _make_room(self, visible: set[bytes]) -> bytes:
+        """Free the plots shown least recently until all, with the `visible` ones, fit."""
+        kept = [png for png in self._ids if png not in visible]
+        self._ids = {png: self._ids[png] for png in [*kept, *(visible & self._ids.keys())]}
+        size = sum(map(_decoded_bytes, [*kept, *visible]))
+        while kept and size > _MAX_BYTES:
+            size -= _decoded_bytes(kept.pop(0))
+        return self.keep_only([*kept, *visible])
 
     def keep_only(self, pngs: Collection[bytes]) -> bytes:
         """Free the images that are not in `pngs`; call after the notebook changes."""
@@ -100,6 +120,11 @@ class Images:
     def clear(self) -> bytes:
         """Remove and free every image; call before leaving the terminal."""
         return self.keep_only(())
+
+
+def _decoded_bytes(png: bytes) -> int:
+    size = png_size(png)
+    return size.width * size.height * 4
 
 
 def _command(keys: str, payload: bytes = b"") -> bytes:

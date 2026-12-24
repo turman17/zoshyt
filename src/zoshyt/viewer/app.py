@@ -18,6 +18,7 @@ import tty
 from bisect import bisect_right
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
+from functools import partial
 from pathlib import Path
 from queue import Empty, SimpleQueue
 from types import FrameType
@@ -29,6 +30,7 @@ from rich.style import Style
 from rich.text import Text
 
 from zoshyt import store
+from zoshyt.text import plain
 from zoshyt.viewer.kitty import Images, detect_cell_size, png_size
 from zoshyt.viewer.layout import CellSize, Slice, fit_image, visible_slice
 from zoshyt.viewer.render import Page, Plot, Renderer, Row, to_ansi
@@ -65,6 +67,23 @@ class Report(NamedTuple):
     text: str
 
 
+class Zoom(NamedTuple):
+    """The zoomed plot, and where it was among its cell's plots at the last look."""
+
+    cell_id: str
+    png: bytes
+    number: int
+    count: int
+
+
+class Job:
+    """One run of a cell, which can be stopped at any stage."""
+
+    def __init__(self, cell_id: str) -> None:
+        self.cell_id = cell_id
+        self.sent = self.started = self.stopped = False
+
+
 class Runner:
     """Runs and interrupts cells on daemon threads, so that neither can hold up the viewer.
 
@@ -74,19 +93,38 @@ class Runner:
 
     def __init__(self, path: Path) -> None:
         self._path = path
-        self._cells: SimpleQueue[str] = SimpleQueue()
+        self._queue: SimpleQueue[Job] = SimpleQueue()
+        self._jobs: list[Job] = []  # neither ended nor cancelled, in order
+        self._lock = threading.Lock()  # for the list and the state of its jobs
         self._reports: SimpleQueue[Report] = SimpleQueue()
         self._worker: threading.Thread | None = None
 
     def run(self, cell_id: str) -> None:
         """Run this cell after those already asked for."""
-        self._cells.put(cell_id)
+        job = Job(cell_id)
+        with self._lock:
+            self._jobs.append(job)
+        self._queue.put(job)
         if self._worker is None:
             self._worker = threading.Thread(target=self._work, daemon=True)
             self._worker.start()
 
     def interrupt(self) -> None:
-        """Interrupt whatever cell the kernel runs, also one that another process started."""
+        """Cancel the first run asked for here if its cell was not sent to the kernel yet.
+
+        Otherwise interrupt whatever cell the kernel runs, also one that another process started.
+        """
+        with self._lock:
+            job = self._jobs[0] if self._jobs else None
+            if job and not job.sent:
+                self._jobs.remove(job)
+                self._reports.put(Report(job.cell_id, " was cancelled"))
+                return
+            if job and not job.started and not job.stopped:
+                # The kernel has yet to begin with it, and would ignore a signal until then.
+                job.stopped = True
+                self._reports.put(Report(None, "interrupt sent"))
+                return
         threading.Thread(target=self._interrupt, daemon=True).start()
 
     def close(self) -> None:
@@ -113,15 +151,30 @@ class Runner:
 
     def _work(self) -> None:
         while True:
-            cell_id = self._cells.get()
-            self._reports.put(Report(cell_id, self._execute(cell_id)))
+            job = self._queue.get()
+            if job not in self._jobs:
+                continue  # cancelled
+            ended = self._execute(job)
+            with self._lock:
+                if job in self._jobs:
+                    self._jobs.remove(job)
+                    self._reports.put(Report(job.cell_id, ended))
 
-    def _execute(self, cell_id: str) -> str:
+    def _stop(self, job: Job, started: bool) -> bool:
+        """Note how far a run is, and return whether to stop it; see `kernel.execute`."""
+        with self._lock:
+            if job not in self._jobs:
+                return True
+            job.sent, job.started = True, started
+            return job.stopped
+
+    def _execute(self, job: Job) -> str:
         """Run a cell and return how it ended, to be read after its number."""
+        cell_id = job.cell_id
         try:
             from zoshyt import kernel  # here, because it takes long to load
 
-            result = kernel.execute(self._path, cell_id)
+            result = kernel.execute(self._path, cell_id, partial(self._stop, job))
         except Exception as e:  # a traceback would end up in the middle of the pane
             return f": {self._reason(e).replace(f'cell {cell_id}', 'the cell')}"
         match result.outcome:
@@ -164,8 +217,7 @@ class View:
         self.scroll = 0
         self._selected = 0
         self._folded: set[str] = set()
-        # The zoomed plot, as a cell id and the plot's position in that cell.
-        self._zoom: tuple[str, int] | None = None
+        self._zoom: Zoom | None = None
         self._note = ""  # about the file; stays until the file is good again
         self._message = ""  # about the last key; the next key clears it
         self._ended: Report | None = None  # the last run; the next key clears it
@@ -250,11 +302,12 @@ class View:
             self._message, self._ended = "", None
             self._selected = index  # it is in view already, so the view does not move
             page_row = self.scroll + row
-            for number, plot in enumerate(self._cell_plots(index)):
+            plots = self._cell_plots(index)
+            for number, plot in enumerate(plots):
                 rows = range(plot.row, plot.row + plot.size.rows)
                 columns = range(plot.column, plot.column + plot.size.columns)
                 if page_row in rows and column in columns:
-                    self._zoom = self._ids[index], number
+                    self._zoom = Zoom(self._ids[index], plot.png, number, len(plots))
             if column < self._number_width():
                 self._fold()
         self.changed |= self._state() != before
@@ -374,8 +427,7 @@ class View:
         else:
             self._selected = min(self._selected, max(0, len(self._ids) - 1))
         self._scroll_to(self._max_scroll() if follow else self._same_place(old, old_ids))
-        if self._zoom and self._zoomed() is None:
-            self._zoom = None
+        self._zoom = self._zoom and self._find_zoomed(self._zoom)
 
     def _same_place(self, old: Page, old_ids: list[str]) -> int:
         """Return the scroll position that keeps the content of page `old` where it was."""
@@ -451,13 +503,21 @@ class View:
             self._message = "no plot in this cell"
         else:
             number = next((i for i, plot in enumerate(plots) if self._slice(plot)), 0)
-            self._zoom = self._ids[self._selected], number
+            self._zoom = Zoom(self._ids[self._selected], plots[number].png, number, len(plots))
 
-    def _zoomed(self) -> bytes | None:
-        if self._zoom is None or self._zoom[0] not in self._ids:
+    def _find_zoomed(self, zoom: Zoom) -> Zoom | None:
+        """Find the zoomed plot after a change, or the one that took its place."""
+        if zoom.cell_id not in self._ids:
             return None
-        plots = self._cell_plots(self._ids.index(self._zoom[0]))
-        return plots[self._zoom[1]].png if self._zoom[1] < len(plots) else None
+        pngs = [plot.png for plot in self._cell_plots(self._ids.index(zoom.cell_id))]
+        same = [number for number, png in enumerate(pngs) if png == zoom.png]
+        if same:
+            number = min(same, key=lambda n: abs(n - zoom.number))
+        elif len(pngs) == zoom.count:
+            number = zoom.number
+        else:
+            return None  # any choice would be a guess
+        return Zoom(zoom.cell_id, pngs[number], number, len(pngs))
 
     # What to draw
 
@@ -474,8 +534,10 @@ class View:
 
     def plots(self) -> list[tuple[bytes, int, Slice]]:
         """The plots in view, as `Images.frame` takes them."""
-        png = self._zoomed()
-        if png is not None and self.cell is not None:
+        if self._lines < 2:
+            return []  # the status line has the only row
+        if self._zoom and self.cell is not None:
+            png = self._zoom.png
             pixels, rows = png_size(png), self._pane_rows
             size = fit_image(pixels, self._columns, rows, self.cell, max_height=1.0)
             part = visible_slice(pixels, size, 0, rows)
@@ -533,8 +595,6 @@ def _printable(text: str) -> str:
 
 def _first_line(text: str) -> str:
     """The first line with text in it, without terminal codes."""
-    from zoshyt.commands import plain
-
     return next((line.strip() for line in plain(text).splitlines() if line.strip()), "")
 
 
@@ -649,7 +709,8 @@ def _loop(
     view: View, images: Images, in_fd: int, out_fd: int, wake_fd: int, caught: set[int]
 ) -> int:
     keys = Keys()
-    _fit_terminal(view, out_fd, detect_cell_size(in_fd, out_fd))
+    cell, typed = detect_cell_size(in_fd, out_fd)
+    _fit_terminal(view, out_fd, cell)
     next_poll = 0.0
     while True:
         if stop := caught & _QUIT_SIGNALS:
@@ -657,8 +718,10 @@ def _loop(
         if signal.SIGWINCH in caught:
             caught.discard(signal.SIGWINCH)
             # The font size may have changed too. Without image support, asking takes 0.5 s.
-            cell = view.cell and (detect_cell_size(in_fd, out_fd) or view.cell)
-            _fit_terminal(view, out_fd, cell)
+            if view.cell:
+                cell, more = detect_cell_size(in_fd, out_fd)
+                typed += more
+            _fit_terminal(view, out_fd, cell or view.cell)
         if time.monotonic() >= next_poll:
             view.poll()
             next_poll = time.monotonic() + _POLL_SECONDS
@@ -666,7 +729,7 @@ def _loop(
             view.changed = False
             _write(out_fd, draw(view, images))
         wait = _ESCAPE_SECONDS if keys.pending else max(0.0, next_poll - time.monotonic())
-        ready = select.select([in_fd, wake_fd], [], [], wait)[0]
+        ready = select.select([in_fd, wake_fd], [], [], 0 if typed else wait)[0]
         events: list[str | Click] = []
         if wake_fd in ready:
             os.read(wake_fd, 1024)
@@ -674,7 +737,9 @@ def _loop(
             data = _read(in_fd)
             if not data:
                 return 128 + signal.SIGHUP
-            events = keys.feed(data)
+            typed += data
+        if typed:
+            events, typed = keys.feed(typed), b""
         elif not ready and keys.pending:
             events = keys.flush()
         # All events of one read share the next frame, so fast scrolling does not lag.

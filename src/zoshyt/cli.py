@@ -9,10 +9,18 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 from types import ModuleType
+from typing import NoReturn
+
+from zoshyt.text import plain
 
 
 class _CliError(Exception):
     """A message to print before exiting with status 1."""
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> NoReturn:
+        super().error(plain(message))
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -24,7 +32,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         try:
             return _dispatch(args)
         except (_CliError, NotebookError, OSError) as e:
-            print(f"zoshyt: {e}", file=sys.stderr)
+            print(f"zoshyt: {plain(str(e))}", file=sys.stderr)
             return 1
     except KeyboardInterrupt:
         print("zoshyt: interrupted", file=sys.stderr)
@@ -85,7 +93,7 @@ def _cell_number(text: str) -> int:
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _Parser(
         prog="zoshyt", description="A terminal notebook that sits beside a coding agent."
     )
     commands = parser.add_subparsers(dest="command", required=True, metavar="command")

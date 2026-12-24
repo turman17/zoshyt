@@ -492,6 +492,21 @@ def test_zoom_takes_the_first_plot_in_view(path: Path) -> None:
     assert [png for png, _, _ in view.plots()] == [second]
 
 
+def test_zoom_stays_on_its_plot_when_others_come_and_go(path: Path) -> None:
+    red, green, blue = _png(400, 200), _png(400, 210), _png(400, 220)
+    _save(path, _plot("p", red, green, blue))
+    view = _open(path, lines=61)
+    [_, (_, column, part), _] = view.plots()
+    view.click(part.row, column)
+    for pngs in ([green, blue], [blue, red, red, green]):
+        _save(path, _plot("p", *pngs))
+        view.poll()
+        assert [png for png, _, _ in view.plots()] == [green]
+    _save(path, _plot("p", red, blue))  # which of them took its place is not clear
+    view.poll()
+    assert [png for png, _, _ in view.plots()] == [red, blue]
+
+
 def test_zoom_shows_the_new_plot_after_a_reload(path: Path) -> None:
     _save(path, _plot("p", _png()))
     view = _open(path)
@@ -512,6 +527,16 @@ def test_zoom_without_a_plot_says_so(ten: Path, cell: CellSize | None) -> None:
     assert "c0_0" in _text(view)[0]
     _press(view, "j")
     assert "no plot" not in _text(view)[-1]
+
+
+def test_a_pane_of_one_row_shows_only_the_status_line(path: Path) -> None:
+    _save(path, _plot("p", _png()))
+    view = _open(path, lines=1)
+    for key in ("down", "down", "z"):
+        assert view.plots() == []
+        _press(view, key)
+    assert view.plots() == []
+    assert "demo.ipynb" in _text(view)[0]
 
 
 def test_a_frame_is_synchronized_with_text_before_images(path: Path) -> None:
@@ -651,12 +676,22 @@ class FakeKernel:
 
     def __init__(self) -> None:
         self.ran: list[str] = []
+        self.asked: list[str] = []
+        self.started: list[str] = []
+        self.may_start = threading.Event()
+        self.may_start.set()
         self.interrupts = 0
         self.alive = True
         self._ends: queue.Queue[kernel.Result | Exception] = queue.Queue()
 
-    def execute(self, _: Path, cell_id: str) -> kernel.Result:
+    def execute(self, _: Path, cell_id: str, stop: Callable[[bool], bool]) -> kernel.Result:
+        self.asked.append(cell_id)
+        assert self.may_start.wait(10)
+        if stop(False):
+            return kernel.Result(kernel.Outcome.CANCELLED, [])
         self.ran.append(cell_id)
+        stop(True)
+        self.started.append(cell_id)
         end = self._ends.get(timeout=10)
         if isinstance(end, Exception):
             raise end
@@ -676,6 +711,13 @@ def fake(monkeypatch: pytest.MonkeyPatch) -> FakeKernel:
     monkeypatch.setattr(kernel, "execute", fake.execute)
     monkeypatch.setattr(kernel, "interrupt", fake.interrupt)
     return fake
+
+
+def _wait_for(done: Callable[[], object]) -> None:
+    deadline = time.monotonic() + 10
+    while not done():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.01)
 
 
 def _status_with(view: View, text: str) -> str:
@@ -821,6 +863,70 @@ def test_i_interrupts_without_blocking(ten: Path, fake: FakeKernel) -> None:
     _status_with(view, "no kernel is running")
 
 
+def test_i_cancels_the_first_run_that_has_not_begun(ten: Path, fake: FakeKernel) -> None:
+    view = _open(ten, columns=100)
+    fake.may_start.clear()  # as while a kernel starts, or another process runs a cell
+    _press(view, "r", "j", "r", "i")
+    status = _status_with(view, "cell 1 was cancelled")
+    assert "running cell 2 ·" in status
+    _press(view, "k", "r")  # the same cell again, behind the other one
+    assert "running cell 2, 1 waiting" in _text(view)[-1]
+    fake.may_start.set()
+    fake.finish(kernel.Outcome.OK)
+    _status_with(view, "cell 2 done")
+    fake.finish(kernel.Outcome.OK)
+    _status_with(view, "cell 1 done")
+    assert fake.ran == ["c1", "c0"]
+    assert fake.interrupts == 0
+
+
+def test_a_second_i_interrupts_the_cell_that_was_waited_for(ten: Path, fake: FakeKernel) -> None:
+    view = _open(ten, columns=100)
+    fake.may_start.clear()
+    _press(view, "r", "i")
+    _status_with(view, "cell 1 was cancelled")
+    _press(view, "i")
+    _status_with(view, "interrupt sent")
+    assert fake.interrupts == 1
+    fake.may_start.set()
+    _press(view, "j", "r")
+    fake.finish(kernel.Outcome.OK)
+    _status_with(view, "cell 2 done")
+    assert fake.ran == ["c1"]
+
+
+def test_i_interrupts_the_executing_cell_and_not_a_waiting_one(ten: Path, fake: FakeKernel) -> None:
+    view = _open(ten, columns=100)
+    _press(view, "r", "j", "r")
+    _wait_for(lambda: fake.started)
+    _press(view, "i")
+    _status_with(view, "interrupt sent")
+    assert fake.interrupts == 1
+    fake.finish(kernel.Outcome.INTERRUPTED)
+    assert "running cell 2" in _status_with(view, "cell 1 was interrupted")
+
+
+def test_a_run_that_fails_to_start_after_it_was_cancelled_is_silent(
+    ten: Path, fake: FakeKernel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(_: Path, cell_id: str, stop: Callable[[bool], bool]) -> kernel.Result:
+        fake.asked.append(cell_id)
+        assert fake.may_start.wait(10)
+        raise NotebookError("no ipykernel")
+
+    monkeypatch.setattr(kernel, "execute", fail)
+    fake.may_start.clear()
+    view = _open(ten, columns=100)
+    _press(view, "r")
+    _wait_for(lambda: fake.asked)
+    _press(view, "i")
+    _status_with(view, "cell 1 was cancelled")
+    fake.may_start.set()
+    time.sleep(0.1)
+    view.poll()
+    assert "no ipykernel" not in _text(view)[-1]
+
+
 def test_an_interrupt_that_fails_says_why(
     ten: Path, fake: FakeKernel, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -871,11 +977,12 @@ _REPLY = b"\x1b_Gi=31;OK\x1b\\\x1b[6;20;10t"
 class Pane:
     """The viewer in a pseudo-terminal that supports images."""
 
-    def __init__(self, path: Path, setup: str) -> None:
+    def __init__(self, path: Path, setup: str, typed: bytes = b"") -> None:
         self.master, self.slave = os.openpty()
         self.size(60, 11)
         self.output = b""  # since the last `send`
         self.log = b""  # everything
+        self.typed = typed  # sent once, just before the answer to the next size query
         self.process = subprocess.Popen(
             [sys.executable, "-c", _START.format(setup=setup), str(path)],
             stdin=self.slave,
@@ -900,7 +1007,8 @@ class Pane:
                 self.output += data
                 self.log += data
                 if b"\x1b[16t" in data:
-                    os.write(self.master, _REPLY)
+                    os.write(self.master, self.typed + _REPLY)
+                    self.typed = b""
 
     def wait_for(self, text: bytes) -> None:
         self._read(lambda: text in self.output, repr(text))
@@ -935,8 +1043,8 @@ class Pane:
 def start() -> Iterator[Callable[..., Pane]]:
     panes: list[Pane] = []
 
-    def start(path: Path, setup: str = "") -> Pane:
-        panes.append(Pane(path, setup))
+    def start(path: Path, setup: str = "", typed: bytes = b"") -> Pane:
+        panes.append(Pane(path, setup, typed))
         return panes[-1]
 
     yield start
@@ -974,6 +1082,20 @@ def test_pane_redraws_after_a_resize(ten: Path, start: Callable[..., Pane]) -> N
     pane.size(60, 20)
     pane.wait_for(b"c4_2")
     pane.wait_for(b"\x1b[20;1H")
+
+
+def test_pane_takes_keys_typed_during_the_size_query(ten: Path, start: Callable[..., Pane]) -> None:
+    pane = start(ten, typed=b"j\x1b[6~")
+    pane.wait_for(b"c4_0")  # the page below, so the keys came after the notebook was loaded
+    pane.send(b"\x1b")
+    pane.typed = b"[5~"
+    pane.size(60, 12)
+    pane.wait_for(b"\x1b[12;1H")
+    pane.wait_for(b"c0_0")
+    pane.output = b""
+    pane.typed = b"q"
+    pane.size(60, 13)
+    assert pane.wait_exit() == 0
 
 
 def test_pane_joins_an_arrow_key_split_over_reads(ten: Path, start: Callable[..., Pane]) -> None:

@@ -5,7 +5,6 @@ The reader is usually a coding agent, so the output is compact plain text.
 
 import base64
 import os
-import re
 import shlex
 import stat
 import sys
@@ -17,17 +16,10 @@ from nbformat import NotebookNode
 
 from zoshyt import store
 from zoshyt.store import NotebookError
+from zoshyt.text import plain
 
 INTERRUPTED = 130  # what shells report for a program ended by Ctrl+C
 
-_TERMINAL_CODES = re.compile(
-    r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"  # titles and links
-    r"|\x1b[PX^_].*?\x1b\\"  # device strings, such as images
-    r"|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]"  # colours and cursor movement
-    r"|\x1b[ -/]*[0-~]",
-    re.DOTALL,
-)
-_CONTROLS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 _PNG_START = b"\x89PNG\r\n\x1a\n"
 _PNG_END = b"IEND\xaeB`\x82"
 
@@ -69,13 +61,6 @@ def stop(path: Path) -> int:
     return 0
 
 
-def plain(text: str) -> str:
-    """Return text without terminal codes, and progress lines as they ended up on screen."""
-    text = _TERMINAL_CODES.sub("", text).replace("\r\n", "\n")
-    lines = (line.rstrip("\r").rpartition("\r")[2] for line in text.split("\n"))
-    return _CONTROLS.sub("", "\n".join(lines))
-
-
 def _run_one(path: Path, number: int) -> int:
     from zoshyt import kernel
 
@@ -115,7 +100,7 @@ def _exit_code(outcome: str, number: int, rest: str = "") -> int:
 
 
 def _fail(message: str, code: int) -> int:
-    print(f"zoshyt: {message}", file=sys.stderr)
+    print(f"zoshyt: {plain(message)}", file=sys.stderr)
     return code
 
 
@@ -124,7 +109,7 @@ def _run_lines(path: Path, number: int, outputs: list[NotebookNode]) -> list[str
     if count := sum(map(_is_plot, outputs)):
         plots = "1 plot" if count == 1 else f"{count} plots"
         command = f"zoshyt show {shlex.quote(str(path))} {number}"
-        lines.append(f"[{plots}; save as PNG: {command}]")
+        lines.append(f"[{plots}; save as PNG: {plain(command)}]")
     return lines
 
 

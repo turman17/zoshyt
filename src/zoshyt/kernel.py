@@ -21,7 +21,7 @@ import signal
 import subprocess
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from contextvars import Context
 from enum import Enum
@@ -71,7 +71,9 @@ def run_cell(path: str | Path, cell_id: str) -> bool:
     return execute(path, cell_id).outcome is Outcome.OK
 
 
-def execute(path: str | Path, cell_id: str) -> Result:
+def execute(
+    path: str | Path, cell_id: str, stop: Callable[[bool], bool] = lambda started: False
+) -> Result:
     """Run a cell, saving its outputs to the notebook while it runs.
 
     Waits for other runs of this notebook, then starts a kernel if there is none. A cell that
@@ -81,8 +83,12 @@ def execute(path: str | Path, cell_id: str) -> Result:
 
     Ctrl+C interrupts the cell and keeps the kernel; a second one stops waiting for it. Before
     the cell is sent, Ctrl+C cancels the run and ends a kernel that is still starting.
+
+    `stop` lets another thread end the run. It is called with False just before the cell is sent
+    and with True once it has started; returning True then cancels the run, which keeps a kernel
+    that was started for it, or interrupts the cell.
     """
-    run = _Run(path, cell_id)
+    run = _Run(path, cell_id, stop)
     try:
         with _locked(path, RUN_LOCK):
             return run.run()
@@ -157,9 +163,12 @@ class _Run:
     client: BlockingKernelClient
     kernel: _Kernel
 
-    def __init__(self, path: str | Path, cell_id: str) -> None:
+    def __init__(
+        self, path: str | Path, cell_id: str, stop: Callable[[bool], bool] = lambda started: False
+    ) -> None:
         self.path = path
         self.cell_id = cell_id
+        self.stop = stop
         self.sent = False
         self.request = ""
         self.outputs: list[NotebookNode] = []
@@ -226,6 +235,8 @@ class _Run:
         while not self.finished:
             try:
                 if not self.sent:
+                    if self.stop(False):
+                        return Outcome.CANCELLED
                     self._send()
                 self._step()
             except KeyboardInterrupt:
@@ -315,7 +326,7 @@ class _Run:
                 self.started = True
                 self.execution_count = content["execution_count"]
                 self.unsaved = True
-                if self.interrupted:
+                if self.stop(True) or self.interrupted:
                     _signal(self.kernel, signal.SIGINT)
             case "clear_output":
                 if content["wait"]:

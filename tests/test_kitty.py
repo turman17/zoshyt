@@ -127,6 +127,46 @@ def test_clear_frees_every_image_and_forgets_it() -> None:
     assert actions(images.frame([(png(8, 4), 0, FULL)])) == ["t", "p"]
 
 
+# 1000x1000 pixels take 4 MB, so 16 of them fit.
+BIG = [png(1000, 1000, level=9, shade=i) for i in range(20)]
+
+
+def held(data: bytes, before: set[str] = frozenset()) -> set[str]:
+    """The ids of the images in the terminal after this output."""
+    ids = set(before)
+    for keys, _ in commands(data):
+        if keys.get("a") == "t":
+            ids.add(keys["i"])
+        elif keys.get("d") == "I":
+            ids.remove(keys["i"])
+        elif keys.get("a") == "p":
+            assert keys["i"] in ids
+    return ids
+
+
+def test_the_plots_shown_least_recently_make_room() -> None:
+    images, ids = Images(), set()
+    for image in BIG[:16]:
+        ids = held(images.frame([(image, 0, FULL)]), ids)
+    assert len(ids) == 16
+    assert actions(images.frame([(BIG[0], 0, FULL)])).count("t") == 0  # now the most recent
+    data = images.frame([(BIG[16], 0, FULL)])
+    # Freed first, so that the terminal never holds more than the limit.
+    assert [k["a"] + k.get("d", "") for k, _ in commands(data) if "a" in k][:2] == ["dI", "t"]
+    assert len(held(data, ids)) == 16
+    assert "t" not in actions(images.frame([(BIG[0], 0, FULL)]))
+    assert "t" in actions(images.frame([(BIG[1], 0, FULL)]))
+
+
+def test_visible_plots_are_kept_even_above_the_limit() -> None:
+    images = Images()
+    everything = [(image, 0, FULL) for image in BIG]
+    ids = held(images.frame(everything))
+    assert len(ids) == 20
+    assert set(actions(images.frame(everything))) == {"p"}
+    assert len(held(images.frame(everything[:1]), ids)) == 16
+
+
 @pytest.fixture
 def terminal() -> Iterator[tuple[int, int]]:
     """A pseudo-terminal in raw mode: (terminal side, program side)."""
@@ -165,7 +205,7 @@ def test_detects_kitty_support_and_cell_size(
 ) -> None:
     outer, inner = terminal
     thread = answer(outer, *parts)
-    assert detect_cell_size(inner, inner, timeout=5) == CellSize(width=17, height=34)
+    assert detect_cell_size(inner, inner, timeout=5) == (CellSize(width=17, height=34), b"")
     thread.join(5)
 
 
@@ -179,5 +219,31 @@ def test_no_support_without_both_good_answers(
 ) -> None:
     outer, inner = terminal
     thread = answer(outer, *parts)
-    assert detect_cell_size(inner, inner, timeout=0.2) is None
+    assert detect_cell_size(inner, inner, timeout=0.2) == (None, b"")
+    thread.join(5)
+
+
+@pytest.mark.parametrize(
+    ("parts", "typed"),
+    [
+        ((b"q", OK, CELL), b"q"),
+        ((OK, b"j", CELL + b"k"), b"jk"),
+        ((b"[A" + OK + CELL + b"\x1b[",), b"[A\x1b["),
+        ((b"\x1b" + OK + b"[B" + CELL,), b"\x1b[B"),
+    ],
+    ids=["before", "between", "parts of sequences", "around a reply"],
+)
+def test_input_during_the_size_query_is_returned(
+    terminal: tuple[int, int], parts: tuple[bytes, ...], typed: bytes
+) -> None:
+    outer, inner = terminal
+    thread = answer(outer, *parts)
+    assert detect_cell_size(inner, inner, timeout=5) == (CellSize(17, 34), typed)
+    thread.join(5)
+
+
+def test_input_is_returned_even_without_an_answer(terminal: tuple[int, int]) -> None:
+    outer, inner = terminal
+    thread = answer(outer, b"q")
+    assert detect_cell_size(inner, inner, timeout=0.2) == (None, b"q")
     thread.join(5)

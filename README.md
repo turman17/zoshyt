@@ -43,7 +43,7 @@ echo 'print("hello")' | zoshyt add notes.ipynb --run
 | `↑` `↓` `PgUp` `PgDn` | scroll |
 | `g` / `G` | top / bottom |
 | `r` | run the selected cell; further cells wait their turn |
-| `i` | interrupt the running cell, also one that a command started |
+| `i` | cancel your first `r` that has not begun; otherwise interrupt the running cell, also one that a command started |
 | `enter` | fold or unfold the cell's code |
 | `z` | zoom the cell's plot; any key closes it |
 | `q` or `Ctrl+C` | quit; the kernel stays |
@@ -102,4 +102,7 @@ I watch `notes.ipynb` in a zoshyt pane. Use these commands and do not edit the f
 - One run at a time: a cell started during another run waits, and the pane shows it as running.
 - The status line shows only the start of an error. If a cell does not start at all,
   `zoshyt run FILE N` prints the full message.
+- Editing a long cell above the part you are reading moves that part.
+- In notebooks without cell ids (before nbformat 4.5), the selection and folds stay with the position
+  when another program moves cells.
 - No editing inside the pane, and no widgets, HTML or LaTeX output. Python kernels only.

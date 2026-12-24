@@ -130,6 +130,15 @@ def test_folding_leaves_one_line_code_and_markdown_alone() -> None:
     assert body(shown) == ["one", "", "a", "", "b"]
 
 
+def test_code_that_wraps_over_several_rows_folds_to_one() -> None:
+    cell = code("numbers = [" + "1, " * 50 + "]", stream("out\n"))
+    shown = Renderer().render(new_notebook(cells=[cell]), WIDTH, 50, CELL, folded={cell.id})
+    first, *rest = body(shown)
+    assert first.startswith("numbers = [1, 1")
+    assert first.endswith("… … 1 line")
+    assert rest == ["", "out"]
+
+
 # Markdown
 
 

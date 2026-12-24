@@ -8,6 +8,7 @@ Cell numbers start at 1. Cell ids stay the same when cells move.
 import fcntl
 import hashlib
 import os
+import unicodedata
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
@@ -110,12 +111,49 @@ def set_outputs(
 def runtime_path(path: str | Path, suffix: str) -> Path:
     """Return this notebook's file in zoshyt's user-only runtime directory (created if needed).
 
-    Keyed by the notebook's real path, so every process and symlink agrees on it.
+    Keyed by the notebook's real path as stored on disk, so every process, symlink and spelling
+    of the name agrees on it, and two different files never do.
     """
+    return _runtime_file(_stored_path(path), suffix)
+
+
+def _runtime_file(name: str, suffix: str) -> Path:
     folder = Path(jupyter_runtime_dir()) / "zoshyt"
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
-    key = hashlib.sha256(os.fsencode(os.path.realpath(path))).hexdigest()[:32]
+    key = hashlib.sha256(os.fsencode(name)).hexdigest()[:32]
     return folder / f"{key}{suffix}"
+
+
+def _stored_path(path: str | Path) -> str:
+    """Return the real path, spelled as on disk where the file system accepts other spellings."""
+    stored = os.path.sep
+    for name in Path(os.path.realpath(path)).parts[1:]:
+        stored = os.path.join(stored, _stored_name(stored, name))
+    return stored
+
+
+def _stored_name(folder: str, name: str) -> str:
+    # More than once: a listing can miss a file that is being replaced.
+    for _ in range(3):
+        try:
+            names = os.listdir(folder)
+            if name in names:
+                break
+            wanted = os.path.join(folder, name)
+            for other in names:
+                if _folded(other) == _folded(name) and os.path.samefile(
+                    os.path.join(folder, other), wanted
+                ):
+                    return other
+            os.lstat(wanted)
+        except OSError:  # not there yet, or a folder that we may not list
+            break
+    return name
+
+
+def _folded(name: str) -> str:
+    """Return the same text for every spelling that a file system may treat as one name."""
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFD", name).casefold())
 
 
 def _new_notebook() -> NotebookNode:
@@ -149,7 +187,9 @@ def _validate(path: str | Path, nb: NotebookNode) -> None:
 @contextmanager
 def _locked(path: str | Path) -> Iterator[None]:
     # The lock is a separate file because replacing the notebook changes its inode.
-    with runtime_path(path, ".lock").open("w") as lock:
+    # Its name ignores spelling even where that matters: sharing a lock is harmless, and the
+    # notebook may not exist yet, so there may be no stored name to go by.
+    with _runtime_file(_folded(os.path.realpath(path)), ".lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield
 
@@ -158,7 +198,7 @@ def _write(path: str | Path, nb: NotebookNode) -> None:
     """Validate, then atomically replace the file. Call with the lock held."""
     _validate(path, nb)
     data = (nbformat.writes(nb) + "\n").encode()
-    target = Path(os.path.realpath(path))
+    target = Path(_stored_path(path))
     temp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
     try:
         with temp.open("wb") as f:

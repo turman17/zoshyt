@@ -348,3 +348,14 @@ def test_stop_ends_the_kernel(path: Path) -> None:
     assert zoshyt("stop", path) == (0, "kernel stopped\n", "")
     assert kernel.interrupt(path) is False
     assert zoshyt("stop", path) == (0, "no kernel was running\n", "")
+
+
+@pytest.mark.parametrize(
+    ("name", "shown"),
+    [("my plots.ipynb", "'{folder}/my plots.ipynb'"), ("a\x1b[31mb.ipynb", "'{folder}/ab.ipynb'")],
+)
+def test_the_plot_hint_is_a_clean_command(path: Path, name: str, shown: str) -> None:
+    outputs = [new_output(**png("x"))]
+    [line] = commands._run_lines(path.with_name(name), 2, outputs)
+    command = f"zoshyt show {shown.format(folder=path.parent)} 2"
+    assert line == f"[1 plot; save as PNG: {command}]"

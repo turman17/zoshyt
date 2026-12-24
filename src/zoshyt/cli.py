@@ -17,14 +17,18 @@ class _CliError(Exception):
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Run one command and return its exit code."""
-    args = _parser().parse_args(argv)
-    from zoshyt.store import NotebookError
-
     try:
-        return _dispatch(args)
-    except (_CliError, NotebookError, OSError) as e:
-        print(f"zoshyt: {e}", file=sys.stderr)
-        return 1
+        args = _parser().parse_args(argv)
+        from zoshyt.store import NotebookError
+
+        try:
+            return _dispatch(args)
+        except (_CliError, NotebookError, OSError) as e:
+            print(f"zoshyt: {e}", file=sys.stderr)
+            return 1
+    except KeyboardInterrupt:
+        print("zoshyt: interrupted", file=sys.stderr)
+        return 130  # what shells report for a program ended by Ctrl+C
 
 
 def _dispatch(args: argparse.Namespace) -> int:

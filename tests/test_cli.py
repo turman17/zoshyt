@@ -127,6 +127,23 @@ def test_add_run_prints_number_then_runs_it(path: Path) -> None:
     assert (result.returncode, result.stdout) == (5, b"1\nran 1\n")
 
 
+@pytest.mark.parametrize("args", [["add"], ["add", "--run"], ["edit", "1"]])
+def test_ctrl_c_while_reading_stdin_exits_130_without_traceback(
+    path: Path, args: list[str]
+) -> None:
+    code = (
+        "import os, signal, sys, threading; from zoshyt.cli import main;"
+        "threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGINT)).start(); sys.exit(main())"
+    )
+    argv = [sys.executable, "-c", code, args[0], str(path), *args[1:]]
+    pipes = {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
+    with subprocess.Popen(argv, env=ENV, **pipes) as process:
+        process.wait(timeout=20)
+        assert (process.returncode, process.stdout.read()) == (130, b"")
+        assert process.stderr.read() == b"zoshyt: interrupted\n"
+    assert not path.exists()
+
+
 def test_cli_import_stays_light() -> None:
     code = (
         "import sys, zoshyt.cli; "

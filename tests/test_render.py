@@ -112,6 +112,23 @@ def test_long_code_wraps_without_losing_text() -> None:
     assert "".join(rows).replace(" ", "") == "x='" + "a" * 100 + "'"
 
 
+def test_wrapped_code_is_indented_below_its_line() -> None:
+    rows = body(page(code("if x:\n    total = " + "value + " * 8 + "1\ny = 2")))
+    assert rows[1].startswith("    total = value")
+    assert all(re.match(r" {8}\S", row) for row in rows[2:-1])
+    assert rows[-1] == "y = 2"
+
+
+def test_code_has_a_full_width_background_and_output_has_none() -> None:
+    nb = new_notebook(cells=[code("x\n\ny", stream("out\n"))])
+    shown = Renderer().render(nb, WIDTH, 50, CELL, shade="#2b2b34")
+    for row in shown.rows[:3]:
+        assert sum(cell_len(s.text) for s in row) == WIDTH
+        assert row[0].style is None or row[0].style.bgcolor is None
+        assert all(s.style and s.style.bgcolor for s in row[1:])
+    assert not any(s.style and s.style.bgcolor for row in shown.rows[3:] for s in row)
+
+
 def test_raw_cell_is_plain_text() -> None:
     assert body(page(new_raw_cell("# not *markdown*"))) == ["# not *markdown*"]
 
@@ -143,8 +160,18 @@ def test_code_that_wraps_over_several_rows_folds_to_one() -> None:
 
 
 @pytest.mark.parametrize("level", range(1, 7))
-def test_heading_is_one_left_aligned_line_without_a_box(level: int) -> None:
-    assert body(page(new_markdown_cell("#" * level + " Title"))) == ["Title"]
+def test_heading_is_one_bold_line_without_a_box(level: int) -> None:
+    shown = page(new_markdown_cell("#" * level + " Title"))
+    [row] = body(shown)
+    assert row.rstrip("━─ ") == "Title"
+    style = style_of(shown, "Title").style
+    assert style is not None and style.bold
+
+
+def test_large_headings_end_in_a_rule_over_the_whole_column() -> None:
+    assert body(page(new_markdown_cell("# Title"))) == ["Title " + "━" * (COLUMN - 6)]
+    assert body(page(new_markdown_cell("## Title"))) == ["Title " + "─" * (COLUMN - 6)]
+    assert body(page(new_markdown_cell("### Title"))) == ["Title"]
 
 
 def test_long_heading_is_cut_to_one_line() -> None:
@@ -193,8 +220,61 @@ def test_table_uses_plain_text_and_is_cut_not_wrapped() -> None:
     assert rows == ["   a  " + "b" * (COLUMN - 7) + "…", "0  1  2"]
 
 
+def test_styled_table_shows_as_a_table() -> None:
+    html = (
+        "<style>#T { color: red }</style><table><caption>Spend</caption><thead>"
+        "<tr><th>&nbsp;</th><th>spend</th><th>on</th></tr>"
+        "<tr><th>campaign</th><th>&nbsp;</th><th>&nbsp;</th></tr></thead><tbody>"
+        "<tr><th>JK  BOOST</th><td>$6,291</td><td>yes</td></tr>"
+        "<tr><th>Nail</th><td>$42</td><td>no</td></tr></tbody></table>"
+    )
+    styler = "<pandas.io.formats.style.Styler at 0x1>"
+    assert output(display(text_html=html, text_plain=styler)) == [
+        "Spend",
+        "campaign   spend  on",
+        "─" * 21,
+        "JK BOOST  $6,291  yes",
+        "Nail         $42  no",
+    ]
+
+
+def test_wide_table_shortens_text_before_numbers() -> None:
+    html = f"<table><tr><th>{'name ' * 20}</th><td>$10,449</td><td>60.2%</td></tr></table>"
+    [row] = output(display(text_html=html, text_plain="x"))
+    assert cell_len(row) == COLUMN
+    assert row.endswith("…  $10,449  60.2%")
+
+
+def test_table_cells_can_span_rows_and_columns() -> None:
+    html = (
+        "<table><tr><th rowspan='2'>a</th><td>1</td><td>2</td></tr>"
+        "<tr><td>3</td><td>4</td></tr><tr><th colspan='2'>b</th><td>5</td></tr></table>"
+    )
+    assert output(display(text_html=html, text_plain="x")) == ["a  1  2", "   3  4", "b     5"]
+
+
+@pytest.mark.parametrize(
+    "html",
+    [
+        "<b>bold</b>",
+        "<table></table>",
+        "<table><tr><td>1</td></tr></table><table><tr><td>2</td></tr></table>",
+        "<table><tr><td>1</td></tr></table><script>x</script>",
+    ],
+    ids=["no table", "empty", "two tables", "other content"],
+)
+def test_other_html_shows_its_plain_text(html: str) -> None:
+    assert output(display(text_html=html, text_plain="plain")) == ["plain"]
+
+
+def test_table_is_safe_with_control_codes_and_huge_spans() -> None:
+    html = "<table><tr><td colspan='999999999' rowspan='999999999'>a\x1b[2Jb</td></tr></table>"
+    [row] = output(display(text_html=html, text_plain="x"))
+    assert row.startswith("ab")
+
+
 def test_markdown_output_is_rendered() -> None:
-    assert output(display(text_markdown="# Hi", text_plain="<Markdown object>")) == ["Hi"]
+    assert output(display(text_markdown="### Hi", text_plain="<Markdown object>")) == ["Hi"]
 
 
 def test_output_without_text_names_its_type() -> None:

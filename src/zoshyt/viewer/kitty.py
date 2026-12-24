@@ -1,4 +1,4 @@
-"""Draw PNG images with the Kitty graphics protocol.
+"""Ask the terminal what it can do, and draw PNG images with the Kitty graphics protocol.
 
 A PNG stays in the terminal while there is room; scrolling only sends a new source rectangle. Every
 command suppresses the terminal's reply (`q=2`), because replies would arrive as key presses.
@@ -25,6 +25,14 @@ _QUERY_ID = 31
 _QUERY = b"\x1b_Gi=%d,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[16t" % _QUERY_ID
 _GRAPHICS_REPLY = re.compile(rb"\x1b_Gi=%d[^;\x1b]*;([^\x1b]*)\x1b\\" % _QUERY_ID)
 _CELL_REPLY = re.compile(rb"\x1b\[6;(\d+);(\d+)t")
+# Ask for the background colour, then for the terminal's type. Every terminal answers the second,
+# so there is no need to wait for one that does not know the first.
+_COLOUR_QUERY = b"\x1b]11;?\x1b\\\x1b[c"
+_COLOUR_REPLY = re.compile(
+    rb"\x1b\]11;rgb:([0-9a-fA-F]{2})[0-9a-fA-F]{0,2}/([0-9a-fA-F]{2})[0-9a-fA-F]{0,2}"
+    rb"/([0-9a-fA-F]{2})[0-9a-fA-F]{0,2}(?:\x07|\x1b\\)"
+)
+_TYPE_REPLY = re.compile(rb"\x1b\[\?[\d;]*c")
 
 
 def detect_cell_size(
@@ -52,6 +60,28 @@ def detect_cell_size(
                 size = CellSize(width, height)
             break
     return size, _CELL_REPLY.sub(b"", _GRAPHICS_REPLY.sub(b"", reply))
+
+
+def detect_background(
+    in_fd: int, out_fd: int, timeout: float = 0.5
+) -> tuple[tuple[int, int, int] | None, bytes]:
+    """Return the background colour as red, green and blue, or None if the terminal won't tell.
+
+    The second value and the terminal's mode are as for `detect_cell_size`.
+    """
+    os.write(out_fd, _COLOUR_QUERY)
+    reply = b""
+    deadline = time.monotonic() + timeout
+    while (left := deadline - time.monotonic()) > 0 and select.select([in_fd], [], [], left)[0]:
+        data = os.read(in_fd, 1024)
+        if not data:
+            break
+        reply += data
+        if _TYPE_REPLY.search(reply):
+            break
+    found = _COLOUR_REPLY.search(reply)
+    colour = (int(found[1], 16), int(found[2], 16), int(found[3], 16)) if found else None
+    return colour, _TYPE_REPLY.sub(b"", _COLOUR_REPLY.sub(b"", reply))
 
 
 def png_size(png: bytes) -> ImageSize:

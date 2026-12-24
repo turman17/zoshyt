@@ -10,7 +10,7 @@ from collections.abc import Iterator
 
 import pytest
 
-from zoshyt.viewer.kitty import Images, detect_cell_size, png_size
+from zoshyt.viewer.kitty import Images, detect_background, detect_cell_size, png_size
 from zoshyt.viewer.layout import CellSize, ImageSize, Slice
 
 FULL = Slice(row=2, columns=80, rows=20, y=0, width=800, height=400)
@@ -180,11 +180,12 @@ def terminal() -> Iterator[tuple[int, int]]:
 def answer(terminal_fd: int, *parts: bytes) -> threading.Thread:
     def reply() -> None:
         asked = b""
-        while b"\x1b[16t" not in asked:
+        while not asked.endswith((b"\x1b[16t", b"\x1b[c")):
             asked += os.read(terminal_fd, 1024)
-        image_id = commands(asked)[0][0]["i"].encode()
         for part in parts:
-            os.write(terminal_fd, part.replace(b"ID", image_id))
+            if b"ID" in part:
+                part = part.replace(b"ID", commands(asked)[0][0]["i"].encode())
+            os.write(terminal_fd, part)
 
     thread = threading.Thread(target=reply, daemon=True)
     thread.start()
@@ -247,3 +248,31 @@ def test_input_is_returned_even_without_an_answer(terminal: tuple[int, int]) -> 
     thread = answer(outer, b"q")
     assert detect_cell_size(inner, inner, timeout=0.2) == (None, b"q")
     thread.join(5)
+
+
+DEVICE = b"\x1b[?62;4c"
+
+
+@pytest.mark.parametrize(
+    ("parts", "expected"),
+    [
+        ((b"\x1b]11;rgb:1f1f/1f1f/2828\x1b\\", DEVICE), ((0x1F, 0x1F, 0x28), b"")),
+        ((b"q\x1b]11;rgb:ff/ff/", b"ff\x07j" + DEVICE), ((255, 255, 255), b"qj")),
+        ((DEVICE + b"k",), (None, b"k")),
+    ],
+    ids=["16 bit", "8 bit, split, with keys", "unsupported"],
+)
+def test_detects_the_background_colour(
+    terminal: tuple[int, int],
+    parts: tuple[bytes, ...],
+    expected: tuple[tuple[int, int, int] | None, bytes],
+) -> None:
+    outer, inner = terminal
+    thread = answer(outer, *parts)
+    assert detect_background(inner, inner, timeout=5) == expected
+    thread.join(5)
+
+
+def test_a_silent_terminal_has_no_known_background(terminal: tuple[int, int]) -> None:
+    _, inner = terminal
+    assert detect_background(inner, inner, timeout=0.1) == (None, b"")

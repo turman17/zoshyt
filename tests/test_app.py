@@ -21,6 +21,7 @@ from nbformat.v4 import new_code_cell, new_markdown_cell, new_notebook, new_outp
 
 from zoshyt import kernel
 from zoshyt.store import NotebookError
+from zoshyt.viewer import app
 from zoshyt.viewer.app import Click, Keys, View, draw
 from zoshyt.viewer.kitty import Images
 from zoshyt.viewer.layout import CellSize
@@ -1164,3 +1165,13 @@ def test_open_needs_a_terminal(ten: Path) -> None:
     done = subprocess.run([sys.executable, "-c", code, str(ten)], capture_output=True, input=b"")
     assert done.returncode == 1
     assert b"needs a terminal" in done.stderr
+
+
+@pytest.mark.parametrize(
+    ("background", "shade"),
+    [((0x1F, 0x1F, 0x28), "#2c2c35"), ((255, 255, 255), "#f0f0f0"), ((0, 0, 0), "#0f0f0f")],
+)
+def test_code_background_stays_close_to_the_terminals(
+    background: tuple[int, int, int], shade: str
+) -> None:
+    assert app._shade(background) == shade

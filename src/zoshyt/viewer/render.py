@@ -24,6 +24,7 @@ from rich.theme import Theme
 
 from zoshyt.viewer.kitty import png_size
 from zoshyt.viewer.layout import CellSize, Size, fit_image
+from zoshyt.viewer.table import Table, parse_table
 
 Row = list[Segment]
 
@@ -33,6 +34,11 @@ _DIM = Style(dim=True)
 _TAB = 8
 # Below this text width, the number column costs more than it helps.
 _MIN_TEXT_WIDTH = 10
+# The rest of a wrapped code line starts this much further right than the line itself.
+_CONTINUATION = 4
+_TABLE_GAP = "  "
+# Text columns of a table that is too wide are not made narrower than this.
+_MIN_TABLE_COLUMN = 8
 
 _SGR = r"\x1b\[[0-9;]{0,64}m"
 _CONTROLS = re.compile(
@@ -44,6 +50,10 @@ _CONTROLS = re.compile(
     r"|[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]"
 )
 _CONTROLS_BUT_SGR = re.compile(rf"({_SGR})|{_CONTROLS.pattern}")
+# Also money, percentages, thousands separators and missing values.
+_NUMBER = re.compile(
+    r"[-+−(]?[$€£₴]?[-+−]?\d[\d,_ ]*(?:\.\d*)?(?:[eE][-+]?\d+)?[%)]?|[Nn]a[Nn]|NaT|None|<NA>|[-–—]"
+)
 _SURROGATE = re.compile(r"[\ud800-\udfff]")
 _ERASE_LINE = re.compile(r"^.*\x1b\[2K")
 _ERASE_TO_END = re.compile(r"\x1b\[0?K")
@@ -74,6 +84,7 @@ class _Settings(NamedTuple):
     pane_rows: int
     cell: CellSize | None
     folded: bool
+    shade: str | None
 
 
 class _Rendered(NamedTuple):
@@ -98,11 +109,13 @@ class Renderer:
         pane_rows: int,
         cell: CellSize | None,
         folded: Collection[str] = (),
+        *,
+        shade: str | None = None,
     ) -> Page:
         """Lay out the notebook for a pane `width` columns wide, cell numbers included.
 
         `cell` is None if the terminal cannot show images. `folded` has the ids of the cells
-        whose code is shown as one line.
+        whose code is shown as one line. `shade` is the background colour of code, if any.
         """
         width = max(1, width)
         gutter = max(3, len(str(len(nb.cells)))) + 1
@@ -111,7 +124,7 @@ class Renderer:
         page = Page([], [], [])
         cells = {}
         for number, node in enumerate(nb.cells, 1):
-            settings = _Settings(gutter, width - gutter, pane_rows, cell, node.id in folded)
+            settings = _Settings(gutter, width - gutter, pane_rows, cell, node.id in folded, shade)
             content = (node.cell_type, node.source, node.get("outputs", []))
             done = self._cells.get(node.id)
             if done is None or done.settings != settings or done.content != content:
@@ -145,6 +158,8 @@ def _render_cell(content: tuple[str, str, list[NotebookNode]], settings: _Settin
         rows = _markdown(source, width)
     elif kind == "code":
         rows = _code(source, width, settings.folded)
+        if settings.shade:
+            rows = [_shaded(row, width, Style(bgcolor=settings.shade)) for row in rows]
     else:
         rows = _wrap(Text(_clean(source)), width)
     rows = rows or [[]]
@@ -202,8 +217,10 @@ def _plot(data: str, settings: _Settings) -> Plot | Text:
 def _data(data: NotebookNode, width: int) -> list[Row]:
     if "text/markdown" in data:
         return _markdown(data["text/markdown"], width)
+    if table := parse_table(data.get("text/html", "")):
+        return _table(table, width)
     if "text/plain" in data:
-        # Objects with an HTML form are mostly tables, which wrapping would make unreadable.
+        # Other objects with an HTML form are mostly tables, which wrapping would make unreadable.
         return _terminal_text(data["text/plain"], width, cut="text/html" in data)
     if not data:
         return []
@@ -276,7 +293,7 @@ def _fit(segments: Iterable[Segment], width: int) -> Row:
 def _code(source: str, width: int, folded: bool) -> list[Row]:
     source = _clean(source).rstrip("\n")
     lines = source.split("\n")
-    rows = _wrap(_highlight(source), width)
+    rows = [row for line in _highlight(source).split("\n") for row in _code_line(line, width)]
     if folded and len(rows) > 1:
         first = next((line for line in lines if line.strip()), "")
         label = Text(f" … {len(lines)} line{'s' if len(lines) > 1 else ''}", _DIM)
@@ -286,6 +303,29 @@ def _code(source: str, width: int, folded: bool) -> list[Row]:
     return rows
 
 
+def _code_line(line: Text, width: int) -> list[Row]:
+    """Wrap one line of code so that its other rows are indented further than its first."""
+    line.expand_tabs(_TAB)
+    if line.cell_len <= width:
+        return [_fit(line.render(_CONSOLE), width)]
+    first = line.wrap(_CONSOLE, width, overflow="fold")[0]
+    rest = line[len(first.plain) :]
+    rest = rest[len(rest.plain) - len(rest.plain.lstrip()) :]
+    rows = [_fit(first.render(_CONSOLE), width)]
+    if not rest.plain:
+        return rows
+    indent = len(line.plain) - len(line.plain.lstrip()) + _CONTINUATION
+    indent = min(indent, width // 2)
+    blank = Segment(" " * indent)
+    return rows + [[blank, *row] for row in _wrap(rest, width - indent)]
+
+
+def _shaded(row: Row, width: int, background: Style) -> Row:
+    """Give the whole row, up to the pane's edge, a background."""
+    filled = Segment.adjust_line_length(row, width)
+    return list(Segment.apply_style(filled, background))
+
+
 def _highlight(source: str) -> Text:
     text = Syntax("", "python", theme=_CODE_THEME).highlight(source)
     text.remove_suffix("\n")
@@ -293,15 +333,62 @@ def _highlight(source: str) -> Text:
     return text
 
 
+# Tables
+
+
+def _table(table: Table, width: int) -> list[Row]:
+    """Align the columns, and shorten text columns if the table is wider than the pane."""
+    head = [[_cell(text) for text in row] for row in table.head]
+    lines = [[_cell(text) for text in row] for row in table.body]
+    columns = list(zip(*head, *lines, strict=True))
+    widths = [max(map(cell_len, column)) for column in columns]
+    values = [[text for text in column if text] for column in zip(*lines, strict=True)]
+    numeric = [bool(column) and all(map(_NUMBER.fullmatch, column)) for column in values]
+    numeric = numeric or [False] * len(columns)
+    excess = sum(widths) + len(_TABLE_GAP) * (len(widths) - 1) - width
+    while excess > 0:
+        text_columns = [i for i, number in enumerate(numeric) if not number]
+        widest = max(text_columns, key=widths.__getitem__, default=None)
+        if widest is None or widths[widest] <= _MIN_TABLE_COLUMN:
+            break
+        widths[widest] -= 1
+        excess -= 1
+
+    def show(row: list[str], style: str) -> Row:
+        line = Text(style=style)
+        for i, (text, size, number) in enumerate(zip(row, widths, numeric, strict=True)):
+            part = Text(text)
+            part.truncate(size, overflow="ellipsis")
+            part.align("right" if number else "left", size)
+            line.append(_TABLE_GAP if i else "").append_text(part)
+        return _cut(line, width)[0]
+
+    rows = _wrap(Text(_cell(table.caption), "dim"), width) if table.caption else []
+    rows += [show(row, "bold") for row in head]
+    if head:
+        rule = sum(widths) + len(_TABLE_GAP) * (len(widths) - 1)
+        rows.append([Segment("─" * min(rule, width), _DIM)])
+    return rows + [show(row, "") for row in lines]
+
+
+def _cell(text: str) -> str:
+    return " ".join(_clean(text).split())
+
+
 # Markdown
 
 
 class _Heading(Heading):
-    """A heading on one line at the left; rich centres the first level."""
+    """A heading on one line. A rule marks the first two levels, as all text has one size."""
+
+    _RULES = {"h1": "━", "h2": "─"}
 
     def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
         text = Text(" ").join(self.text.split("\n"))
         text.truncate(options.max_width, overflow="ellipsis")
+        rule = self._RULES.get(self.tag, "") * (options.max_width - text.cell_len - 1)
+        if rule:
+            text.append(f" {rule}", Style(bold=False, dim=True))
         yield text
 
 
@@ -347,5 +434,15 @@ _CONSOLE = Console(
     force_terminal=True,
     color_system="truecolor",
     legacy_windows=False,
-    theme=Theme({"markdown.code": "cyan"}),
+    theme=Theme(
+        {
+            "markdown.code": "cyan",
+            "markdown.h1": "bold bright_yellow",
+            "markdown.h2": "bold bright_magenta",
+            "markdown.h3": "bold bright_blue",
+            "markdown.h4": "bold",
+            "markdown.h5": "bold",
+            "markdown.h6": "bold",
+        }
+    ),
 )

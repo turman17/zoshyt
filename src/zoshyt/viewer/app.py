@@ -31,7 +31,7 @@ from rich.text import Text
 
 from zoshyt import store
 from zoshyt.text import plain
-from zoshyt.viewer.kitty import Images, detect_cell_size, png_size
+from zoshyt.viewer.kitty import Images, detect_background, detect_cell_size, png_size
 from zoshyt.viewer.layout import CellSize, Slice, fit_image, visible_slice
 from zoshyt.viewer.render import Page, Plot, Renderer, Row, to_ansi
 
@@ -39,6 +39,8 @@ _POLL_SECONDS = 0.25
 # How long the rest of an escape sequence may take to arrive.
 _ESCAPE_SECONDS = 0.05
 _WHEEL_ROWS = 3
+# How far the background of code is from the terminal's: 0 is the same, 1 is white or black.
+_SHADE = 0.06
 # How long quitting may wait for a kernel that is just being launched.
 _QUIT_SECONDS = 1.0
 _HINTS = "q quit  j/k cell  r run  i interrupt  ⏎ fold  z zoom  ↑↓ scroll  g/G ends"
@@ -229,6 +231,7 @@ class View:
         self._page = Page([], [], [])
         self._renderer = Renderer()
         self._columns, self._lines, self.cell = 80, 24, None
+        self.shade: str | None = None  # the background of code; set before the first resize
 
     @property
     def _pane_rows(self) -> int:
@@ -412,7 +415,9 @@ class View:
     # Layout
 
     def _render(self, nb: NotebookNode) -> Page:
-        return self._renderer.render(nb, self._columns, self._pane_rows, self.cell, self._folded)
+        return self._renderer.render(
+            nb, self._columns, self._pane_rows, self.cell, self._folded, shade=self.shade
+        )
 
     def _show(self, nb: NotebookNode, *, follow: bool) -> None:
         """Lay out `nb`, then go to the bottom or keep the same content in place."""
@@ -710,6 +715,9 @@ def _loop(
 ) -> int:
     keys = Keys()
     cell, typed = detect_cell_size(in_fd, out_fd)
+    background, more = detect_background(in_fd, out_fd)
+    typed += more
+    view.shade = _shade(background) if background else None
     _fit_terminal(view, out_fd, cell)
     next_poll = 0.0
     while True:
@@ -750,6 +758,12 @@ def _loop(
                 view.click(*event)
             else:
                 view.press(event)
+
+
+def _shade(background: tuple[int, int, int]) -> str:
+    """A colour a little lighter than a dark background, or a little darker than a light one."""
+    towards = 255 if sum(background) < 3 * 128 else 0
+    return "#" + "".join(f"{round(c + (towards - c) * _SHADE):02x}" for c in background)
 
 
 def _fit_terminal(view: View, out_fd: int, cell: CellSize | None) -> None:

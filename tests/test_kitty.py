@@ -1,0 +1,183 @@
+import base64
+import os
+import pty
+import re
+import struct
+import threading
+import tty
+import zlib
+from collections.abc import Iterator
+
+import pytest
+
+from zoshyt.viewer.kitty import Images, detect_cell_size, png_size
+from zoshyt.viewer.layout import CellSize, ImageSize, Slice
+
+FULL = Slice(row=2, columns=80, rows=20, y=0, width=800, height=400)
+CROPPED = Slice(row=0, columns=80, rows=15, y=100, width=800, height=300)
+
+
+def png(width: int, height: int, *, level: int = 0, shade: int = 0) -> bytes:
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        crc = struct.pack(">I", zlib.crc32(kind + data))
+        return struct.pack(">I", len(data)) + kind + data + crc
+
+    header = struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0)
+    pixels = (b"\0" + bytes([shade]) * width) * height
+    body = chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(pixels, level))
+    return b"\x89PNG\r\n\x1a\n" + body + chunk(b"IEND", b"")
+
+
+def commands(data: bytes) -> list[tuple[dict[str, str], bytes]]:
+    """Return the (keys, payload) of every graphics command in terminal output."""
+    found = re.findall(rb"\x1b_G([^;\x1b]*);?([^\x1b]*)\x1b\\", data)
+    return [(dict(k.split("=") for k in keys.decode().split(",")), body) for keys, body in found]
+
+
+def actions(data: bytes) -> list[str]:
+    return [keys["a"] for keys, _ in commands(data) if "a" in keys]
+
+
+def test_png_size_comes_from_the_header() -> None:
+    assert png_size(png(640, 480)) == ImageSize(640, 480)
+
+
+@pytest.mark.parametrize("data", [b"", b"GIF89a" + b"\0" * 30, png(5, 5)[:20], png(0, 5)])
+def test_png_size_rejects_data_without_a_usable_png_header(data: bytes) -> None:
+    with pytest.raises(ValueError, match="PNG"):
+        png_size(data)
+
+
+def test_upload_is_chunked_and_complete() -> None:
+    image = png(200, 100)
+    sent = [c for c in commands(Images().frame([(image, 0, FULL)])) if c[0].get("a") != "p"]
+    assert len(sent) > 2
+    assert all(len(body) <= 4096 for _, body in sent)
+    assert [keys["m"] for keys, _ in sent] == ["1"] * (len(sent) - 1) + ["0"]
+    assert (sent[0][0]["a"], sent[0][0]["f"]) == ("t", "100")
+    assert base64.b64decode(b"".join(body for _, body in sent)) == image
+
+
+def test_every_command_suppresses_replies() -> None:
+    images = Images()
+    data = images.frame([(png(200, 100), 0, FULL)]) + images.frame([]) + images.clear()
+    assert all(keys["q"] == "2" for keys, _ in commands(data))
+
+
+def test_slice_is_drawn_at_its_cell_with_its_source_rectangle() -> None:
+    data = Images().frame([(png(8, 4), 6, CROPPED)])
+    keys, _ = commands(data)[-1]
+    wanted = {"a": "p", "x": "0", "y": "100", "w": "800", "h": "300", "c": "80", "r": "15"}
+    assert wanted.items() <= keys.items()
+    assert keys["C"] == "1"
+    # Terminal positions start at 1.
+    assert b"\x1b[1;7H\x1b_Ga=p" in data
+
+
+def test_scrolling_moves_the_same_placement_without_uploading_again() -> None:
+    images = Images()
+    first = commands(images.frame([(png(8, 4), 0, FULL)]))[-1][0]
+    # An equal PNG, as after the notebook is read again.
+    second = commands(images.frame([(png(8, 4), 0, CROPPED)]))
+    assert [keys["a"] for keys, _ in second] == ["p"]
+    assert (second[0][0]["i"], second[0][0]["p"]) == (first["i"], first["p"])
+
+
+def test_plot_that_left_the_view_is_removed_but_stays_uploaded() -> None:
+    images = Images()
+    placed = commands(images.frame([(png(8, 4), 0, FULL)]))[-1][0]
+    ((gone, _),) = commands(images.frame([]))
+    assert (gone["a"], gone["d"], gone["i"], gone["p"]) == ("d", "i", placed["i"], placed["p"])
+    assert images.frame([]) == b""
+    assert actions(images.frame([(png(8, 4), 0, FULL)])) == ["p"]
+
+
+def test_same_png_in_two_cells_is_uploaded_once_and_placed_twice() -> None:
+    data = Images().frame([(png(8, 4), 0, FULL), (png(8, 4), 0, CROPPED)])
+    assert actions(data) == ["t", "p", "p"]
+    placements = [keys["p"] for keys, _ in commands(data) if keys.get("a") == "p"]
+    assert len(set(placements)) == 2
+
+
+def test_different_pngs_get_different_ids() -> None:
+    data = Images().frame([(png(8, 4), 0, FULL), (png(8, 4, shade=9), 0, CROPPED)])
+    assert len({keys["i"] for keys, _ in commands(data) if "i" in keys}) == 2
+
+
+def test_keep_only_frees_images_that_left_the_notebook() -> None:
+    images = Images()
+    old, new = png(8, 4), png(8, 4, shade=9)
+    old_id = commands(images.frame([(old, 0, FULL)]))[-1][0]["i"]
+    images.frame([(new, 0, FULL)])
+    ((freed, _),) = commands(images.keep_only([new]))
+    assert (freed["a"], freed["d"], freed["i"]) == ("d", "I", old_id)
+    assert actions(images.frame([(new, 0, FULL)])) == ["p"]
+    assert "t" in actions(images.frame([(old, 0, FULL)]))
+
+
+def test_clear_frees_every_image_and_forgets_it() -> None:
+    images = Images()
+    drawn = images.frame([(png(8, 4), 0, FULL), (png(8, 4, shade=9), 0, CROPPED)])
+    cleared = commands(images.clear())
+    assert {keys["i"] for keys, _ in cleared} == {
+        keys["i"] for keys, _ in commands(drawn) if "i" in keys
+    }
+    assert {keys["d"] for keys, _ in cleared} == {"I"}
+    assert images.clear() == b""
+    assert actions(images.frame([(png(8, 4), 0, FULL)])) == ["t", "p"]
+
+
+@pytest.fixture
+def terminal() -> Iterator[tuple[int, int]]:
+    """A pseudo-terminal in raw mode: (terminal side, program side)."""
+    outer, inner = pty.openpty()
+    tty.setraw(inner)
+    yield outer, inner
+    os.close(outer)
+    os.close(inner)
+
+
+def answer(terminal_fd: int, *parts: bytes) -> threading.Thread:
+    def reply() -> None:
+        asked = b""
+        while b"\x1b[16t" not in asked:
+            asked += os.read(terminal_fd, 1024)
+        image_id = commands(asked)[0][0]["i"].encode()
+        for part in parts:
+            os.write(terminal_fd, part.replace(b"ID", image_id))
+
+    thread = threading.Thread(target=reply, daemon=True)
+    thread.start()
+    return thread
+
+
+OK = b"\x1b_Gi=ID;OK\x1b\\"
+CELL = b"\x1b[6;34;17t"
+
+
+@pytest.mark.parametrize(
+    "parts",
+    [(OK, CELL), (CELL, OK), (OK[:4], OK[4:] + CELL[:3], CELL[3:])],
+    ids=["in order", "reversed", "split"],
+)
+def test_detects_kitty_support_and_cell_size(
+    terminal: tuple[int, int], parts: tuple[bytes, ...]
+) -> None:
+    outer, inner = terminal
+    thread = answer(outer, *parts)
+    assert detect_cell_size(inner, inner, timeout=5) == CellSize(width=17, height=34)
+    thread.join(5)
+
+
+@pytest.mark.parametrize(
+    "parts",
+    [(), (CELL,), (OK,), (b"\x1b_Gi=ID;ENOTSUP:no\x1b\\", CELL), (OK, b"\x1b[6;0;0t")],
+    ids=["silent", "no graphics", "no cell size", "graphics error", "zero cell size"],
+)
+def test_no_support_without_both_good_answers(
+    terminal: tuple[int, int], parts: tuple[bytes, ...]
+) -> None:
+    outer, inner = terminal
+    thread = answer(outer, *parts)
+    assert detect_cell_size(inner, inner, timeout=0.2) is None
+    thread.join(5)

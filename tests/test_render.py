@@ -1,0 +1,389 @@
+import base64
+import re
+import struct
+import zlib
+from pathlib import Path
+
+import pytest
+from nbformat import NotebookNode
+from nbformat.v4 import new_code_cell, new_markdown_cell, new_notebook, new_output, new_raw_cell
+from rich.cells import cell_len
+from rich.segment import Segment
+
+from zoshyt import store
+from zoshyt.viewer import render
+from zoshyt.viewer.layout import CellSize, Size
+from zoshyt.viewer.render import Page, Renderer, to_ansi
+
+CELL = CellSize(width=10, height=20)
+WIDTH = 44
+GUTTER = 4
+COLUMN = WIDTH - GUTTER
+
+
+def png(width: int, height: int) -> bytes:
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        crc = struct.pack(">I", zlib.crc32(kind + data))
+        return struct.pack(">I", len(data)) + kind + data + crc
+
+    header = struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0)
+    pixels = zlib.compress((b"\0" + b"\0" * width) * height)
+    return (
+        b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", pixels) + chunk(b"IEND", b"")
+    )
+
+
+def page(*cells: NotebookNode, width: int = WIDTH, cell: CellSize | None = CELL) -> Page:
+    return Renderer().render(new_notebook(cells=list(cells)), width, 50, cell)
+
+
+def plain(shown: Page) -> list[str]:
+    return ["".join(s.text for s in row).rstrip() for row in shown.rows]
+
+
+def body(shown: Page) -> list[str]:
+    """The rows without the cell number column."""
+    return [row[GUTTER:] for row in plain(shown)]
+
+
+def code(source: str = "x", *outputs: NotebookNode) -> NotebookNode:
+    return new_code_cell(source, outputs=list(outputs))
+
+
+def stream(text: str, name: str = "stdout") -> NotebookNode:
+    return new_output("stream", name=name, text=text)
+
+
+def display(**data: str) -> NotebookNode:
+    return new_output("display_data", data={k.replace("_", "/"): v for k, v in data.items()})
+
+
+def plot(data: bytes) -> NotebookNode:
+    return display(image_png=base64.b64encode(data).decode(), text_plain="<Figure size 1x1>")
+
+
+def output(*outputs: NotebookNode, width: int = WIDTH) -> list[str]:
+    """The rows below the one-line source and its blank row."""
+    return body(page(code("x", *outputs), width=width))[2:]
+
+
+def style_of(shown: Page, text: str) -> Segment:
+    return next(s for row in shown.rows for s in row if text in s.text)
+
+
+# Cells
+
+
+def test_cells_are_numbered_by_position_with_a_blank_row_between() -> None:
+    first = code("a = 1")
+    first.execution_count = 7
+    assert plain(page(first, code("b\nc"))) == ["  1 a = 1", "", "  2 b", "    c"]
+
+
+def test_first_row_of_each_cell_is_reported() -> None:
+    shown = page(code("a\nb", stream("out\n")), new_markdown_cell("text"), code(""), code("z"))
+    assert shown.starts == [0, 5, 7, 9]
+    assert [plain(shown)[row][:3] for row in shown.starts] == ["  1", "  2", "  3", "  4"]
+
+
+def test_empty_notebook_has_no_rows() -> None:
+    assert page() == Page(rows=[], plots=[], starts=[])
+
+
+def test_number_column_grows_for_large_notebooks() -> None:
+    shown = page(*[code("x") for _ in range(1000)])
+    assert plain(shown)[0] == "   1 x"
+    assert plain(shown)[-1] == "1000 x"
+
+
+def test_narrow_pane_drops_the_number_column() -> None:
+    assert plain(page(code("abc"), width=6)) == ["abc"]
+
+
+def test_code_is_highlighted() -> None:
+    shown = page(code("def f(): pass"))
+    keyword = style_of(shown, "def").style
+    assert keyword is not None and keyword.color is not None
+
+
+def test_long_code_wraps_without_losing_text() -> None:
+    rows = body(page(code("x = '" + "a" * 100 + "'")))
+    assert len(rows) > 1
+    assert "".join(rows).replace(" ", "") == "x='" + "a" * 100 + "'"
+
+
+def test_raw_cell_is_plain_text() -> None:
+    assert body(page(new_raw_cell("# not *markdown*"))) == ["# not *markdown*"]
+
+
+def test_folded_code_takes_one_line_and_keeps_its_output() -> None:
+    cell = code("\nfirst = 1\nsecond = 2", stream("out\n"))
+    nb = new_notebook(cells=[cell])
+    shown = Renderer().render(nb, WIDTH, 50, CELL, folded={cell.id})
+    assert body(shown) == ["first = 1 … 3 lines", "", "out"]
+
+
+def test_folding_leaves_one_line_code_and_markdown_alone() -> None:
+    cells = [code("one"), new_markdown_cell("a\n\nb")]
+    nb = new_notebook(cells=cells)
+    shown = Renderer().render(nb, WIDTH, 50, CELL, folded={c.id for c in cells})
+    assert body(shown) == ["one", "", "a", "", "b"]
+
+
+# Markdown
+
+
+@pytest.mark.parametrize("level", range(1, 7))
+def test_heading_is_one_left_aligned_line_without_a_box(level: int) -> None:
+    assert body(page(new_markdown_cell("#" * level + " Title"))) == ["Title"]
+
+
+def test_long_heading_is_cut_to_one_line() -> None:
+    rows = body(page(new_markdown_cell("# " + "word " * 30)))
+    assert len(rows) == 1
+    assert rows[0].endswith("…")
+
+
+def test_markdown_paragraph_wraps_and_list_and_table_show() -> None:
+    source = "word " * 12 + "\n\n- item\n\n| a | b |\n|---|---|\n| 1 | 2 |"
+    rows = body(page(new_markdown_cell(source)))
+    assert rows[:2] == [("word " * 8).strip(), ("word " * 4).strip()]
+    assert " • item" in rows
+    assert any(re.fullmatch(r"\s*1\s+2", row) for row in rows)
+
+
+def test_markdown_link_shows_its_address_and_is_not_a_terminal_link() -> None:
+    shown = page(new_markdown_cell("[docs](https://example.com) ![pic](https://example.com/a.png)"))
+    assert "docs (https://example.com)" in body(shown)[0]
+    assert not any(s.style and s.style.link for row in shown.rows for s in row)
+
+
+def test_markdown_that_rich_cannot_render_shows_its_source() -> None:
+    assert body(page(new_markdown_cell("a</kbd></kbd> b"))) == ["a</kbd></kbd> b"]
+
+
+# Text outputs
+
+
+def test_stream_text_follows_the_code_after_a_blank_row() -> None:
+    assert body(page(code("x", stream("one\n\ntwo\n")))) == ["x", "", "one", "", "two"]
+
+
+def test_empty_output_adds_no_blank_row() -> None:
+    assert body(page(code("x", stream("")))) == ["x"]
+
+
+def test_result_shows_its_plain_text() -> None:
+    result = new_output("execute_result", data={"text/plain": "42"}, execution_count=1)
+    assert output(result) == ["42"]
+
+
+def test_table_uses_plain_text_and_is_cut_not_wrapped() -> None:
+    table = "   a  " + "b" * 50 + "\n0  1  2"
+    rows = output(display(text_html="<table></table>", text_plain=table))
+    assert rows == ["   a  " + "b" * (COLUMN - 7) + "…", "0  1  2"]
+
+
+def test_markdown_output_is_rendered() -> None:
+    assert output(display(text_markdown="# Hi", text_plain="<Markdown object>")) == ["Hi"]
+
+
+def test_output_without_text_names_its_type() -> None:
+    assert output(display(text_html="<b>hi</b>")) == ["[output not shown: text/html]"]
+
+
+def test_traceback_keeps_colours() -> None:
+    error = new_output(
+        "error",
+        ename="ValueError",
+        evalue="bad",
+        traceback=["\x1b[31m" + "-" * 75 + "\x1b[39m", "\x1b[31mValueError\x1b[39m: bad"],
+    )
+    shown = page(code("x", error))
+    assert body(shown)[2:] == ["-" * COLUMN, "ValueError: bad"]
+    assert "\x1b[31mValueError" in to_ansi(shown.rows[-1])
+
+
+def test_error_without_a_traceback_shows_name_and_message() -> None:
+    error = new_output("error", ename="ValueError", evalue="bad", traceback=[])
+    assert output(error) == ["ValueError: bad"]
+
+
+def test_colour_continues_over_lines_until_reset() -> None:
+    shown = page(code("x", stream("\x1b[32mone\ntwo\x1b[0m\nthree\n")))
+    assert "\x1b[32mtwo" in to_ansi(shown.rows[3])
+    assert to_ansi(shown.rows[4]).strip() == "three"
+
+
+@pytest.mark.parametrize(
+    ("text", "shown"),
+    [
+        ("10%\r50%\r100%\n", ["100%"]),
+        ("done\r\nnext\r\n", ["done", "next"]),
+        ("100%\r5%", ["5%0%"]),
+        ("日本語\rab", ["ab本語"]),
+        ("long text\r\x1b[Kshort", ["short"]),
+        ("long text\x1b[2K\rshort", ["short"]),
+        ("\x1b[31mlong\r\x1b[32mok", ["okng"]),
+    ],
+)
+def test_carriage_return_overwrites_the_line(text: str, shown: list[str]) -> None:
+    assert output(stream(text)) == shown
+
+
+def test_progress_bar_split_over_stream_outputs_stays_on_one_line() -> None:
+    parts = [stream(f"\r{n}%", "stderr") for n in (10, 50, 100)]
+    assert output(*parts) == ["100%"]
+
+
+def test_tabs_are_expanded() -> None:
+    assert output(stream("a\tb\n")) == ["a       b"]
+
+
+def test_wide_characters_wrap_at_the_column_width() -> None:
+    rows = output(stream("日" * 30))
+    assert [cell_len(row) for row in rows] == [40, 20]
+
+
+# Untrusted content
+
+EVIL = [
+    "\x1b]0;title\x07",
+    "\x1b]8;;http://evil\x1b\\link\x1b]8;;\x1b\\",
+    "\x1b]52;c;AAAA",
+    "\x1b_Ga=d\x1b\\",
+    "\x1bPq#0\x1b\\",
+    "\x1b[2J\x1b[H\x1b[?1049l\x1b[16t",
+    "\x1b[?25m\x1b[>4;1m",
+    "\x1bc\x1b(0\x1b",
+    "\x1b\x1b[2J[2J",
+    "\x9b2J\x9d0;t\x9c\x90q\x9c",
+    "\x00\x07\x08\x0b\x0c\x0e\x7f\x85",
+    "\u202e\u2066\u2028",
+    "\ud800",
+    "\x1b[" + "9" * 5000 + "m",
+    "&#27;[2J&#13;&#x9b;2J&#x202e;",
+]
+
+
+@pytest.mark.parametrize("evil", EVIL)
+def test_only_colour_codes_survive(evil: str) -> None:
+    text = f"a{evil}b"
+    error = new_output("error", ename=text, evalue=text, traceback=[text])
+    shown = page(
+        code(text, stream(text), error, display(text_plain=text), display(text_html=text)),
+        code("x", display(text_markdown=text), display(**{f"x_{evil}": "1"})),
+        code("x", new_output("error", ename=text, evalue=text, traceback=[])),
+        new_raw_cell(text),
+        *[
+            new_markdown_cell(form.format(text))
+            for form in ("{}", "# {}", "`{}`", "```{0}\n{0}\n```", "[{0}](<http://{0}>)", "- {}")
+        ],
+    )
+    sent = "".join(to_ansi(row) for row in shown.rows)
+    sent.encode()  # what the viewer writes must be valid UTF-8
+    left = re.sub(r"\x1b\[[0-9;]*m", "", sent)
+    assert not re.search(r"[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]", left)
+
+
+def test_text_around_a_removed_code_is_kept() -> None:
+    assert output(stream("a\x1b]8;;http://evil\x07link\x1b]8;;\x07b\x1b[2Jc")) == ["alinkbc"]
+
+
+@pytest.mark.parametrize("width", [0, 1, 2, 3, 5, 13, 14, 15, 40, 200])
+def test_no_row_is_wider_than_the_pane(width: int) -> None:
+    text = "日本 word 👩‍👩‍👧 e\u0301 \t" + "long" * 20
+    source = f"# {text}\n{text}\n> > {text}\n\n1. {text}\n   - {text}\n\n```\n{text}\n```\n---\n"
+    source += f"\n|{text}|b|\n|-|-|\n|{text}|{text}|\n"
+    folded = code(f"{text}\n{text}")
+    cells = [
+        folded,
+        code(text, stream(text), display(text_html="", text_plain=text), plot(b"bad")),
+        code("x", plot(png(100, 50))),
+        new_markdown_cell(source),
+    ]
+    shown = Renderer().render(new_notebook(cells=cells), width, 50, CELL, folded={folded.id})
+    assert max(Segment.get_line_length(row) for row in shown.rows) <= max(1, width)
+    assert all(p.column + p.size.columns <= max(1, width) for p in shown.plots)
+
+
+# Plots
+
+
+def test_plot_reserves_rows_at_the_code_column() -> None:
+    image = png(400, 200)
+    shown = page(code("a"), code("x", stream("above\n"), plot(image), stream("below\n")))
+    [placed] = shown.plots
+    # The 40-column text column is 400 px wide, so the plot is 200 px high: 10 rows.
+    assert placed == (image, 5, GUTTER, Size(40, 10))
+    assert plain(shown)[4:] == ["    above", *[""] * 10, "    below"]
+
+
+def test_plot_height_is_capped_by_the_pane() -> None:
+    nb = new_notebook(cells=[code("x", plot(png(100, 1000)))])
+    [placed] = Renderer().render(nb, WIDTH, 20, CELL).plots
+    assert placed.size.rows == 12
+
+
+def test_plot_is_a_one_line_placeholder_without_image_support() -> None:
+    shown = page(code("x", plot(png(400, 200))), cell=None)
+    assert body(shown)[2:] == ["[plot 400×200]"]
+    assert shown.plots == []
+
+
+@pytest.mark.parametrize("data", ["", "!!!", "é", base64.b64encode(b"GIF89a").decode()])
+def test_invalid_png_is_a_placeholder(data: str) -> None:
+    shown = page(code("x", display(image_png=data, text_plain="<Figure>")))
+    assert body(shown)[2:] == ["[plot: not a valid PNG]"]
+    assert shown.plots == []
+
+
+def test_placeholder_is_dim() -> None:
+    placeholder = style_of(page(code("x", plot(b"bad"))), "not a valid").style
+    assert placeholder is not None and placeholder.dim
+
+
+# Reload
+
+
+def test_reload_renders_only_changed_cells(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "a.ipynb"
+    for source in ("one", "two", "three"):
+        store.add_cell(path, source)
+    renderer = Renderer()
+    renderer.render(store.load(path), WIDTH, 50, CELL)
+    highlighted = []
+    highlight = render.Syntax.highlight
+    monkeypatch.setattr(
+        render.Syntax, "highlight", lambda s, c: highlighted.append(c) or highlight(s, c)
+    )
+    store.edit_cell(path, 2, "changed")
+    shown = renderer.render(store.load(path), WIDTH, 50, CELL)
+    assert highlighted == ["changed"]
+    assert body(shown) == ["one", "", "changed", "", "three"]
+
+
+def test_cached_cell_moves_and_follows_new_settings() -> None:
+    image = png(400, 200)
+    cell = code("a\nb", plot(image))
+    renderer = Renderer()
+    renderer.render(new_notebook(cells=[cell]), WIDTH, 50, CELL)
+    moved = renderer.render(new_notebook(cells=[code("new"), cell]), WIDTH, 50, CELL)
+    assert moved.starts == [0, 2]
+    assert plain(moved)[2] == "  2 a"
+    assert moved.plots[0].row == 5
+    nb = new_notebook(cells=[cell])
+    assert renderer.render(nb, WIDTH, 5, CELL).plots[0].size.rows == 3
+    assert renderer.render(nb, 24, 50, CELL).plots[0].size.columns == 20
+    assert renderer.render(nb, WIDTH, 50, None).plots == []
+    assert plain(renderer.render(nb, WIDTH, 50, CELL, {cell.id}))[0] == "  1 a … 2 lines"
+
+
+def test_changed_output_replaces_the_cached_one() -> None:
+    cell = code("x", stream("1\n"))
+    renderer = Renderer()
+    renderer.render(new_notebook(cells=[cell]), WIDTH, 50, CELL)
+    changed = code("x", stream("1\n2\n"))
+    changed.id = cell.id
+    shown = renderer.render(new_notebook(cells=[changed]), WIDTH, 50, CELL)
+    assert body(shown) == ["x", "", "1", "2"]

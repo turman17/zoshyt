@@ -19,16 +19,19 @@
 - [ ] B2 (M) Commands `run`, `run --all`, `show`, `stop`, and `add --run`.   group: B   needs: B1
       owns: src/zoshyt/commands.py, tests/test_commands.py
       verify: an error exits non-zero with its traceback; `show` writes a readable PNG
-- [ ] C1 (M) Images and layout: Kitty support query, upload, crop, delete; size rules (left edge, column width, 60% height cap).   group: C   needs: A1
+- [x] C1 (M) Images and layout: Kitty support query, upload, crop, delete; size rules (left edge, column width, 60% height cap).   group: C   needs: A1
       owns: src/zoshyt/viewer/{__init__,kitty,layout}.py, tests/test_kitty.py, tests/test_layout.py
       verify: unit tests for crop and size at top, bottom, narrow and tall; a script draws a cropped plot in a Herdr pane
-- [ ] C2 (M) Cell rendering: markdown, one-line headings, code, text, tables, tracebacks, placeholder.   group: C   needs: C1
+- [x] C2 (M) Cell rendering: markdown, one-line headings, code, text, tables, tracebacks, placeholder.   group: C   needs: C1
       owns: src/zoshyt/viewer/render.py, tests/test_render.py
       verify: row tests per output type; terminal control codes in outputs are stripped, colours kept
-- [ ] C3 (M) App loop: keys, folding, zoom, resize, live reload, follow mode, terminal restored on exit or crash.   group: C   needs: C2
+- [x] C3 (M) App loop: keys, folding, zoom, resize, live reload, follow mode, terminal restored on exit or crash.   group: C   needs: C2
       owns: src/zoshyt/viewer/app.py, tests/test_app.py
       verify: pseudo-terminal test for reload, half-written file and quit
-- [ ] D1 (M) Join the groups: `r` runs a cell in the background without freezing the view; end-to-end test; README.   needs: B2, C3
+- [x] C4 (S) Mouse: wheel, select, zoom, fold (requested by the user during the build).   group: C   needs: C3
+      owns: src/zoshyt/viewer/app.py, tests/test_app.py
+      verify: view tests per action; pseudo-terminal test that mouse reporting is off after every kind of exit
+- [ ] D1 (M) Join the groups: `r` runs a cell in the background without freezing the view; end-to-end test; README.   needs: B2, C4
       owns: src/zoshyt/viewer/app.py, tests/test_e2e.py, README.md, AGENTS.md (map and commands)
       verify: `scripts/verify.sh`, then the spec's Herdr check by eye
 

@@ -484,16 +484,14 @@ def _table(table: Table, width: int | None) -> tuple[list[Row], list[Row], bool]
     numeric = [bool(column) and all(map(_NUMBER.fullmatch, column)) for column in values]
     numeric = numeric or [False] * len(columns)
     gaps = len(_TABLE_GAP) * (len(widths) - 1)
-    excess = 0 if width is None else sum(widths) + gaps - width
     left_out = len(table.body) - len(body)
-    shortened = excess > 0 or left_out > 0
-    while excess > 0:
-        text_columns = [i for i, number in enumerate(numeric) if not number]
-        widest = max(text_columns, key=widths.__getitem__, default=None)
-        if widest is None or widths[widest] <= _MIN_TABLE_COLUMN:
-            break
-        widths[widest] -= 1
-        excess -= 1
+    shortened = left_out > 0
+    if width is not None and sum(widths) + gaps > width:
+        shortened = True
+        texts = [i for i, number in enumerate(numeric) if not number]
+        room = width - gaps - (sum(widths) - sum(widths[i] for i in texts))
+        for i, size in zip(texts, _narrowed([widths[i] for i in texts], room), strict=True):
+            widths[i] = size
     total = sum(widths) + gaps
     if width is not None:
         total = min(total, width)
@@ -506,17 +504,37 @@ def _table(table: Table, width: int | None) -> tuple[list[Row], list[Row], bool]
             parts.append(blank + text if number else text + blank)
         return [Segment(_shorten(_TABLE_GAP.join(parts), total), style)]
 
-    top = []
-    if table.caption:
-        caption = Text(_cell(table.caption), _DIM)
-        top = [list(caption.render(_CONSOLE))] if width is None else _wrap(caption, width)
+    def note(line: str) -> list[Row]:
+        text = Text.styled(_cell(line), _DIM)
+        return [list(text.render(_CONSOLE))] if width is None else _wrap(text, width)
+
+    top = [row for line in [*table.above, table.caption] if line for row in note(line)]
     top += [show(row, Style(bold=True)) for row in head]
     if head:
         top.append([Segment("─" * total, _DIM)])
     rows = [show(row) for row in lines]
     if width is not None and left_out:
         rows += _more(left_out, "row", width)
+    rows += [row for line in table.below for row in note(line)]
     return top, rows, shortened
+
+
+def _narrowed(widths: list[int], room: int) -> list[int]:
+    """Make the widest columns equally narrow, so that all fit in `room` if that is possible."""
+    limit = spare = 0
+    for done, size in enumerate(sorted(widths)):
+        limit, spare = divmod(room, len(widths) - done)
+        if size > limit:
+            break
+        room -= size
+    if limit < _MIN_TABLE_COLUMN:
+        limit, spare = _MIN_TABLE_COLUMN, 0
+    narrowed = [min(size, limit) for size in widths]
+    # What is left over goes to the last ones, one column each.
+    wide = [i for i, size in enumerate(widths) if size > limit]
+    for i in wide[len(wide) - spare :]:
+        narrowed[i] += 1
+    return narrowed
 
 
 def _shorten(text: str, width: int) -> str:

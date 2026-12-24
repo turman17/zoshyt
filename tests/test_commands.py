@@ -328,14 +328,22 @@ def test_show_prints_every_row_of_a_styled_table(path: Path) -> None:
     assert shown == [f"name {i}" for i in range(100)]
 
 
+def test_show_prints_the_text_beside_a_table(path: Path) -> None:
+    beside = f"<p>only\npartial\x1b[2J data</p>{STYLED}<p>100 rows × 3 columns</p>"
+    with_output(path, "table", html(beside, plain=STYLER))
+    shown = zoshyt("show", path)[1].split("--- output\n")[1]
+    assert shown == f"only partial data\n{STYLED_TEXT}100 rows × 3 columns\n"
+
+
 @pytest.mark.parametrize(
     ("output", "shown"),
     [
         (html(STYLED, plain="   a\n0  1"), "   a\n0  1"),
         (html("<b>bold</b>", plain="<Thing at 0x1>"), "<Thing at 0x1>"),
         (html("<b>bold</b>"), "[output without text: text/html]"),
+        (html("<table><tr><td><![note]</td></tr></table>", plain=STYLER), STYLER),
     ],
-    ids=["data frame", "no table", "no table or text"],
+    ids=["data frame", "no table", "no table or text", "broken"],
 )
 def test_show_prints_other_html_as_its_text(path: Path, output: dict, shown: str) -> None:
     with_output(path, "x", output)

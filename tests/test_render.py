@@ -1,6 +1,7 @@
 import base64
 import re
 import struct
+import time
 import zlib
 from collections.abc import Callable
 from pathlib import Path
@@ -262,11 +263,100 @@ def test_table_cells_can_span_rows_and_columns() -> None:
         "<table></table>",
         "<table><tr><td>1</td></tr></table><table><tr><td>2</td></tr></table>",
         "<table><tr><td>1</td></tr></table><script>x</script>",
+        f"<table><tr>{'<td>1</td>' * 201}</tr></table>",
+        f"<table><tr>{'<td>1</td>' * 200}</tr>{'<tr></tr>' * 5000}</table>",
+        f"<table>{'<tr></tr>' * 5000}<tr>{'<td>1</td>' * 200}</tr></table>",
+        f"<table><tr><td>1</td></tr></table>{'<p>a</p>' * 50}",
+        f"<p>{'word ' * 1000}</p><table><tr><td>1</td></tr></table>",
     ],
-    ids=["no table", "empty", "two tables", "other content"],
+    ids=[
+        "no table",
+        "empty",
+        "two tables",
+        "other content",
+        "too many columns",
+        "too many cells",
+        "too many cells, wide row last",
+        "too many lines of text",
+        "too much text",
+    ],
 )
 def test_other_html_shows_its_plain_text(html: str) -> None:
     assert output(display(text_html=html, text_plain="plain")) == ["plain"]
+
+
+@pytest.mark.parametrize("evil", ["<![note] x", "<![ x", "<![1[", f"&#{'9' * 5000};"])
+def test_html_that_cannot_be_read_shows_its_plain_text(evil: str) -> None:
+    html = f"<table><tr><td>see {evil} here</td></tr></table>"
+    assert output(display(text_html=html, text_plain="plain")) == ["plain"]
+
+
+def test_text_beside_a_table_shows_dim_where_it_stood() -> None:
+    html = (
+        "<div><style>p { color: red }</style><p>WARNING:\n<b>only</b> partial\x1b[2J data</p>as of"
+        " May<br>draft<table><caption>Spend</caption><tr><td>a</td><td>1</td></tr></table>\n"
+        "<p>100 rows × 2 columns</p></div>"
+    )
+    table = display(text_html=html, text_plain="x")
+    above = ["WARNING: only partial data", "as of May", "draft"]
+    assert output(table) == [*above, "Spend", "a  1", "100 rows × 2 columns"]
+    shown = page(code("x", table))
+    for text in ("WARNING", "100 rows"):
+        style = style_of(shown, text).style
+        assert style is not None and style.dim
+    full = open_full(shown.outputs[0].content)
+    assert texts(full.head) == [*above, "Spend"]
+    assert texts(full.body) == ["a  1", "100 rows × 2 columns"]
+
+
+def test_text_beside_a_long_table_wraps_and_follows_the_row_count() -> None:
+    note = "a long note " * 8
+    html = f"{table_html(21)}<p>{note}</p>"
+    rows = output(display(text_html=html, text_plain="x"))
+    more = rows.index("… 1 more row · z opens")
+    assert len(rows) > more + 2
+    assert " ".join(rows[more + 1 :]).split() == note.split()
+
+
+def test_text_after_a_cell_without_an_end_tag_is_not_in_the_cell() -> None:
+    html = "<table><tr><td>1<tr><td>2</table>after"
+    assert output(display(text_html=html, text_plain="x")) == ["1", "2", "after"]
+
+
+@pytest.mark.parametrize(
+    ("sizes", "shown"),
+    [
+        ((30, 30, 4), (20, 21, 4)),
+        ((40, 12, 30), (16, 12, 17)),
+        ((9, 60, 9), (9, 27, 9)),
+        ((90, 90, 90, 90, 90, 2), (8, 8, 8, 8, 9)),
+    ],
+    ids=["two", "one is narrow enough", "one is wide", "no room for all"],
+)
+def test_the_widest_text_columns_are_shortened(
+    sizes: tuple[int, ...], shown: tuple[int, ...]
+) -> None:
+    cells = "".join(f"<td>{'x' * size}</td>" for size in sizes)
+    html = f"<table><tr>{cells}</tr></table>"
+    [row] = output(display(text_html=html, text_plain="x"), width=GUTTER + 49)
+    assert tuple(map(len, row.split())) == shown
+
+
+@pytest.mark.parametrize(
+    "html",
+    [
+        f"<table><tr>{('<td>' + 'x' * 20_000 + '</td>') * 200}</tr></table>",
+        f"<table><tr>{'<td>1</td>' * 200}</tr>{'<tr></tr>' * 100_000}</table>",
+        f"<table><tr><td>{'<' * 1_000_000}</td></tr></table>",
+        f"<table><caption>{'<' * 1_000_000}</caption><tr><td>1</td></tr></table>",
+    ],
+    ids=["wide", "padded", "pieces", "pieces in the caption"],
+)
+def test_huge_tables_do_not_hold_up_the_pane(html: str) -> None:
+    start = time.monotonic()
+    output(display(text_html=html, text_plain="x"))
+    # Takes well under half a second; the rest is for a busy machine. It was 5 s or more.
+    assert time.monotonic() - start < 2
 
 
 def test_table_is_safe_with_control_codes_and_huge_spans() -> None:
@@ -511,7 +601,7 @@ def test_only_colour_codes_survive(evil: str) -> None:
         ],
     )
     opened = [open_full(o.content) for o in shown.outputs]
-    opened.append(open_full(Table(text, [[text]], [[text]])))
+    opened.append(open_full(Table(text, [[text]], [[text]], (text,), (text,))))
     rows = [row for full in opened for row in [*full.head, *full.body]]
     sent = "".join(to_ansi(row) for row in [*shown.rows, *rows])
     sent.encode()  # what the viewer writes must be valid UTF-8

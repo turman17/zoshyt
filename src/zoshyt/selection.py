@@ -29,20 +29,26 @@ class Publisher:
         self._fd: int | None = None
         self._file: Path | None = None
         self._published: str | None = None
+        self._started = False  # whether a cell was published
         with suppress(OSError):
             _remove_crashed(path)
             self._open(path)
 
     def set(self, cell_id: str | None) -> None:
-        """Publish the selected cell, or None for no cell; does nothing if it did not change."""
+        """Publish the selected cell, or None for no cell; does nothing if it did not change.
+
+        The first cell is where the pane starts, so it does not count as a move.
+        """
         if self._fd is None or cell_id == self._published:
             return
         # One write, so a reader sees the old line or the new one; the rest of a longer old
         # line stays behind the newline. All processes share this clock, and nobody can set it.
-        line = f"{time.monotonic_ns()} {cell_id or ''}\n"
+        moved = time.monotonic_ns() if self._started else 0
+        line = f"{moved} {cell_id or ''}\n"
         with suppress(OSError):
             os.pwrite(self._fd, line.encode(), 0)
             self._published = cell_id
+            self._started = True
 
     def close(self) -> None:
         """Stop counting as an open pane."""
@@ -73,6 +79,7 @@ class Publisher:
 def read(path: str | Path) -> str:
     """Return the id of the selected cell, from the open pane where the selection moved last.
 
+    If it moved in none of them, any of them counts.
     Raises NotebookError if the notebook is not open in a pane or no cell is selected there.
     """
     panes = [_parse(line) for _, line in _files(path) if line is not None]
@@ -85,7 +92,7 @@ def read(path: str | Path) -> str:
 
 
 def _parse(line: str) -> tuple[int, str]:
-    """Return when the selection moved and the cell's id; a pane that just opened has neither."""
+    """Return when the selection moved and the cell's id; a pane that just opened has no cell."""
     moved, _, cell_id = line.partition(" ")
     return int(moved or 0), cell_id
 

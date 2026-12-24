@@ -118,7 +118,10 @@ class Sheet(NamedTuple):
     old: bool = False  # the notebook does not have the output now
 
     def size(self, rows: int) -> tuple[int, int]:
-        """How many rows of the head and of the body a pane shows. The body gets half or more."""
+        """How many rows of the head and of the body a pane shows. The body gets half or more.
+
+        While text above the table is in view, less of the head may be, and more of the body.
+        """
         body = len(self.full.body)
         head = min(len(self.full.head), rows - min(body, max(1, rows // 2)))
         return head, min(body, rows - head)
@@ -171,7 +174,10 @@ class Sheet(NamedTuple):
         return self._replace(row=moved.row)
 
     def lines(self, columns: int, rows: int) -> list[Row]:
-        """The rows in view. A head that is too tall loses its rule, then rows from the top."""
+        """The rows in view. A head that is too tall loses its rule, then rows from the top.
+
+        The head comes after the text above the table, and stays once that is scrolled away.
+        """
         shown = self.within(columns, rows)
         head, body = self.size(rows)
         top = self.full.head
@@ -180,18 +186,20 @@ class Sheet(NamedTuple):
             if isinstance(content, Table) and content.head:
                 top = top[:-1]  # the rule below the column names
             top = top[len(top) - head :]
-        return [
-            _part(row, shown.column, columns)
-            for row in [*top, *self.full.body[shown.row : shown.row + body]]
-        ]
+        start, above, everything = shown.row, self.full.above, self.full.body
+        after = max(start, above)
+        view = [*everything[start:above], *top, *everything[after : after + body]]
+        return [_part(row, shown.column, columns) for row in view[:rows]]
 
     def place(self, columns: int, rows: int) -> list[str]:
         """What is in view, for the status line."""
         shown = self.within(columns, rows)
-        total, width = len(self.full.body), self.full.width
+        total, width = self.full.count, self.full.width
         name = "rows" if isinstance(self.output.content, Table) else "lines"
-        end = shown.row + self.size(rows)[1]
-        parts = [f"{name} {min(shown.row + 1, total)}–{end}/{total}"]
+        # Only rows of the table count, not the text above and below it.
+        first = shown.row - self.full.above
+        end = min(max(0, first + rows - self.size(rows)[0]), total)
+        parts = [f"{name} {min(max(0, first) + 1, end)}–{end}/{total}"]
         if width > columns:
             parts.append(f"columns {shown.column + 1}–{shown.column + columns}/{width}")
         return ["old output", *parts] if self.old else parts

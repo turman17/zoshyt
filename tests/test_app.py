@@ -1012,6 +1012,47 @@ def test_a_tall_head_leaves_rows_of_the_body(path: Path) -> None:
         assert any(line.startswith("n0 ") for line in _text(view)[:-1])
 
 
+def _between_texts(rows: int, above: int) -> NotebookNode:
+    """A cell whose table has lines of text before it and one after it."""
+    cell = _table("t", rows)
+    data = cell.outputs[0].data
+    lines = "".join(f"<p>above {i}</p>" for i in range(above))
+    data["text/html"] = f"{lines}{data['text/html']}<p>below</p>"
+    return cell
+
+
+def test_text_above_an_opened_table_scrolls_away_and_its_head_stays(path: Path) -> None:
+    _save(path, _between_texts(50, above=3))
+    view = _open(path)
+    _press(view, "z")
+    everything = [f"above {i}" for i in range(3)] + ["head0", "───────"]
+    everything += [f"n{i}" for i in range(50)] + ["below"]
+
+    def firsts() -> list[str]:
+        return [line[:7].strip() for line in _text(view)[:-1]]
+
+    for offset in range(4):
+        assert firsts() == everything[offset : offset + 10]
+        _press(view, "down")
+    assert firsts() == ["head0", "───────", *(f"n{i}" for i in range(1, 9))]
+    _press(view, "G")
+    assert firsts() == ["head0", "───────", *(f"n{i}" for i in range(43, 50)), "below"]
+
+
+def test_only_rows_of_the_table_are_counted(path: Path) -> None:
+    _save(path, _between_texts(50, above=3))
+    view = _open(path)
+    _press(view, "z")
+    assert "rows 1–5/50" in _text(view)[-1]
+    _press(view, *["down"] * 4)
+    assert "rows 2–9/50" in _text(view)[-1]
+    _press(view, "G")
+    assert "rows 44–50/50" in _text(view)[-1]
+    _press(view, "g")
+    view.resize(60, 3, CELL)  # only the text above fits
+    assert "rows 0–0/50" in _text(view)[-1]
+
+
 def test_an_opened_output_survives_a_resize(path: Path) -> None:
     _save(path, _table("t", 3, text="long name " * 9))
     view = _open(path)

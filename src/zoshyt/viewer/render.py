@@ -40,6 +40,10 @@ _CONTINUATION = 4
 _TABLE_GAP = "  "
 # Text columns of a table that is too wide are not made narrower than this.
 _MIN_TABLE_COLUMN = 8
+# One long cell must not pad every row of a full table: above this many characters, columns are
+# aligned only up to a width, and longer texts push the rest of their row.
+_MAX_ALIGNED = 10_000_000
+_ALIGNED_COLUMN = 100
 # Longer outputs are shortened on the page.
 _TABLE_ROWS = 20
 _TEXT_LINES = 30
@@ -100,11 +104,17 @@ class Page(NamedTuple):
 
 
 class Full(NamedTuple):
-    """A table or text with nothing shortened or wrapped. `head` is to stay in view."""
+    """A table or text with nothing shortened or wrapped.
+
+    `head` is the column names and their rule. It belongs after the first `above` rows of the
+    body, which are text beside the table, and is to stay in view below them.
+    """
 
     head: list[Row]
     body: list[Row]
     width: int  # of the widest row
+    above: int
+    count: int  # rows of the table, or lines of the text
 
 
 class _Settings(NamedTuple):
@@ -182,11 +192,13 @@ class Renderer:
 def open_full(content: Table | str) -> Full:
     """Lay out the content of an output that is not a plot, however wide and long it is."""
     if isinstance(content, Table):
-        head, body, _ = _table(content, None)
+        above, head, body, _ = _table(content, None)
+        body, count = above + body, len(content.body)
     else:
-        head, (body, _) = [], _terminal_text(content, None)
+        above, head, (body, _) = [], [], _terminal_text(content, None)
+        count = len(body)
     width = max(map(Segment.get_line_length, [*head, *body]), default=0)
-    return Full(head, body, width)
+    return Full(head, body, width, len(above), count)
 
 
 def to_ansi(row: Row) -> str:
@@ -277,9 +289,9 @@ def _data(data: NotebookNode, width: int) -> tuple[list[Row], Table | str | None
     """Return the rows, the table or text they show if any, and whether it is shortened."""
     if "text/markdown" in data:
         return _markdown(data["text/markdown"], width), None, False
-    if table := parse_table(data.get("text/html", "")):
-        head, body, shortened = _table(table, width)
-        return head + body, table, shortened
+    if table := _parsed(data.get("text/html", "")):
+        above, head, body, shortened = _table(table, width)
+        return above + head + body, table, shortened
     if "text/plain" in data:
         # Other objects with an HTML form are mostly tables, which wrapping would make unreadable.
         text = data["text/plain"]
@@ -470,8 +482,12 @@ def _highlight(source: str) -> Text:
 # Tables
 
 
-def _table(table: Table, width: int | None) -> tuple[list[Row], list[Row], bool]:
-    """Align the columns. Return the head, the body and whether anything is shortened.
+# A large table takes over a second to read, and every resize or fold lays its cell out again.
+_parsed = lru_cache(maxsize=16)(parse_table)
+
+
+def _table(table: Table, width: int | None) -> tuple[list[Row], list[Row], list[Row], bool]:
+    """Align the columns. Return the text above, the head, the body and if anything is shortened.
 
     With a width, only the first rows are shown, and text columns are made narrower if needed.
     """
@@ -492,6 +508,8 @@ def _table(table: Table, width: int | None) -> tuple[list[Row], list[Row], bool]
         room = width - gaps - (sum(widths) - sum(widths[i] for i in texts))
         for i, size in zip(texts, _narrowed([widths[i] for i in texts], room), strict=True):
             widths[i] = size
+    if width is None and (sum(widths) + gaps) * len(lines) > _MAX_ALIGNED:
+        widths = [min(size, _ALIGNED_COLUMN) for size in widths]
     total = sum(widths) + gaps
     if width is not None:
         total = min(total, width)
@@ -499,24 +517,26 @@ def _table(table: Table, width: int | None) -> tuple[list[Row], list[Row], bool]
     def show(row: list[str], style: Style | None = None) -> Row:
         parts = []
         for text, size, number in zip(row, widths, numeric, strict=True):
-            text = _shorten(text, size)
+            if width is not None:
+                text = _shorten(text, size)
             blank = " " * (size - cell_len(text))
             parts.append(blank + text if number else text + blank)
-        return [Segment(_shorten(_TABLE_GAP.join(parts), total), style)]
+        line = _TABLE_GAP.join(parts)
+        return [Segment(line if width is None else _shorten(line, total), style)]
 
     def note(line: str) -> list[Row]:
         text = Text.styled(_cell(line), _DIM)
         return [list(text.render(_CONSOLE))] if width is None else _wrap(text, width)
 
-    top = [row for line in [*table.above, table.caption] if line for row in note(line)]
-    top += [show(row, Style(bold=True)) for row in head]
+    above = [row for line in [*table.above, table.caption] if line for row in note(line)]
+    names = [show(row, Style(bold=True)) for row in head]
     if head:
-        top.append([Segment("─" * total, _DIM)])
+        names.append([Segment("─" * total, _DIM)])
     rows = [show(row) for row in lines]
     if width is not None and left_out:
         rows += _more(left_out, "row", width)
     rows += [row for line in table.below for row in note(line)]
-    return top, rows, shortened
+    return above, names, rows, shortened
 
 
 def _narrowed(widths: list[int], room: int) -> list[int]:

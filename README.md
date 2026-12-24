@@ -84,6 +84,8 @@ Cells are numbered from 1. Cell source is read from stdin.
 | `zoshyt show FILE --selected` | the same for the cell selected in the open pane, the one with the bar |
 | `zoshyt stop FILE` | end the kernel |
 
+A styled table is printed as text. If it has more than 60 rows, only the first and last 30 are.
+
 A cell that fails makes the command exit with status 1, an interrupted one with 130. `--selected`
 exits with 1 if the notebook is not open in a pane. With several panes, the one where the selection
 moved last counts.

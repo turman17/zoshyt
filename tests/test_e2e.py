@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 from test_app import Pane
 
-from zoshyt import kernel, store
+from zoshyt import kernel, selection, store
 
 ZOSHYT = str(Path(sys.executable).with_name("zoshyt"))
 # The pane's own process only checks the terminal; the viewer is the installed program.
@@ -105,8 +105,12 @@ def test_the_agent_can_show_the_cell_selected_in_the_pane(
         store.add_cell(path, source)
     pane = start(path, "")  # the viewer in the pane's own process, to kill just that
     assert zoshyt("show", path, "--selected") == zoshyt("show", path, "1")
+    second = store.load(path).cells[1].id
+    sent = time.monotonic()
     pane.send(b"j")
-    pane.wait_for(b"cell 2/3")
+    while selection.read(path) != second:
+        assert time.monotonic() - sent < 1
+        time.sleep(0.01)
     shown = zoshyt("show", path, "--selected")
     assert shown == zoshyt("show", path, "2")
     assert shown[0] == 0 and "two" in shown[1]

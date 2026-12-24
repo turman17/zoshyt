@@ -12,9 +12,10 @@ _TAGS = frozenset(
 _BREAKS = frozenset({"br", "div", "p"})
 # Untrusted HTML can ask for billions of columns, or for millions of cells with one wide row.
 _MAX_COLUMNS = 200
-_MAX_CELLS = 100_000
-# Pieces of text and line breaks; a table within the limits above needs far fewer.
-_MAX_PIECES = 400_000
+# pandas styles tables of up to 262,144 cells, not counting the index.
+_MAX_CELLS = 300_000
+# Pieces of text and line breaks. pandas writes two or three for each cell.
+_MAX_PIECES = 1_000_000
 # With more text beside it, the table is only a part of the output.
 _MAX_BESIDE_LINES = 10
 _MAX_BESIDE_LENGTH = 2000
@@ -36,6 +37,9 @@ def parse_table(html: str) -> Table | None:
     Never raises: HTML that cannot be read, or is too large, counts as no table.
     """
     if "<table" not in html:
+        return None
+    # Reading the HTML of a table that is too large would take seconds.
+    if html.count("<td") + html.count("<th") > _MAX_CELLS:
         return None
     parser = _Parser()
     try:

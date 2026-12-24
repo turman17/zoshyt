@@ -305,8 +305,64 @@ def test_text_beside_a_table_shows_dim_where_it_stood() -> None:
         style = style_of(shown, text).style
         assert style is not None and style.dim
     full = open_full(shown.outputs[0].content)
-    assert texts(full.head) == [*above, "Spend"]
-    assert texts(full.body) == ["a  1", "100 rows × 2 columns"]
+    assert full.head == []
+    assert texts(full.body) == [*above, "Spend", "a  1", "100 rows × 2 columns"]
+    assert (full.above, full.count) == (4, 1)
+
+
+def test_only_the_column_names_and_their_rule_are_the_head_of_a_full_table() -> None:
+    html = f"<p>note</p>{table_html(3)}<p>below</p>".replace(
+        "<thead>", "<caption>C</caption><thead>"
+    )
+    [shown] = page(code("x", display(text_html=html, text_plain="x")), width=14).outputs
+    full = open_full(shown.content)
+    assert texts(full.head) == ["name  value", "─" * 11]
+    assert texts(full.body) == ["note", "C", "n0        0", "n1        1", "n2        2", "below"]
+    assert (full.above, full.count) == (2, 3)
+
+
+def styler_html(rows: int, columns: int) -> str:
+    """A table with the white space and attributes that pandas writes."""
+    names = "".join(f'\n      <th class="col{i}" >c{i}</th>' for i in range(columns))
+    cells = "".join(f'\n      <td class="data col{i}" >0.5</td>' for i in range(columns))
+    body = f'\n    <tr>\n      <th class="row" >1</th>{cells}\n    </tr>' * rows
+    return (
+        f"<table>\n  <thead>\n    <tr>\n      <th >&nbsp;</th>{names}\n    </tr>\n  </thead>"
+        f"\n  <tbody>{body}\n  </tbody>\n</table>"
+    )
+
+
+def test_a_table_as_large_as_pandas_allows_is_shown_and_opens_fast() -> None:
+    cell = code("x", display(text_html=styler_html(26_214, 10), text_plain="<Styler>"))
+    renderer = Renderer()
+    nb = new_notebook(cells=[cell])
+    [shown] = renderer.render(nb, WIDTH, 50, CELL).outputs
+    assert isinstance(shown.content, Table)
+    start = time.monotonic()
+    full = open_full(shown.content)
+    # Takes half a second; the rest is for a busy machine.
+    assert time.monotonic() - start < 2
+    assert full.count == 26_214
+    start = time.monotonic()
+    renderer.render(nb, WIDTH - 1, 50, CELL)
+    assert time.monotonic() - start < 0.5  # reading the HTML again would take well over a second
+
+
+def test_a_table_that_is_too_large_is_not_read_first() -> None:
+    html = styler_html(100_000, 3)
+    start = time.monotonic()
+    assert output(display(text_html=html, text_plain="plain")) == ["plain"]
+    assert time.monotonic() - start < 0.5
+
+
+def test_one_long_cell_does_not_pad_every_row_of_a_full_table() -> None:
+    long = "x" * 100_000
+    rows = [["a", "1"]] * 2000 + [[long, "2"]]
+    full = open_full(Table("", [["name", "value"]], rows))
+    assert sum(len(s.text) for row in full.body for s in row) < 1_000_000
+    assert texts(full.body)[0] == "a" + " " * 105 + "1"
+    assert texts(full.body)[-1] == f"{long}      2"
+    assert texts(full.head)[0] == "name" + " " * 98 + "value"
 
 
 def test_text_beside_a_long_table_wraps_and_follows_the_row_count() -> None:
@@ -548,7 +604,7 @@ def test_full_text_has_one_row_for_each_line() -> None:
 
 
 def test_opened_empty_text_has_no_rows() -> None:
-    assert open_full("") == ([], [], 0)
+    assert open_full("") == ([], [], 0, 0, 0)
 
 
 @pytest.mark.parametrize("width", [1, 5, 14, 20])

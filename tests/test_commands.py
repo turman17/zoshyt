@@ -321,11 +321,26 @@ def test_show_prints_a_styled_table_as_text(path: Path, text: dict[str, str]) ->
     assert zoshyt("show", path) == (0, f"[1] code\ntable\n--- output\n{STYLED_TEXT}", "")
 
 
-def test_show_prints_every_row_of_a_styled_table(path: Path) -> None:
-    rows = "".join(f"<tr><td>name {i}</td></tr>" for i in range(100))
+@pytest.mark.parametrize(
+    ("count", "note"), [(60, []), (61, ["… 1 more row"]), (100, ["… 40 more rows"])]
+)
+def test_show_prints_both_ends_of_a_long_styled_table(
+    path: Path, count: int, note: list[str]
+) -> None:
+    names = [f"name {i}" for i in range(count)]
+    rows = "".join(f"<tr><td>{name}</td></tr>" for name in names)
+    head = "<thead><tr><th>head</th></tr></thead>"
+    with_output(path, "table", html(f"<table>{head}{rows}</table>", plain=STYLER))
+    shown = zoshyt("show", path)[1].splitlines()[3:]
+    assert shown == ["head", *names[:30], *note, *names[-30:]]
+
+
+def test_show_does_not_pad_a_column_to_a_very_long_cell(path: Path) -> None:
+    long = "x" * 5000
+    rows = "".join(f"<tr><td>{name}</td><td>1</td></tr>" for name in ("a", "b" * 100, long))
     with_output(path, "table", html(f"<table>{rows}</table>", plain=STYLER))
     shown = zoshyt("show", path)[1].splitlines()[3:]
-    assert shown == [f"name {i}" for i in range(100)]
+    assert shown == [f"a{' ' * 99}  1", f"{'b' * 100}  1", f"{long}  1"]
 
 
 def test_show_prints_the_text_beside_a_table(path: Path) -> None:

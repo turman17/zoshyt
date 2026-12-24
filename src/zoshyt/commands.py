@@ -24,6 +24,10 @@ INTERRUPTED = 130  # what shells report for a program ended by Ctrl+C
 
 # What Python prints for an object without a text form of its own, such as a styled table.
 _REPR = re.compile(r"<.*>")
+# How many rows a longer table keeps at its start, and as many at its end.
+_TABLE_ENDS = 30
+# Columns are aligned up to this width. One long cell must not pad every row.
+_ALIGNED_COLUMN = 100
 
 _PNG_START = b"\x89PNG\r\n\x1a\n"
 _PNG_END = b"IEND\xaeB`\x82"
@@ -162,7 +166,10 @@ def _text(output: NotebookNode) -> str:
 
 
 def _table(data: NotebookNode) -> str | None:
-    """Return a table that exists only as HTML as aligned text, or None if it is not one."""
+    """Return a table that exists only as HTML as aligned text, or None if it is not one.
+
+    A long table is shortened: all of it could flood the agent.
+    """
     text = data.get("text/plain", "").strip()
     if "text/html" not in data or (text and not _REPR.fullmatch(text)):
         return None
@@ -171,13 +178,20 @@ def _table(data: NotebookNode) -> str | None:
     table = parse_table(data["text/html"])
     if table is None:
         return None
-    rows = [[_one_line(text) for text in row] for row in [*table.head, *table.body]]
-    widths = [max(map(_width, column)) for column in zip(*rows, strict=True)]
-    lines = [_one_line(text) for text in [*table.above, table.caption] if text.strip()]
+    body, left_out = table.body, len(table.body) - 2 * _TABLE_ENDS
+    if left_out > 0:
+        body = body[:_TABLE_ENDS] + body[-_TABLE_ENDS:]
+    rows = [[_one_line(text) for text in row] for row in [*table.head, *body]]
+    widths = [min(_ALIGNED_COLUMN, max(map(_width, column))) for column in zip(*rows, strict=True)]
+    lines = []
     for row in rows:
         cells = (c + " " * (size - _width(c)) for c, size in zip(row, widths, strict=True))
         lines.append("  ".join(cells).rstrip())
-    return "\n".join([*lines, *map(_one_line, table.below)])
+    if left_out > 0:
+        more = f"… {left_out} more row{'s' if left_out > 1 else ''}"
+        lines.insert(len(table.head) + _TABLE_ENDS, more)
+    above = [_one_line(text) for text in [*table.above, table.caption] if text.strip()]
+    return "\n".join([*above, *lines, *map(_one_line, table.below)])
 
 
 def _one_line(text: str) -> str:

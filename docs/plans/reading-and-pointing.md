@@ -8,12 +8,12 @@
 - Selection code gets its own module: both the viewer and the CLI need it, and it is not about notebook content.
 
 ## Tasks
-- [ ] A1 (M) Shorten long tables and text; report openable outputs; render one in full with its head apart  owns: `src/zoshyt/viewer/render.py`, `src/zoshyt/viewer/table.py`, `tests/test_render.py`  verify: `uv run pytest tests/test_render.py`
-- [ ] A2 (L) Open tables and text with `z` or a click, scroll in four directions, keep or close on change  needs: A1  owns: `src/zoshyt/viewer/app.py`, `tests/test_app.py`  verify: `uv run pytest tests/test_app.py`
-- [ ] A3 (S) `c` hides and shows all code  needs: A2  owns: same as A2  verify: same as A2
-- [ ] B1 (M) `selection.py`: publish, and read the live pane's selection; `show --selected`  group: B  owns: `src/zoshyt/selection.py`, `src/zoshyt/commands.py`, `src/zoshyt/cli.py`, `tests/test_selection.py`, `tests/test_commands.py`, `tests/test_cli.py`  verify: `uv run pytest tests/test_selection.py tests/test_commands.py tests/test_cli.py`
-- [ ] C1 (M) The pane publishes its selection; end-to-end test; README keys, command and snippet; AGENTS.md map  needs: A3, B1  owns: `src/zoshyt/viewer/app.py`, `tests/test_app.py`, `tests/test_e2e.py`, `README.md`, `AGENTS.md`  verify: `scripts/verify.sh`
-- [ ] D1 (M) Cross-review by Codex of the whole branch, including `35ecc09` (code background, heading rules, tables), which had no review; fix the findings  needs: C1  verify: `scripts/verify.sh`
+- [x] A1 (M) Shorten long tables and text; report openable outputs; render one in full with its head apart  owns: `src/zoshyt/viewer/render.py`, `src/zoshyt/viewer/table.py`, `tests/test_render.py`  verify: `uv run pytest tests/test_render.py`
+- [x] A2 (L) Open tables and text with `z` or a click, scroll in four directions, keep or close on change  needs: A1  owns: `src/zoshyt/viewer/app.py`, `tests/test_app.py`  verify: `uv run pytest tests/test_app.py`
+- [x] A3 (S) `c` hides and shows all code  needs: A2  owns: same as A2  verify: same as A2
+- [x] B1 (M) `selection.py`: publish, and read the live pane's selection; `show --selected`  group: B  owns: `src/zoshyt/selection.py`, `src/zoshyt/commands.py`, `src/zoshyt/cli.py`, `tests/test_selection.py`, `tests/test_commands.py`, `tests/test_cli.py`  verify: `uv run pytest tests/test_selection.py tests/test_commands.py tests/test_cli.py`
+- [x] C1 (M) The pane publishes its selection; end-to-end test; README keys, command and snippet; AGENTS.md map  needs: A3, B1  owns: `src/zoshyt/viewer/app.py`, `tests/test_app.py`, `tests/test_e2e.py`, `README.md`, `AGENTS.md`  verify: `scripts/verify.sh`
+- [x] D1 (M) Cross-review by Codex of the whole branch, including `35ecc09` (code background, heading rules, tables), which had no review; fix the findings  needs: C1  verify: `scripts/verify.sh`
 
 ## Risks
 - Shortening changes how many rows a cell has while it runs; the view must still follow or keep its place. Covered in A2's tests.

@@ -753,6 +753,33 @@ def test_z_opens_the_first_output_in_view_and_selects_its_cell(path: Path) -> No
     assert _text(view)[0] == "second 0"
 
 
+def test_z_prefers_the_selected_cell(path: Path) -> None:
+    _save(
+        path,
+        _printed("a", _numbered(50, "a")),
+        _printed("b", "short", _numbered(50, "b first"), _numbered(50, "b second")),
+        _code("c", 30),
+    )
+    view = _open(path, lines=100)
+    _press(view, "j", "z")
+    assert _text(view)[0] == "b first 0"
+    _press(view, "z", "j", "z")  # c has nothing to open
+    assert _text(view)[0] == "a 0"
+
+
+def test_z_opens_an_output_of_the_selected_cell_that_is_out_of_view(path: Path) -> None:
+    tall = _printed("tall", _numbered(50, "first"), _numbered(50, "second"))
+    tall.source = "\n".join(["x"] * 30)
+    _save(path, _code("a"), tall)
+    view = _open(path)
+    _press(view, "j")
+    before = view.lines()
+    _press(view, "z")
+    assert _text(view)[0] == "first 0"
+    _press(view, "z")
+    assert view.lines() == before
+
+
 def test_z_opens_a_plot_that_is_first_in_view(path: Path) -> None:
     _save(path, _code("a", 1), _plot("p", _png()), _printed("t", _numbered(50)))
     view = _open(path, lines=40)

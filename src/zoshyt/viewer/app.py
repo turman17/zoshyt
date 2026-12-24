@@ -646,12 +646,18 @@ class View:
         return visible_slice(png_size(plot.png), plot.size, top, self._pane_rows)
 
     def _open_first(self) -> None:
-        """Open the first output in view that can be opened."""
+        """Open the selected cell's first output in view, or the first one in view of any cell.
+
+        Without either, open the selected cell's first output, wherever it is.
+        """
         end = self.scroll + self._pane_rows
-        for output in self._page.outputs:
-            if output.openable and output.rows.start < end and output.rows.stop > self.scroll:
-                self._open(output)
-                return
+        outputs = [output for output in self._page.outputs if output.openable]
+        seen = [o for o in outputs if o.rows.start < end and o.rows.stop > self.scroll]
+        chosen = self._ids[self._selected]
+        own_seen, own = ([o for o in found if o.cell_id == chosen] for found in (seen, outputs))
+        if found := own_seen or seen or own:
+            self._open(found[0])
+            return
         self._message = "no plot or shortened output in view"
         if self.cell is None:
             self._message = "nothing to open, no images here"

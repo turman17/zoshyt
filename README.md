@@ -46,7 +46,7 @@ echo 'print("hello")' | zoshyt add notes.ipynb --run
 | `i` | cancel your first `r` that has not begun; otherwise interrupt the running cell, also one that a command started |
 | `enter` | fold or unfold the cell's code |
 | `c` | hide all code, leaving one line for each cell; again to show it. New cells follow, and `enter` still works on one cell |
-| `z` | open the first plot, long table or long text in view over the whole pane |
+| `z` | open a plot, long table or long text over the whole pane: the first one in view of the selected cell, else of any cell |
 | `q` or `Ctrl+C` | quit; the kernel stays |
 
 The page shows the first 20 rows of a table, and the first and last 10 lines of a text of more than

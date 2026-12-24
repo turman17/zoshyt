@@ -6,7 +6,7 @@ Users / context: as in `first-version.md`. In a real 35-cell notebook, a 100-row
 Long outputs
 - [ ] A table with more than 20 rows shows its head, the first 20 rows and a dim line `… 80 more rows · z opens`.
 - [ ] Text output longer than 30 lines shows the first 10 and last 10 with a dim `… N more lines · z opens` between them. Tracebacks are never shortened.
-- [ ] `z`, or a click on the output, opens a table or text that is shortened in any way (rows, lines or cell text) over the whole pane, with nothing shortened. `z` opens the first output in view that can be opened, plots included.
+- [ ] `z`, or a click on the output, opens a table or text that is shortened in any way (rows, lines or cell text) over the whole pane, with nothing shortened. `z` opens the selected cell's first output in view that can be opened, plots included; else the first one in view of any cell; else the selected cell's first, even out of view.
 - [ ] In an opened table or text: arrows, `h/j/k/l`, PgUp/PgDn, `g/G` and the wheel scroll in all four directions; a table's head stays in view; `z`, `esc`, `q` or a click closes it, back at the same place. Plots open and close as they do now.
 - [ ] If a new run changes the opened output, the view updates and keeps its position where possible; if the output is gone, it closes.
 

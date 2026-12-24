@@ -300,6 +300,55 @@ def test_show_selected_of_a_missing_notebook_says_so(path: Path) -> None:
     assert zoshyt("show", path, "--selected") == (1, "", f"zoshyt: {path}: not found\n")
 
 
+STYLER = "<pandas.io.formats.style.Styler at 0x1>"
+STYLED = (
+    "<style>#T { color: red }</style><table><caption>Spend\x1b[2J</caption><thead>"
+    "<tr><th>&nbsp;</th><th>spend</th><th>on</th></tr></thead><tbody>"
+    "<tr><th>JK  \x1b[31mBOOST\x1b[0m</th><td>$6,291</td><td>yes</td></tr>"
+    "<tr><th>日本</th><td>$42</td><td></td></tr></tbody></table>"
+)
+STYLED_TEXT = "Spend\n          spend   on\nJK BOOST  $6,291  yes\n日本      $42\n"
+
+
+def html(html: str, **plain: str) -> dict:
+    data = {"text/html": html} | {f"text/{kind}": text for kind, text in plain.items()}
+    return {"output_type": "display_data", "data": data}
+
+
+@pytest.mark.parametrize("text", [{"plain": STYLER}, {}], ids=["repr", "missing"])
+def test_show_prints_a_styled_table_as_text(path: Path, text: dict[str, str]) -> None:
+    with_output(path, "table", html(STYLED, **text))
+    assert zoshyt("show", path) == (0, f"[1] code\ntable\n--- output\n{STYLED_TEXT}", "")
+
+
+def test_show_prints_every_row_of_a_styled_table(path: Path) -> None:
+    rows = "".join(f"<tr><td>name {i}</td></tr>" for i in range(100))
+    with_output(path, "table", html(f"<table>{rows}</table>", plain=STYLER))
+    shown = zoshyt("show", path)[1].splitlines()[3:]
+    assert shown == [f"name {i}" for i in range(100)]
+
+
+@pytest.mark.parametrize(
+    ("output", "shown"),
+    [
+        (html(STYLED, plain="   a\n0  1"), "   a\n0  1"),
+        (html("<b>bold</b>", plain="<Thing at 0x1>"), "<Thing at 0x1>"),
+        (html("<b>bold</b>"), "[output without text: text/html]"),
+    ],
+    ids=["data frame", "no table", "no table or text"],
+)
+def test_show_prints_other_html_as_its_text(path: Path, output: dict, shown: str) -> None:
+    with_output(path, "x", output)
+    assert zoshyt("show", path)[1] == f"[1] code\nx\n--- output\n{shown}\n"
+
+
+def test_run_prints_a_styled_table_as_text(path: Path) -> None:
+    source = "from IPython.display import display\n"
+    source += f"display({{'text/html': {STYLED!r}, 'text/plain': {STYLER!r}}}, raw=True)"
+    store.add_cell(path, source)
+    assert zoshyt("run", path, "1") == (0, STYLED_TEXT, "")
+
+
 def test_show_plots_have_stable_private_files_and_old_ones_go(path: Path) -> None:
     good = plot_data()
     number, cell_id = store.add_cell(path, "plots")
@@ -356,11 +405,11 @@ def test_show_deletes_nothing_through_a_planted_link(path: Path, tmp_path: Path)
     assert precious.exists()
 
 
-def test_show_does_not_load_jupyter_client(path: Path) -> None:
-    store.add_cell(path, "1")
+def test_show_does_not_load_jupyter_client_or_rich(path: Path) -> None:
+    with_output(path, "1", html(STYLED, plain=STYLER))
     code = (
         "import sys; from zoshyt.cli import main; main(sys.argv[1:]);"
-        "sys.exit('jupyter_client' in sys.modules)"
+        "sys.exit(any(m in sys.modules for m in ('jupyter_client', 'rich')))"
     )
     argv = [sys.executable, "-c", code, "show", str(path)]
     assert subprocess.run(argv, capture_output=True).returncode == 0

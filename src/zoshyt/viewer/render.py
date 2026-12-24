@@ -23,9 +23,9 @@ from rich.syntax import Syntax
 from rich.text import Text
 from rich.theme import Theme
 
+from zoshyt.table import Table, parse_table
 from zoshyt.viewer.kitty import png_size
 from zoshyt.viewer.layout import CellSize, Size, fit_image
-from zoshyt.viewer.table import Table, parse_table
 
 Row = list[Segment]
 

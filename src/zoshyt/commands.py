@@ -5,10 +5,12 @@ The reader is usually a coding agent, so the output is compact plain text.
 
 import base64
 import os
+import re
 import shlex
 import stat
 import sys
 import tempfile
+import unicodedata
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -19,6 +21,9 @@ from zoshyt.store import NotebookError
 from zoshyt.text import plain
 
 INTERRUPTED = 130  # what shells report for a program ended by Ctrl+C
+
+# What Python prints for an object without a text form of its own, such as a styled table.
+_REPR = re.compile(r"<.*>")
 
 _PNG_START = b"\x89PNG\r\n\x1a\n"
 _PNG_END = b"IEND\xaeB`\x82"
@@ -147,11 +152,44 @@ def _text(output: NotebookNode) -> str:
         text = output.text
     elif output.output_type == "error":
         text = "\n".join(output.traceback) or f"{output.ename}: {output.evalue}"
+    elif table := _table(output.data):
+        return table
     elif "text/plain" in output.data:
         text = output.data["text/plain"]
     else:
         text = f"[output without text: {', '.join(output.data)}]" if output.data else ""
     return plain(text).rstrip("\n")
+
+
+def _table(data: NotebookNode) -> str | None:
+    """Return a table that exists only as HTML as aligned text, or None if it is not one."""
+    text = data.get("text/plain", "").strip()
+    if "text/html" not in data or (text and not _REPR.fullmatch(text)):
+        return None
+    from zoshyt.table import parse_table
+
+    table = parse_table(data["text/html"])
+    if table is None:
+        return None
+    rows = [[_one_line(text) for text in row] for row in [*table.head, *table.body]]
+    widths = [max(map(_width, column)) for column in zip(*rows, strict=True)]
+    lines = [_one_line(table.caption)] if table.caption.strip() else []
+    for row in rows:
+        cells = (c + " " * (size - _width(c)) for c, size in zip(row, widths, strict=True))
+        lines.append("  ".join(cells).rstrip())
+    return "\n".join(lines)
+
+
+def _one_line(text: str) -> str:
+    return plain(" ".join(text.split()))
+
+
+def _width(text: str) -> int:
+    """How many terminal columns a text takes; rich knows better, but takes long to load."""
+    return sum(
+        0 if unicodedata.combining(c) else 2 if unicodedata.east_asian_width(c) in "WF" else 1
+        for c in text
+    )
 
 
 class _PlotFolder:

@@ -11,9 +11,10 @@ Zoshyt (зошит, "notebook") is a terminal notebook pane that sits beside a c
 - `src/zoshyt/cli.py`: commands; imports heavy modules only when needed
 - `src/zoshyt/commands.py`: `run`, `show` and `stop`, as plain text for the agent
 - `src/zoshyt/selection.py`: which cell is selected in an open pane, for `show --selected`
+- `src/zoshyt/table.py`: the table in a cell's HTML output, for the pane and `show`
 - `src/zoshyt/kernel.py`: start, reuse, interrupt and stop the kernel; run cells and save outputs
 - `src/zoshyt/viewer/app.py`: state of the pane, opened outputs, its loop, and running cells in the background
-- `src/zoshyt/viewer/{render,table,layout,kitty}.py`: cells to styled rows, HTML tables, plot sizes, Kitty graphics
+- `src/zoshyt/viewer/{render,layout,kitty}.py`: cells to styled rows, plot sizes, Kitty graphics
 - `tests/test_e2e.py`: the installed program with a real kernel in a pseudo-terminal
 
 ## Commands

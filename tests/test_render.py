@@ -12,10 +12,10 @@ from rich.cells import cell_len
 from rich.segment import Segment
 
 from zoshyt import store
+from zoshyt.table import Table
 from zoshyt.viewer import render
 from zoshyt.viewer.layout import CellSize, Size
 from zoshyt.viewer.render import Page, Renderer, open_full, to_ansi
-from zoshyt.viewer.table import Table
 
 CELL = CellSize(width=10, height=20)
 WIDTH = 44

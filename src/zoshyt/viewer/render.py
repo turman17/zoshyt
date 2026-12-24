@@ -215,7 +215,7 @@ def _render_cell(
     shown = []
     rows.append([])
     code_rows = len(rows)
-    for number, output in enumerate(_join_streams(outputs)):
+    for number, output in enumerate(join_streams(outputs)):
         start, right = len(rows), settings.gutter + width
         full: bytes | Table | str | None = None
         openable = False
@@ -248,7 +248,7 @@ def _render_cell(
     return _Rendered(settings, content, rows, plots, shown)
 
 
-def _join_streams(outputs: Iterable[NotebookNode]) -> list[NotebookNode]:
+def join_streams(outputs: Iterable[NotebookNode]) -> list[NotebookNode]:
     """Join neighbouring pieces of one stream: a progress bar may be split over several."""
     joined: list[NotebookNode] = []
     for output in outputs:

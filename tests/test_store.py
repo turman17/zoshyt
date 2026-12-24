@@ -1,0 +1,180 @@
+import json
+import os
+import stat
+import subprocess
+import sys
+from pathlib import Path
+
+import nbformat
+import pytest
+from nbformat.v4 import new_output
+
+from zoshyt import store
+
+
+@pytest.fixture(autouse=True)
+def runtime(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("JUPYTER_RUNTIME_DIR", str(tmp_path / "runtime"))
+
+
+@pytest.fixture
+def path(tmp_path: Path) -> Path:
+    return tmp_path / "nb.ipynb"
+
+
+def write_v4(path: Path, minor: int, cells: list[dict]) -> None:
+    data = {"nbformat": 4, "nbformat_minor": minor, "metadata": {}, "cells": cells}
+    path.write_text(json.dumps(data))
+
+
+def markdown(**extra: str) -> dict:
+    return {"cell_type": "markdown", "metadata": {}, "source": "x", **extra}
+
+
+def test_add_creates_valid_notebook(path: Path) -> None:
+    number, cell_id = store.add_cell(path, "x = 1")
+    nb = nbformat.read(path, as_version=4)
+    nbformat.validate(nb)
+    assert (number, nb.cells[0].id, nb.cells[0].source) == (1, cell_id, "x = 1")
+    assert nb.metadata.kernelspec.name == "python3"
+
+
+def test_add_appends_markdown(path: Path) -> None:
+    store.add_cell(path, "x = 1")
+    number, _ = store.add_cell(path, "# Title", markdown=True)
+    assert number == 2
+    assert [c.cell_type for c in store.load(path).cells] == ["code", "markdown"]
+
+
+def test_simultaneous_adds_lose_no_cell(path: Path) -> None:
+    code = "import sys; from zoshyt import store; store.add_cell(sys.argv[1], sys.argv[2])"
+    procs = [subprocess.Popen([sys.executable, "-c", code, str(path), f"c{i}"]) for i in range(20)]
+    assert [p.wait(timeout=60) for p in procs] == [0] * 20
+    assert {c.source for c in store.load(path).cells} == {f"c{i}" for i in range(20)}
+
+
+@pytest.mark.parametrize(
+    "content", ["", "[]", "{}", '{"nbformat": 4}', '{"nbformat": 3}', "\udcff"]
+)
+def test_unreadable_file_raises_clear_error_and_is_untouched(path: Path, content: str) -> None:
+    raw = content.encode("utf-8", "surrogateescape")
+    path.write_bytes(raw)
+    with pytest.raises(store.NotebookError, match="nb.ipynb"):
+        store.load(path)
+    with pytest.raises(store.NotebookError):
+        store.add_cell(path, "x")
+    assert path.read_bytes() == raw
+
+
+def test_half_written_file_raises_clear_error(path: Path) -> None:
+    store.add_cell(path, "x = 1")
+    text = path.read_text()
+    path.write_text(text[: len(text) // 2])
+    with pytest.raises(store.NotebookError, match="half-written"):
+        store.load(path)
+
+
+def test_missing_file_raises_clear_error(path: Path) -> None:
+    with pytest.raises(store.NotebookError, match="not found"):
+        store.load(path)
+    with pytest.raises(store.NotebookError, match="not found"):
+        store.edit_cell(path, 1, "x")
+    assert not path.exists()
+
+
+def test_edit_replaces_source_and_clears_output(path: Path) -> None:
+    _, cell_id = store.add_cell(path, "old")
+    store.set_outputs(path, cell_id, [new_output("stream", text="hi")], 3, source="old")
+    assert store.edit_cell(path, 1, "new") == cell_id
+    cell = store.load(path).cells[0]
+    assert (cell.id, cell.source, cell.outputs, cell.execution_count) == (cell_id, "new", [], None)
+
+
+@pytest.mark.parametrize("number", [0, -1, 2])
+def test_edit_unknown_number_raises(path: Path, number: int) -> None:
+    store.add_cell(path, "x")
+    with pytest.raises(store.NotebookError, match=f"no cell {number}"):
+        store.edit_cell(path, number, "y")
+
+
+def test_set_outputs_follows_a_moved_cell(path: Path) -> None:
+    _, cell_id = store.add_cell(path, "first")
+    store.add_cell(path, "second")
+    nb = nbformat.read(path, as_version=4)
+    nb.cells.reverse()
+    nbformat.write(nb, path)
+    store.set_outputs(path, cell_id, [new_output("stream", text="hi")], 1, source="first")
+    assert [len(c.outputs) for c in store.load(path).cells] == [0, 1]
+
+
+def test_set_outputs_on_deleted_cell_raises(path: Path) -> None:
+    store.add_cell(path, "x")
+    with pytest.raises(store.NotebookError, match="no longer"):
+        store.set_outputs(path, "gone", [], None, source="x")
+
+
+def test_set_outputs_on_edited_cell_raises_and_writes_nothing(path: Path) -> None:
+    _, cell_id = store.add_cell(path, "old")
+    store.edit_cell(path, 1, "new")
+    before = path.read_bytes()
+    with pytest.raises(store.NotebookError, match="edited while it ran"):
+        store.set_outputs(path, cell_id, [new_output("stream", text="hi")], 1, source="old")
+    assert path.read_bytes() == before
+
+
+def test_invalid_outputs_are_not_written(path: Path) -> None:
+    _, cell_id = store.add_cell(path, "x")
+    before = path.read_bytes()
+    with pytest.raises(store.NotebookError):
+        store.set_outputs(path, cell_id, [{"output_type": "bogus"}], 1, source="x")
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("minor", "cells"),
+    [
+        (4, [markdown(), markdown()]),
+        (5, [markdown(id="cell-2"), markdown(), markdown(id="cell-2")]),
+    ],
+)
+def test_missing_or_duplicate_ids_become_stable_and_unique(
+    path: Path, minor: int, cells: list[dict]
+) -> None:
+    write_v4(path, minor, cells)
+    ids = [c.id for c in store.load(path).cells]
+    assert len(set(ids)) == len(cells)
+    assert ids == [c.id for c in store.load(path).cells]
+    store.add_cell(path, "x")
+    assert ids == [c.id for c in store.load(path).cells][:-1]
+
+
+def test_write_keeps_symlink_and_permissions(path: Path, tmp_path: Path) -> None:
+    store.add_cell(path, "x")
+    path.chmod(0o640)
+    link = tmp_path / "link.ipynb"
+    link.symlink_to(path)
+    store.add_cell(link, "y")
+    assert link.is_symlink()
+    assert len(store.load(path).cells) == 2
+    assert stat.S_IMODE(path.stat().st_mode) == 0o640
+
+
+def test_new_file_respects_umask(path: Path) -> None:
+    old = os.umask(0o022)
+    try:
+        store.add_cell(path, "x")
+    finally:
+        os.umask(old)
+    assert stat.S_IMODE(path.stat().st_mode) == 0o644
+
+
+def test_no_stray_files_next_to_notebook(path: Path) -> None:
+    store.add_cell(path, "x")
+    assert {p.name for p in path.parent.iterdir()} == {"nb.ipynb", "runtime"}
+    assert stat.S_IMODE(store.runtime_path(path, ".lock").parent.stat().st_mode) == 0o700
+
+
+def test_runtime_path_is_the_same_through_a_symlink(path: Path, tmp_path: Path) -> None:
+    link = tmp_path / "link.ipynb"
+    link.symlink_to(path)
+    assert store.runtime_path(link, ".json") == store.runtime_path(path, ".json")

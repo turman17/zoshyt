@@ -6,11 +6,11 @@
 - **Kernel Python:** nearest `.venv` at or above the notebook, else the notebook's kernelspec. If `ipykernel` is missing there, stop and print the install command. Otherwise a `uv tool` install would run cells in zoshyt's own environment, without the user's packages.
 - **Viewer:** `rich` turns cells into styled rows; plots reserve blank rows. A small loop draws the visible rows, then places images. Each PNG is sent once and drawn with a Kitty source rectangle, so scrolling only changes the crop (same method as euporie, seen working in Herdr).
 - **Reload:** check the file's mtime, size and inode every 0.25 s; keep the last good view if parsing fails.
-- Runtime dependencies: `jupyter_client`, `nbformat`, `rich`. `ipykernel`, `matplotlib`, `pytest`, `ruff` are dev only.
+- Runtime dependencies: `jupyter_client`, `jupyter_core`, `nbformat`, `rich`. `ipykernel`, `matplotlib`, `pytest`, `ruff` are dev only.
 - Rejected: extending euporie (no live reload seen, large codebase); Textual (its screen drawing would compete with raw image placement).
 
 ## Tasks
-- [ ] A1 (M) Scaffold, `store.py` (load, add, edit, set outputs), CLI with `add`/`edit`, and argument parsing that lazily imports the modules below.
+- [x] A1 (M) Scaffold, `store.py` (load, add, edit, set outputs), CLI with `add`/`edit`, and argument parsing that lazily imports the modules below.
       owns: pyproject.toml, uv.lock, scripts/verify.sh, src/zoshyt/{__init__,cli,store}.py, tests/test_store.py, tests/test_cli.py
       verify: parallel-process test where 20 simultaneous adds lose no cell; a half-written file raises a clear error
 - [ ] B1 (L) Kernel: choose Python, start, reconnect, run, interrupt, stop. Exposes `run_cell(path, cell_id) -> bool`.   group: B   needs: A1

@@ -1,7 +1,7 @@
 # Agents and models
 kickoff: done
 mode: balanced          # quality | balanced | lean
-autonomy: ask           # ask | commit | pr
+autonomy: commit         # ask | commit | pr
 max_parallel: 3
 herdr: yes              # yes | no
 

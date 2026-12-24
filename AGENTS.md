@@ -7,10 +7,12 @@
 Zoshyt (зошит, "notebook") is a terminal notebook pane that sits beside a coding agent. The agent adds and runs cells through a CLI; the person watches code, text and plots appear in one scrolling view. Main constraint: the standard `.ipynb` file is the source of truth, and images must render inside Herdr through the Kitty graphics protocol.
 
 ## Map
-- No code yet. First version: `docs/specs/first-version.md`
+- `src/zoshyt/store.py`: the only module that reads or writes the `.ipynb`
+- `src/zoshyt/cli.py`: commands; imports heavy modules only when needed
+- Being built: `docs/plans/first-version.md`
 
 ## Commands
-- Install: added with the first code (Python, `uv`)
+- Install: `uv sync`; run with `uv run zoshyt --help`
 - Fast checks (lint + types + unit): `scripts/verify.sh`
 
 ## Language and tools
@@ -22,7 +24,7 @@ Zoshyt (зошит, "notebook") is a terminal notebook pane that sits beside a c
 
 ## How we work
 - Spec → plan → build → review → commit. The user approves the spec and the plan before code.
-- One branch per feature (`feat/…`, `fix/…`); never commit on `main`. Ask before every commit and push.
+- One branch per feature (`feat/…`, `fix/…`); never commit on `main`. Reviewed work with a green `scripts/verify.sh` may be committed to feature branches; ask before every push and PR.
 - Conventional Commits, no AI attribution.
 - Test first. Kernel behaviour is tested on a real kernel, not a mock.
 - Image or layout changes are also checked by eye in a Herdr pane, including scroll and resize.

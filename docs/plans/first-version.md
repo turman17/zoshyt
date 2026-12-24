@@ -22,7 +22,7 @@
 - [x] C1 (M) Images and layout: Kitty support query, upload, crop, delete; size rules (left edge, column width, 60% height cap).   group: C   needs: A1
       owns: src/zoshyt/viewer/{__init__,kitty,layout}.py, tests/test_kitty.py, tests/test_layout.py
       verify: unit tests for crop and size at top, bottom, narrow and tall; a script draws a cropped plot in a Herdr pane
-- [ ] C2 (M) Cell rendering: markdown, one-line headings, code, text, tables, tracebacks, placeholder.   group: C   needs: C1
+- [x] C2 (M) Cell rendering: markdown, one-line headings, code, text, tables, tracebacks, placeholder.   group: C   needs: C1
       owns: src/zoshyt/viewer/render.py, tests/test_render.py
       verify: row tests per output type; terminal control codes in outputs are stripped, colours kept
 - [ ] C3 (M) App loop: keys, folding, zoom, resize, live reload, follow mode, terminal restored on exit or crash.   group: C   needs: C2

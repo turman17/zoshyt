@@ -19,7 +19,7 @@ Point at a cell
 - [x] It follows the selection within 1 second, and stays right when cells are added or removed above.
 - [x] Without an open pane for that notebook, it says so and exits 1. A pane that crashed does not count as open.
 - [x] With several panes on one notebook, the one where the selection moved last counts.
-- [ ] The README snippet for `AGENTS.md` tells the agent to use it for "this cell" or "this chart".
+- [x] The README snippet for `AGENTS.md` tells the agent to use it for "this cell" or "this chart".
 
 ## How to verify
 - `scripts/verify.sh`, with tests for each point above; `--selected` also end to end with a pane in a pseudo-terminal.

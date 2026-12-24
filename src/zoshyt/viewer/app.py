@@ -31,6 +31,7 @@ from rich.style import Style
 from rich.text import Text
 
 from zoshyt import store
+from zoshyt.selection import Publisher
 from zoshyt.text import plain
 from zoshyt.viewer.kitty import Images, detect_background, detect_cell_size, png_size
 from zoshyt.viewer.layout import CellSize, Slice, fit_image, visible_slice
@@ -57,7 +58,8 @@ _SIDE_COLUMNS = 8
 _SHADE = 0.06
 # How long quitting may wait for a kernel that is just being launched.
 _QUIT_SECONDS = 1.0
-_HINTS = "q quit  j/k cell  r run  i interrupt  ⏎ fold  c code  z open  ↑↓ scroll  g/G ends"
+# A narrow pane shows only the first ones.
+_HINTS = "z open  c code  j/k cell  q quit  r run  ⏎ fold  i interrupt  ↑↓ scroll  g/G ends"
 _SHEET_HINTS = "↑↓←→ scroll  g/G ends"
 _PLOT_HINTS = "any key closes"
 
@@ -322,6 +324,7 @@ class View:
         self._message = ""  # about the last key; the next key clears it
         self._ended: Report | None = None  # the last run; the next key clears it
         self._runner = Runner(path)
+        self._publisher: Publisher | None = None
         self._runs: list[str] = []  # cells to run, by id; the first one is running
         self._stamp: tuple[int, int, int] | None = None
         self._nb: NotebookNode | None = None
@@ -341,8 +344,18 @@ class View:
         return self._zoom is not None or self._sheet is not None
 
     def close(self) -> None:
-        """Abandon the runs; the process must end after this."""
+        """Abandon the runs and stop counting as open; the process must end after this."""
+        if self._publisher:
+            self._publisher.close()  # first: ending the runs can take a while
         self._runner.close()
+
+    def publish(self) -> None:
+        """Tell other processes which cell is selected, once the notebook was loaded."""
+        if self._nb is None:
+            return
+        if self._publisher is None:
+            self._publisher = Publisher(self.path)
+        self._publisher.set(self._ids[self._selected] if self._ids else None)
 
     # Events
 
@@ -533,7 +546,11 @@ class View:
         )
 
     def _show(self, nb: NotebookNode, *, follow: bool) -> None:
-        """Lay out `nb`, then go to the bottom or keep the same content in place."""
+        """Lay out `nb`, then go to the bottom or keep the same content in place.
+
+        While an output is open, its cell stays selected and the page behind it does not follow.
+        """
+        follow = follow and not self.opened
         old, old_ids = self._page, self._ids
         chosen = old_ids[self._selected] if old_ids else None
         on_last = self._selected >= len(old_ids) - 1
@@ -547,6 +564,10 @@ class View:
         self._scroll_to(self._max_scroll() if follow else self._same_place(old, old_ids))
         self._zoom = self._zoom and self._find_zoomed(self._zoom)
         self._sheet = self._sheet and self._find_opened(self._sheet)
+        if opened := self._zoom or (self._sheet and self._sheet.output):
+            index = self._ids.index(opened.cell_id)
+            if index != self._selected:
+                self._select(index)
 
     def _same_place(self, old: Page, old_ids: list[str]) -> int:
         """Return the scroll position that keeps the content of page `old` where it was."""
@@ -928,6 +949,7 @@ def _loop(
             next_poll = time.monotonic() + _POLL_SECONDS
         if view.changed:
             view.changed = False
+            view.publish()
             _write(out_fd, draw(view, images))
         wait = _ESCAPE_SECONDS if keys.pending else max(0.0, next_poll - time.monotonic())
         ready = select.select([in_fd, wake_fd], [], [], 0 if typed else wait)[0]

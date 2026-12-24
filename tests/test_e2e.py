@@ -98,6 +98,25 @@ def test_the_agent_and_the_viewer_share_a_notebook(path: Path, start: Callable[.
     assert_clean_exit(pane, 0)
 
 
+def test_the_agent_can_show_the_cell_selected_in_the_pane(
+    path: Path, start: Callable[..., Pane]
+) -> None:
+    for source in ("one", "two", "three"):
+        store.add_cell(path, source)
+    pane = start(path, "")  # the viewer in the pane's own process, to kill just that
+    assert zoshyt("show", path, "--selected") == zoshyt("show", path, "1")
+    pane.send(b"j")
+    pane.wait_for(b"cell 2/3")
+    shown = zoshyt("show", path, "--selected")
+    assert shown == zoshyt("show", path, "2")
+    assert shown[0] == 0 and "two" in shown[1]
+    pane.process.kill()  # kill -9
+    pane.wait_exit()
+    code, out, error = zoshyt("show", path, "--selected")
+    assert (code, out) == (1, "")
+    assert "not open in a pane" in error
+
+
 def test_the_view_does_not_freeze_during_a_run(path: Path, start: Callable[..., Pane]) -> None:
     store.add_cell(path, SLEEP)
     store.add_cell(path, "2")

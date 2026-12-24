@@ -20,7 +20,7 @@ from nbformat import NotebookNode
 from nbformat.v4 import new_code_cell, new_markdown_cell, new_notebook, new_output
 from rich.cells import cell_len
 
-from zoshyt import kernel
+from zoshyt import kernel, selection, store
 from zoshyt.store import NotebookError
 from zoshyt.viewer import app
 from zoshyt.viewer.app import Click, Keys, View, draw
@@ -107,7 +107,8 @@ def _press(view: View, *keys: str) -> None:
 
 
 @pytest.fixture
-def path(tmp_path: Path) -> Path:
+def path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setenv("JUPYTER_RUNTIME_DIR", str(tmp_path / "runtime"))
     return tmp_path / "demo.ipynb"
 
 
@@ -381,8 +382,9 @@ def test_the_selected_cell_stays_in_view_when_code_is_hidden(ten: Path, keys: li
         assert any("▌" in row and "_0" in row for row in _text(view)[:-1])
 
 
-def test_the_keys_in_the_status_line_include_c(ten: Path) -> None:
-    assert "c code" in _text(_open(ten, columns=100))[-1]
+def test_a_narrow_pane_shows_the_keys_that_matter_most(ten: Path) -> None:
+    status = _text(_open(ten, columns=47))[-1]
+    assert "z open  c code" in status
 
 
 # Reload
@@ -905,6 +907,52 @@ def test_an_opened_output_stays_when_the_source_and_the_output_change(path: Path
     assert _text(view)[0] == "new 0"
 
 
+# Publishing the selection
+
+
+def test_the_selection_is_published_once_the_notebook_is_there(path: Path) -> None:
+    view = _open(path)
+    view.publish()
+    with pytest.raises(NotebookError, match="not open in a pane"):
+        selection.read(path)
+    _save(path)
+    view.poll()
+    view.publish()
+    with pytest.raises(NotebookError, match="no cell is selected"):
+        selection.read(path)
+    _save(path, _code("a"), _code("b"))
+    view.poll()
+    _press(view, "g")
+    view.publish()
+    assert selection.read(path) == "a"
+    _press(view, "j")
+    view.publish()
+    assert selection.read(path) == "b"
+    _save(path, _code("new"), _code("a"), _code("b"))
+    view.poll()
+    view.publish()
+    assert selection.read(path) == "b"
+    view.close()
+    with pytest.raises(NotebookError, match="not open in a pane"):
+        selection.read(path)
+
+
+@pytest.mark.parametrize("cell", [_printed("p", _numbered(50)), _plot("p", _png())])
+def test_the_cell_of_an_opened_output_stays_selected(path: Path, cell: NotebookNode) -> None:
+    _save(path, _code("a"), cell)
+    view = _open(path)
+    _press(view, "G", "z")
+    assert view.opened
+    _save(path, _code("a"), cell, _code("new", 30))  # the pane would follow this one
+    view.poll()
+    assert "cell 2/3" in _text(view)[-1]
+    view.resize(60, 4, CELL)
+    assert "cell 2/3" in _text(view)[-1]
+    _press(view, "z")
+    assert "cell 2/3" in _text(view)[-1]
+    assert any("▌" in line for line in _text(view)[:-1])
+
+
 # Mouse
 
 
@@ -1406,6 +1454,11 @@ def start() -> Iterator[Callable[..., Pane]]:
         pane.close()
 
 
+def _assert_not_published(path: Path) -> None:
+    folder = store.runtime_path(path, "").parent
+    assert [file for file in folder.iterdir() if "selection" in file.name] == []
+
+
 def test_pane_reloads_survives_a_broken_file_and_quits(
     path: Path, start: Callable[..., Pane]
 ) -> None:
@@ -1423,8 +1476,10 @@ def test_pane_reloads_survives_a_broken_file_and_quits(
     _save(path, _code("first"), _plot("second", _png()))
     pane.wait_for(b"a=p")
     assert time.monotonic() - changed < 1
+    assert selection.read(path) == "second"
     pane.send(b"q")
     assert pane.wait_exit() == 0
+    _assert_not_published(path)
     assert pane.output.index(b"a=d,d=I") < pane.output.index(b"\x1b[?1049l")
     pane.assert_restored()
 
@@ -1503,8 +1558,10 @@ def test_signals_restore_the_terminal(
     _save(path, _plot("p", _png()))
     pane = start(path)
     pane.wait_for(b"a=p")
+    assert selection.read(path) == "p"
     stop(pane)
     assert pane.wait_exit() == code
+    _assert_not_published(path)
     assert b"a=d,d=I" in pane.output
     pane.assert_restored()
 
@@ -1514,8 +1571,10 @@ def test_a_crash_restores_the_terminal_and_shows_the_error(
 ) -> None:
     pane = start(ten, "def boom(*_): raise RuntimeError('boom')\napp.View.press = boom")
     pane.wait_for(b"cell 1/10")
+    assert selection.read(ten) == "c0"
     pane.send(b"j")
     assert pane.wait_exit() == 1
+    _assert_not_published(ten)
     assert pane.output.index(b"\x1b[?1049l") < pane.output.index(b"boom")
     pane.assert_restored()
 

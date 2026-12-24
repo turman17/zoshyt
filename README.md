@@ -45,13 +45,28 @@ echo 'print("hello")' | zoshyt add notes.ipynb --run
 | `r` | run the selected cell; further cells wait their turn |
 | `i` | cancel your first `r` that has not begun; otherwise interrupt the running cell, also one that a command started |
 | `enter` | fold or unfold the cell's code |
-| `z` | zoom the cell's plot; any key closes it |
+| `c` | hide all code, leaving one line for each cell; again to show it. New cells follow, and `enter` still works on one cell |
+| `z` | open the first plot, long table or long text in view over the whole pane |
 | `q` or `Ctrl+C` | quit; the kernel stays |
+
+The page shows the first 20 rows of a table, and the first and last 10 lines of a text of more than
+30. Tracebacks are always whole. Open a table or text to read all of it, also names that were cut
+to fit the pane:
+
+| Key in an opened table or text | Action |
+|---|---|
+| `↑` `↓` `PgUp` `PgDn`, `j` / `k` | scroll |
+| `←` `→`, `h` / `l` | scroll sideways |
+| `g` / `G` | top / bottom |
+| `z`, `esc` or `q` | close |
+
+Any key closes an opened plot. A new run of the cell updates what is open. Until the output is there
+again, the last one stays and the status line says `old output`.
 
 ### Mouse
 
-The wheel scrolls and a click selects a cell. A click on a plot zooms it, and the next click closes
-it. A click on a code cell's number folds the cell.
+The wheel scrolls and a click selects a cell. A click on a plot or a shortened table or text opens
+it, and the next click closes it. A click on a code cell's number folds the cell.
 
 ### Commands
 
@@ -65,9 +80,12 @@ Cells are numbered from 1. Cell source is read from stdin.
 | `zoshyt run FILE N` | run a cell, save its output and print the text |
 | `zoshyt run FILE --all` | run every cell on a fresh kernel, up to the first failure |
 | `zoshyt show FILE [N]` | print source and output; save plots as PNG files and print their paths |
+| `zoshyt show FILE --selected` | the same for the cell selected in the open pane, the one with the bar |
 | `zoshyt stop FILE` | end the kernel |
 
-A cell that fails makes the command exit with status 1, an interrupted one with 130.
+A cell that fails makes the command exit with status 1, an interrupted one with 130. `--selected`
+exits with 1 if the notebook is not open in a pane. With several panes, the one where the selection
+moved last counts.
 
 ## Tell your agent
 
@@ -86,6 +104,8 @@ I watch `notes.ipynb` in a zoshyt pane. Use these commands and do not edit the f
 - Fix cell 3: `zoshyt edit notes.ipynb 3` with the new source on stdin, then
   `zoshyt run notes.ipynb 3`.
 - See cell 3 with its plots: `zoshyt show notes.ipynb 3` prints the paths of PNG files; open them.
+- When I say "this cell", "this chart" or "this table", I mean the cell selected in my pane. Run
+  `zoshyt show notes.ipynb --selected` first: it prints that cell with its number and plots.
 - Variables persist between cells. `zoshyt run notes.ipynb --all` starts afresh.
 ````
 

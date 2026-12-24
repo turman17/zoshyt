@@ -308,6 +308,83 @@ def test_markdown_does_not_fold(path: Path) -> None:
     assert view.lines() == before
 
 
+# Hiding all code
+
+
+def test_c_hides_all_code_and_shows_it_again(path: Path) -> None:
+    _save(path, _code("a"), new_markdown_cell("one\n\ntwo"), _printed("b", "out"), _code("d"))
+    view = _open(path, lines=40)
+    before = view.lines()
+    _press(view, "c")
+    text = "\n".join(_text(view))
+    assert text.count("… 3 lines") == 2
+    assert all(part in text for part in ("one", "two", "out"))
+    _press(view, "c")
+    assert view.lines() == before
+
+
+def test_c_folds_or_shows_cells_that_were_toggled_alone_too(ten: Path) -> None:
+    view = _open(ten, lines=60)
+    _press(view, "enter", "c")
+    assert "\n".join(_text(view)).count("3 lines") == 10
+    _press(view, "j", "enter", "c")
+    assert "3 lines" not in "\n".join(_text(view))
+
+
+def test_enter_toggles_one_cell_while_code_is_hidden(ten: Path) -> None:
+    view = _open(ten, lines=60)
+    _press(view, "c", "j", "enter")
+    text = "\n".join(_text(view))
+    assert "c1_2" in text
+    assert text.count("3 lines") == 9
+    _press(view, "enter")
+    assert "\n".join(_text(view)).count("3 lines") == 10
+
+
+def test_a_cell_that_arrives_while_code_is_hidden_is_folded(ten: Path) -> None:
+    view = _open(ten, lines=60)
+    _press(view, "c", "enter")
+    _save(ten, *(_code(f"c{i}") for i in range(10)), _code("new"))
+    view.poll()
+    text = "\n".join(_text(view))
+    assert "new_0 … 3 lines" in text
+    assert "c0_2" in text
+
+
+def test_code_can_be_hidden_before_there_are_cells(path: Path) -> None:
+    view = _open(path)
+    _press(view, "c")
+    _save(path, _code("a"))
+    view.poll()
+    assert "a_0 … 3 lines" in _text(view)[0]
+
+
+def test_the_selected_cell_keeps_its_line_when_code_is_hidden(ten: Path) -> None:
+    view = _open(ten)
+    _press(view, "pagedown", "j", "j")
+    [line] = [i for i, row in enumerate(_text(view)) if "c4_0" in row]
+    _press(view, "c")
+    assert "cell 5/10" in _text(view)[-1]
+    assert "c4_0" in _text(view)[line]
+    _press(view, "c")
+    assert "c4_0" in _text(view)[line]
+
+
+@pytest.mark.parametrize("keys", [["G"], ["g"], ["j"] * 4, ["pagedown", "pagedown", "up"]])
+def test_the_selected_cell_stays_in_view_when_code_is_hidden(ten: Path, keys: list[str]) -> None:
+    view = _open(ten)
+    _press(view, *keys)
+    chosen = _text(view)[-1].split(" · ")[1]
+    for _ in range(3):
+        _press(view, "c")
+        assert _text(view)[-1].split(" · ")[1] == chosen
+        assert any("▌" in row and "_0" in row for row in _text(view)[:-1])
+
+
+def test_the_keys_in_the_status_line_include_c(ten: Path) -> None:
+    assert "c code" in _text(_open(ten, columns=100))[-1]
+
+
 # Reload
 
 

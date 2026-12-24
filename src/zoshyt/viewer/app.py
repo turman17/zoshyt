@@ -57,7 +57,7 @@ _SIDE_COLUMNS = 8
 _SHADE = 0.06
 # How long quitting may wait for a kernel that is just being launched.
 _QUIT_SECONDS = 1.0
-_HINTS = "q quit  j/k cell  r run  i interrupt  ⏎ fold  z open  ↑↓ scroll  g/G ends"
+_HINTS = "q quit  j/k cell  r run  i interrupt  ⏎ fold  c code  z open  ↑↓ scroll  g/G ends"
 _SHEET_HINTS = "z close  ↑↓←→ scroll  g/G ends"
 _PLOT_HINTS = "any key closes"
 
@@ -314,7 +314,8 @@ class View:
         self.changed = True
         self.scroll = 0
         self._selected = 0
-        self._folded: set[str] = set()
+        self._hidden = False  # whether code cells are folded, except
+        self._toggled: set[str] = set()  # these, by id, which are the other way round
         self._zoom: Zoom | None = None  # the opened output is a plot,
         self._sheet: Sheet | None = None  # or a table or text; never both
         self._note = ""  # about the file; stays until the file is good again
@@ -399,6 +400,8 @@ class View:
                 self._sheet = None
             else:
                 self._sheet = self._sheet.scrolled(key, self._columns, self._pane_rows)
+        elif key == "c":
+            self._hide_code()  # also before there are cells
         elif self._ids:
             self._act(key)
         self.changed |= self._state() != before
@@ -426,7 +429,8 @@ class View:
             self._sheet,
             self._message,
             self._ended,
-            len(self._folded),
+            self._hidden,
+            len(self._toggled),
             len(self._runs),
         )
 
@@ -519,8 +523,13 @@ class View:
     # Layout
 
     def _render(self, nb: NotebookNode) -> Page:
+        folded = {
+            cell.id
+            for cell in nb.cells
+            if cell.cell_type == "code" and (cell.id in self._toggled) != self._hidden
+        }
         return self._renderer.render(
-            nb, self._columns, self._pane_rows, self.cell, self._folded, shade=self.shade
+            nb, self._columns, self._pane_rows, self.cell, folded, shade=self.shade
         )
 
     def _show(self, nb: NotebookNode, *, follow: bool) -> None:
@@ -563,10 +572,21 @@ class View:
     def _fold(self) -> None:
         if self._nb is None or self._nb.cells[self._selected].cell_type != "code":
             return
-        self._folded ^= {self._ids[self._selected]}
+        self._toggled ^= {self._ids[self._selected]}
         self._page = self._render(self._nb)
         # The cell's start stays in place, or comes into view if it was above the pane.
         self._scroll_to(min(self.scroll, self._page.starts[self._selected]))
+
+    def _hide_code(self) -> None:
+        """Fold every code cell, or show all code again."""
+        self._hidden = not self._hidden
+        self._toggled.clear()
+        if self._nb is None or not self._ids:
+            return
+        line = self._page.starts[self._selected] - self.scroll
+        self._page = self._render(self._nb)
+        # The selected cell's start stays on its line, or comes into view if it was above.
+        self._scroll_to(self._page.starts[self._selected] - max(0, line))
 
     # Running
 

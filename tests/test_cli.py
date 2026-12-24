@@ -70,7 +70,15 @@ def test_stdin_that_is_not_utf8_is_a_clear_error(path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    "args", [["run"], ["run", "2", "--all"], ["edit", "0"], ["add", "--markdown", "--run"]]
+    "args",
+    [
+        ["run"],
+        ["run", "2", "--all"],
+        ["edit", "0"],
+        ["add", "--markdown", "--run"],
+        ["show", "2", "--selected"],
+        ["show", "--selected", "2"],
+    ],
 )
 def test_bad_arguments_exit_2(path: Path, args: list[str]) -> None:
     assert zoshyt(args[0], path, *args[1:]).returncode == 2
@@ -114,6 +122,13 @@ def test_commands_receive_parsed_arguments_and_set_exit_code(
     for args in (["run", "2"], ["run", "--all"], ["show"], ["show", "3"], ["stop"], ["open"]):
         assert cli.main([args[0], str(path), *args[1:]]) == 7
     assert calls == [(path, 2), (path, None), (path, None), (path, 3), (path,), (path,)]
+
+
+def test_show_selected_has_its_own_command(path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[Path] = []
+    fake_module(monkeypatch, "zoshyt.commands", show_selected=lambda p: calls.append(p) or 7)
+    assert cli.main(["show", str(path), "--selected"]) == 7
+    assert calls == [path]
 
 
 def test_add_run_prints_number_then_runs_it(path: Path) -> None:

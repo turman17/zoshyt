@@ -14,7 +14,7 @@ from pathlib import Path
 
 from nbformat import NotebookNode
 
-from zoshyt import store
+from zoshyt import selection, store
 from zoshyt.store import NotebookError
 from zoshyt.text import plain
 
@@ -36,9 +36,32 @@ def show(path: Path, number: int | None) -> int:
     """Print source and output of one cell, or with None of all; save plots as PNG files."""
     nb = store.load(path)
     if number is None:
-        cells = list(enumerate(nb.cells, 1))
-    else:
-        cells = [(number, store.cell_at(path, nb, number))]
+        return _show(path, list(enumerate(nb.cells, 1)), everything=True)
+    return _show(path, [(number, store.cell_at(path, nb, number))])
+
+
+def show_selected(path: Path) -> int:
+    """Do the same as `show` for the cell that is selected in the pane."""
+    try:
+        cell_id = selection.read(path)
+    except NotebookError:
+        store.load(path)  # a missing or broken notebook is the better thing to report
+        raise
+    for number, cell in enumerate(store.load(path).cells, 1):
+        if cell.id == cell_id:
+            return _show(path, [(number, cell)])
+    raise NotebookError(f"{path}: the selected cell is no longer in the notebook")
+
+
+def stop(path: Path) -> int:
+    """End the notebook's kernel."""
+    from zoshyt import kernel
+
+    print("kernel stopped" if kernel.stop(path) else "no kernel was running")
+    return 0
+
+
+def _show(path: Path, cells: list[tuple[int, NotebookNode]], *, everything: bool = False) -> int:
     plots = _PlotFolder(path)
     blocks = []
     for n, cell in cells:
@@ -47,17 +70,9 @@ def show(path: Path, number: int | None) -> int:
             lines += ["--- output", *_output_lines(cell, n, plots)]
         plots.remove_old(n)
         blocks.append("\n".join(lines))
-    if number is None:
+    if everything:
         plots.remove_old(None)
     print("\n\n".join(blocks) or "(no cells)")
-    return 0
-
-
-def stop(path: Path) -> int:
-    """End the notebook's kernel."""
-    from zoshyt import kernel
-
-    print("kernel stopped" if kernel.stop(path) else "no kernel was running")
     return 0
 
 

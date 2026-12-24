@@ -51,6 +51,8 @@ def _dispatch(args: argparse.Namespace) -> int:
         case "run":
             # None means every cell, on a fresh kernel.
             return _module("zoshyt.commands").run(args.file, args.number)
+        case "show" if args.selected:
+            return _module("zoshyt.commands").show_selected(args.file)
         case "show":
             return _module("zoshyt.commands").show(args.file, args.number)
         case "stop":
@@ -119,7 +121,9 @@ def _parser() -> argparse.ArgumentParser:
     which.add_argument("--all", action="store_true", help="run every cell on a fresh kernel")
 
     show = command("show", "Print source and output; save plots as temporary PNG files.")
-    show.add_argument("number", type=_cell_number, nargs="?", help="cell number (default: all)")
+    what = show.add_mutually_exclusive_group()
+    what.add_argument("number", type=_cell_number, nargs="?", help="cell number (default: all)")
+    what.add_argument("--selected", action="store_true", help="the cell selected in the pane")
 
     command("stop", "Stop the notebook's kernel.")
     return parser

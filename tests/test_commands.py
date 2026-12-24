@@ -11,11 +11,13 @@ import time
 from collections.abc import Iterator
 from pathlib import Path
 
+import nbformat
 import pytest
 from jupyter_client.channels import ZMQSocketChannel
 from nbformat.v4 import new_output
 
 from zoshyt import commands, kernel, store
+from zoshyt.selection import Publisher
 
 ZOSHYT = str(Path(sys.executable).with_name("zoshyt"))
 PLOT = "import matplotlib.pyplot as plt\nplt.plot([1, 2]);"
@@ -246,6 +248,56 @@ def test_show_prints_cells_with_numbers_source_and_output(path: Path) -> None:
     )
     assert zoshyt("show", path) == (0, everything, "")
     assert zoshyt("show", path, "3") == (0, "[3] code\nx = 1\n", "")
+
+
+@pytest.fixture
+def pane(path: Path) -> Iterator[Publisher]:
+    publisher = Publisher(path)
+    yield publisher
+    publisher.close()
+
+
+def test_show_selected_prints_the_cell_like_show_with_its_number(
+    path: Path, pane: Publisher
+) -> None:
+    store.add_cell(path, "x = 1")
+    number = with_output(path, "plot", stream("hi\n"), png(plot_data()))
+    pane.set(store.load(path).cells[1].id)
+    code, out, err = zoshyt("show", path, "--selected")
+    assert (code, err) == (0, "")
+    assert out.startswith("[2] code\nplot\n--- output\nhi\n[plot: /")
+    assert out == zoshyt("show", path, str(number))[1]
+
+
+def test_show_selected_follows_the_cell_when_others_go(path: Path, pane: Publisher) -> None:
+    for source in ("a", "b", "c"):
+        store.add_cell(path, source)
+    nb = store.load(path)
+    pane.set(nb.cells[2].id)
+    del nb.cells[0]
+    nbformat.write(nb, path)
+    assert zoshyt("show", path, "--selected") == (0, "[2] code\nc\n", "")
+
+
+def test_show_selected_after_the_cell_was_deleted_is_a_clear_error(
+    path: Path, pane: Publisher
+) -> None:
+    store.add_cell(path, "a")
+    pane.set("deleted")
+    code, out, err = zoshyt("show", path, "--selected")
+    assert (code, out) == (1, "")
+    assert err == f"zoshyt: {path}: the selected cell is no longer in the notebook\n"
+
+
+def test_show_selected_without_a_pane_is_a_clear_error(path: Path) -> None:
+    store.add_cell(path, "a")
+    code, out, err = zoshyt("show", path, "--selected")
+    assert (code, out) == (1, "")
+    assert err == f"zoshyt: {path}: not open in a pane\n"
+
+
+def test_show_selected_of_a_missing_notebook_says_so(path: Path) -> None:
+    assert zoshyt("show", path, "--selected") == (1, "", f"zoshyt: {path}: not found\n")
 
 
 def test_show_plots_have_stable_private_files_and_old_ones_go(path: Path) -> None:

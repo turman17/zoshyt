@@ -162,6 +162,58 @@ def test_a_late_terminal_reply_is_not_read_as_keys() -> None:
     assert keys.feed(b"\\\x1b[6;20;10tj") == ["j"]
 
 
+_COLOUR = b"\x1b]11;rgb:1c1c/1c1c/1c1c"
+
+
+@pytest.mark.parametrize("end", [b"\x07", b"\x1b\\"])
+@pytest.mark.parametrize("at", range(1, len(_COLOUR) + 1))
+def test_a_reply_split_by_a_pause_is_never_read_as_keys(at: int, end: bytes) -> None:
+    keys = Keys()
+    reply = _COLOUR + end
+    events = keys.feed(reply[:at]) + keys.flush()
+    events += keys.feed(reply[at : at + 3]) + keys.flush()  # and by a second one
+    events += keys.feed(reply[at + 3 :]) + keys.flush()
+    # After the first byte alone, nothing tells it from the Esc key.
+    assert events == (["esc"] if at == 1 else [])
+    assert keys.feed(b"j") == ["j"]
+
+
+@pytest.mark.parametrize("start", [b"\x1bP1+r", b"\x1b_Gi=31;", b"\x1bXr", b"\x1b^r"])
+def test_every_kind_of_string_is_skipped_across_pauses(start: bytes) -> None:
+    keys = Keys()
+    assert keys.feed(start) + keys.flush() == []
+    assert keys.feed(b"rrc") + keys.flush() == []
+    assert keys.feed(b"r\x1b") == []
+    assert keys.feed(b"\\j") == ["j"]
+
+
+def test_a_reply_without_an_end_gives_the_keyboard_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 100.0
+    monkeypatch.setattr(app.time, "monotonic", lambda: now)
+    keys = Keys()
+    assert keys.feed(_COLOUR) + keys.feed(b"r") == []
+    now += app._STRING_SECONDS + 0.1
+    assert keys.feed(b"j") == ["j"]
+    assert keys.feed(_COLOUR + b"r" * app._STRING_BYTES) == []  # dropped, not read as keys
+    assert keys.feed(b"j") == ["j"]
+    assert keys.feed(_COLOUR) + keys.feed(b"\x1b") + keys.flush() == []  # Esc gives up too
+    assert keys.feed(b"j") == ["j"]
+    assert keys.feed(_COLOUR) + keys.feed(b"\x1b[Aj") == ["up", "j"]
+
+
+@pytest.mark.parametrize("key", [b"]", b"P", b"X", b"^", b"_"])
+def test_alt_with_a_key_that_starts_a_string_does_not_hold_up_the_next(key: bytes) -> None:
+    keys = Keys()
+    assert keys.feed(b"\x1b" + key) + keys.flush() == []
+    assert keys.feed(b"r") == ["r"]
+
+
+def test_keys_after_escape_and_alt_work() -> None:
+    keys = Keys()
+    assert keys.feed(b"\x1b") + keys.flush() + keys.feed(b"r") == ["esc", "r"]
+    assert keys.feed(b"\x1bj") == ["esc", "j"]
+
+
 def test_unknown_sequences_are_ignored() -> None:
     assert Keys().feed(b"\x1b[1;5C\x1b[200~\xd0\xb9j") == ["j"]
 
@@ -1515,12 +1567,13 @@ _REPLY = b"\x1b_Gi=31;OK\x1b\\\x1b[6;20;10t"
 class Pane:
     """The viewer in a pseudo-terminal that supports images."""
 
-    def __init__(self, path: Path, setup: str, typed: bytes = b"") -> None:
+    def __init__(self, path: Path, setup: str, typed: bytes = b"", colour: bytes = b"") -> None:
         self.master, self.slave = os.openpty()
         self.size(60, 11)
         self.output = b""  # since the last `send`
         self.log = b""  # everything
         self.typed = typed  # sent once, just before the answer to the next size query
+        self.colour = colour  # the answer to the query for the background, if any
         self.process = subprocess.Popen(
             [sys.executable, "-c", _START.format(setup=setup), str(path)],
             stdin=self.slave,
@@ -1547,6 +1600,8 @@ class Pane:
                 if b"\x1b[16t" in data:
                     os.write(self.master, self.typed + _REPLY)
                     self.typed = b""
+                if b"\x1b]11;?" in data and self.colour:
+                    os.write(self.master, self.colour)
 
     def wait_for(self, text: bytes) -> None:
         self._read(lambda: text in self.output, repr(text))
@@ -1581,8 +1636,8 @@ class Pane:
 def start() -> Iterator[Callable[..., Pane]]:
     panes: list[Pane] = []
 
-    def start(path: Path, setup: str = "", typed: bytes = b"") -> Pane:
-        panes.append(Pane(path, setup, typed))
+    def start(path: Path, setup: str = "", typed: bytes = b"", colour: bytes = b"") -> Pane:
+        panes.append(Pane(path, setup, typed, colour))
         return panes[-1]
 
     yield start
@@ -1653,6 +1708,39 @@ def test_pane_takes_keys_typed_during_the_size_query(ten: Path, start: Callable[
     pane.typed = b"q"
     pane.size(60, 13)
     assert pane.wait_exit() == 0
+
+
+def test_pane_shades_code_and_keeps_a_key_typed_during_the_colour_query(
+    ten: Path, start: Callable[..., Pane]
+) -> None:
+    pane = start(ten, colour=b"j\x1b]11;rgb:1f1f/1f1f/2828\x1b\\\x1b[?62;c")
+    pane.wait_for(b"cell 2/10")
+    assert b"48;2;44;44;53m" in pane.output  # #2c2c35
+
+
+@pytest.mark.parametrize("at", [2, 5, 9])
+def test_pane_does_not_run_a_cell_for_a_late_split_reply(
+    ten: Path, start: Callable[..., Pane], at: int
+) -> None:
+    pane = start(ten, "app.Runner.run = lambda *_: print('RAN', flush=True)")
+    pane.wait_for(b"cell 1/10")
+    pane.send(_COLOUR[:at])
+    time.sleep(0.2)
+    pane.send(_COLOUR[at:])
+    time.sleep(0.2)
+    pane.send(b"\x07j")
+    pane.wait_for(b"cell 2/10")
+    assert b"RAN" not in pane.log
+    assert b"3 lines" not in pane.log
+
+
+def test_ctrl_c_works_while_a_reply_is_skipped(ten: Path, start: Callable[..., Pane]) -> None:
+    pane = start(ten)
+    pane.wait_for(b"cell 1/10")
+    pane.send(_COLOUR)
+    time.sleep(0.1)
+    pane.send(b"\x03")
+    assert pane.wait_exit() == 130
 
 
 def test_pane_joins_an_arrow_key_split_over_reads(ten: Path, start: Callable[..., Pane]) -> None:

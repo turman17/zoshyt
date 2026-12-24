@@ -51,6 +51,9 @@ from zoshyt.viewer.render import (
 _POLL_SECONDS = 0.25
 # How long the rest of an escape sequence may take to arrive.
 _ESCAPE_SECONDS = 0.05
+# How long and how large a late reply of the terminal may be. After that, input is keys again.
+_STRING_SECONDS = 2.0
+_STRING_BYTES = 4096
 _WHEEL_ROWS = 3
 # How far a key moves an opened table or text sideways.
 _SIDE_COLUMNS = 8
@@ -873,6 +876,9 @@ class Keys:
     """Turns terminal input into key names and clicks, joining sequences split over reads.
 
     Wheel steps are the keys "wheelup", "wheeldown", "wheelleft" and "wheelright".
+
+    A string is a late reply from the terminal, such as a colour. It is dropped up to its end,
+    however long the pauses in it: read as keys, the "r" of "rgb:" would run a cell.
     """
 
     _NAMES = {
@@ -889,12 +895,15 @@ class Keys:
         b"\r": "enter",
         b"\n": "enter",
     }
-    # Strings are late replies from the terminal; without this they would be read as keys.
-    _TOKEN = re.compile(
-        rb"\x1b\[[0-?]*[ -/]*[@-~]|\x1bO.|\x1b[P\]X^_][^\x07\x1b]*(?:\x07|\x1b\\)|[^\x1b]",
-        re.DOTALL,
-    )
-    _PARTIAL = re.compile(rb"\x1b(?:\[[0-?]*[ -/]*|O|[P\]X^_][^\x07\x1b]*\x1b?)?")
+    _TOKEN = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]|\x1bO.|[^\x1b]", re.DOTALL)
+    _PARTIAL = re.compile(rb"\x1b(?:\[[0-?]*[ -/]*|[OP\]X^_])?")
+    _STRING = re.compile(rb"\x1b[P\]X^_](?=.)", re.DOTALL)
+    # A string ends with one of the first two. Another escape code breaks it off.
+    _STRING_END = re.compile(rb"\x07|\x1b\\|\x1b")
+    # After a pause, the start of a string looks like Esc or Alt with a key. These tell that it
+    # was a string after all: what replies go on with, which no key does.
+    _STRING_OPENING = re.compile(rb"\x1b[P\]X^_]")
+    _LATE_STRING = re.compile(rb"\x1b(?:\][0-9]|P[0-9>!$|+]|_G)")
 
     _MOUSE_PRESS = re.compile(rb"\x1b\[<(\d{1,5});(\d{1,5});(\d{1,5})M")
     # Shift, Alt and Ctrl are added to the button number.
@@ -903,6 +912,10 @@ class Keys:
 
     def __init__(self) -> None:
         self._buffer = b""
+        self._given_up = b""  # by `flush`: Esc or the opening of a string
+        self._in_string = False
+        self._string_bytes = 0
+        self._deadline = 0.0  # for the last two
 
     @property
     def pending(self) -> bool:
@@ -911,13 +924,29 @@ class Keys:
 
     def feed(self, data: bytes) -> list[str | Click]:
         """Return the keys and clicks completed by `data`."""
+        if time.monotonic() > self._deadline:
+            self._in_string, self._given_up = False, b""
+        late, self._given_up = self._given_up + data, b""
+        if late != data:
+            if self._STRING_OPENING.fullmatch(late):
+                self._given_up = late
+                return []
+            if self._LATE_STRING.match(late):
+                data = late
+            elif late.startswith(b"\x1b\\"):
+                data = late[2:]  # the end of a string
         data = self._buffer + data
         self._buffer = b""
         events: list[str | Click] = []
         at = 0
         while at < len(data):
-            found = self._TOKEN.match(data, at)
-            if found:
+            if self._in_string:
+                at = self._skip(data, at)
+            elif found := self._STRING.match(data, at):
+                at = found.end()
+                self._in_string, self._string_bytes = True, 0
+                self._deadline = time.monotonic() + _STRING_SECONDS
+            elif found := self._TOKEN.match(data, at):
                 at = found.end()
                 event = self._event(found[0])
                 if event:
@@ -929,6 +958,24 @@ class Keys:
                 at += 1
                 events.append("esc")
         return events
+
+    def _skip(self, data: bytes, at: int) -> int:
+        """Drop what `data` has of a string from `at` on, and return where to go on."""
+        found = self._STRING_END.search(data, at)
+        end = found.end() if found else len(data)
+        self._string_bytes += end - at
+        if self._string_bytes > _STRING_BYTES:
+            self._in_string = False
+            return len(data)
+        if not found:
+            return end
+        if found[0] == b"\x1b":
+            if end == len(data):
+                self._buffer = found[0]  # the end may be split too
+                return end
+            end = found.start()
+        self._in_string = False
+        return end
 
     def _event(self, token: bytes) -> str | Click | None:
         if token in self._NAMES:
@@ -943,9 +990,14 @@ class Keys:
 
     def flush(self) -> list[str | Click]:
         """Give up on an unfinished sequence; a single escape code is the Esc key."""
-        escape = self._buffer == b"\x1b"
-        self._buffer = b""
-        return ["esc"] if escape else []
+        held, self._buffer = self._buffer, b""
+        in_string = self._in_string
+        if held:
+            self._in_string = False  # by Esc, or by the first half of its end
+        if held == b"\x1b" or self._STRING_OPENING.fullmatch(held):
+            self._given_up = held
+            self._deadline = time.monotonic() + _STRING_SECONDS
+        return ["esc"] if held == b"\x1b" and not in_string else []
 
 
 def open(path: Path) -> int:

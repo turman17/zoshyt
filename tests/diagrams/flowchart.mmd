@@ -1,0 +1,10 @@
+flowchart TD
+    A[User opens notebook] --> B{Kernel running?}
+    B -- yes --> C[Reuse kernel]
+    B -- no --> D[Start kernel]
+    D --> C
+    subgraph run [Run a cell]
+        C --> E[(Save .ipynb)]
+        E -.-> F([Pane reloads])
+    end
+    F ==>|next cell| B

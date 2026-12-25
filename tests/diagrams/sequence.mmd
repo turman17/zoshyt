@@ -1,0 +1,18 @@
+sequenceDiagram
+    participant U as User
+    participant C as Claude
+    participant Z as zoshyt
+    U->>C: run the tests
+    activate C
+    C->>+Z: zoshyt test pytest
+    loop every line
+        Z-->>C: output
+    end
+    alt passed
+        Z-->>C: exit 0
+    else failed
+        Z-->>-C: exit 1
+    end
+    Note over Z: saves the card
+    C-->>U: 2 tests failed
+    deactivate C

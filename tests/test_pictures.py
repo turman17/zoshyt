@@ -335,6 +335,86 @@ def test_a_formula_that_cannot_be_drawn_says_why(
     assert reason(lambda: drawn.formula(source, "#ffffff", 40)) == expected
 
 
+DIAGRAM = "flowchart LR\n A[One] --> B[Two]"
+
+
+def diagram(
+    drawn: Pictures, source: str = DIAGRAM, height: int = 16, background: str = "#111111"
+) -> Picture:
+    result = wait(lambda: drawn.diagram(source, "#dddddd", background, height))
+    assert isinstance(result, Picture), result
+    return result
+
+
+def test_a_diagram_has_twice_the_size_that_fits_its_letters(drawn: Pictures) -> None:
+    small, large = diagram(drawn, height=16), diagram(drawn, height=32)
+    assert small.scale == large.scale == 2
+    assert abs(large.width - 2 * small.width) <= 2
+    assert abs(large.height - 2 * small.height) <= 2
+    # Two boxes of 152 and a line of 48 between them, with a margin.
+    assert 340 < small.width / small.scale < 400
+    image = Image.open(io.BytesIO(small.png)).convert("RGBA")
+    assert image.size == (small.width, small.height)
+    assert image.getpixel((0, 0))[3] == 0
+
+
+@pytest.mark.parametrize("direction", ["LR", "TD"])
+def test_a_large_diagram_has_a_limited_number_of_pixels(drawn: Pictures, direction: str) -> None:
+    chain = "\n".join(f"n{i} --> n{i + 1}" for i in range(100))
+    made = diagram(drawn, f"flowchart {direction}\n{chain}", 20)
+    assert 0 < made.scale < 2
+    assert made.width * made.height <= 4_010_000
+    assert max(made.width, made.height) <= 10_000
+
+
+def test_colours_tell_diagrams_apart(drawn: Pictures) -> None:
+    assert diagram(drawn).png != diagram(drawn, background="#0000aa").png
+
+
+def test_other_pictures_have_their_own_size(drawn: Pictures) -> None:
+    made = wait(lambda: drawn.formula("x", "#ffffff", 40))
+    assert isinstance(made, Picture) and made.scale == 1
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("flowchart TD\n A[open", "line 2: Unterminated node label (missing `]`)"),
+        ("nothing", "not a kind of diagram that is known"),
+        ("flowchart TD", "the diagram is empty"),
+        ("flowchart TD\n" + "%% long\n" * 20_000, "the diagram is too large"),
+    ],
+)
+def test_a_diagram_that_cannot_be_drawn_says_why(
+    drawn: Pictures, source: str, expected: str
+) -> None:
+    assert reason(lambda: drawn.diagram(source, "#dddddd", "#111111", 16)) == expected
+
+
+def test_a_diagram_loads_no_other_file(drawn: Pictures, tmp_path: Path) -> None:
+    red = tmp_path / "red.png"
+    Image.new("RGB", (200, 200), "red").save(red)
+    for address in (red, red.as_uri()):
+        attacks = [
+            f'flowchart TD\n A@{{ img: "{address}", label: "x", w: 200, h: 200 }}',
+            f"flowchart TD\n A[\"<img src='{address}' width='200' height='200'/> x\"]",
+            f'flowchart TD\n A[x]\n click A href "{address}"',
+            f"flowchart TD\n A[x]\n style A fill:url({address})",
+            f'%%{{init: {{"themeCSS": "rect {{ fill: url({address}) }}"}}}}%%\nflowchart TD\n A[x]',
+        ]
+        for source in attacks:
+            result = wait(lambda source=source: drawn.diagram(source, "#dddddd", "#111111", 16))
+            if isinstance(result, Picture):
+                image = Image.open(io.BytesIO(result.png)).convert("RGBA")
+                assert RED not in {pixel for _, pixel in image.getcolors(1 << 22) or []}, source
+
+
+def test_a_damaged_diagram_does_not_stop_the_next_one(drawn: Pictures) -> None:
+    for source in ("flowchart TD\n A[\0", "\ud800", "%%{init: {", "---\n", "subgraph a\n" * 3000):
+        wait(lambda source=source: drawn.diagram(source, "#dddddd", "#111111", 16))
+    assert diagram(drawn).width > 0
+
+
 def test_poll_says_once_that_something_is_new(drawn: Pictures) -> None:
     assert not drawn.poll()
     assert drawn.formula("x", "#ffffff", 40) is None
@@ -450,6 +530,7 @@ def test_the_helper_ends_when_the_pane_is_killed(tmp_path: Path, busy: bool) -> 
 
 
 def test_the_libraries_are_loaded_only_in_the_helper() -> None:
-    code = "import sys, zoshyt.pictures; print({'PIL', 'ziamath', 'resvg_py'} & set(sys.modules))"
+    libraries = {"PIL", "ziamath", "resvg_py", "merman"}
+    code = f"import sys, zoshyt.pictures; print({libraries} & set(sys.modules))"
     done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
     assert done.stdout.strip() == "set()"

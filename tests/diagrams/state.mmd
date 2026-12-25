@@ -1,0 +1,10 @@
+stateDiagram-v2
+    [*] --> Idle
+    Idle --> Running: run cell
+    Running --> Idle: done
+    Running --> Failed: error
+    state Running {
+        [*] --> Starting
+        Starting --> Busy
+    }
+    Failed --> [*]

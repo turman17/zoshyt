@@ -102,35 +102,20 @@ def _path_text(path: Path) -> str:
 
 def _run_text(root: Path, card: feed.Card, run: feed.Run) -> str:
     where = "" if run.folder == "." else f"  (in {_one_line(run.folder)})"
-    lines = [plain(run.command) + where, _result_line(run)]
-    lines += [f"- {_one_line(name)}" for name in run.names]
-    if run.more:
-        lines.append(f"- … {run.more:,} more")
-    if excerpt := plain(run.excerpt).strip("\n"):
-        lines += ["--- output", excerpt]
-    if feed.run_output(root, card) is None:
+    lines = [plain(run.command) + where, feed.result_line(run)]
+    if run.code != 0 and not run.interrupted:  # the same as on the card
+        lines += [f"- {_one_line(name)}" for name in run.names]
+        if run.more:
+            lines.append(f"- … {run.more:,} more")
+        if excerpt := plain(run.excerpt).strip("\n"):
+            lines += ["--- output", excerpt]
+    path = feed.output_path(root, card)
+    if path is None:
         lines.append("[the whole output is no longer there]")
     else:
-        path = feed.feed_path(root).with_name(feed._output_name(card))
         left_out = f"; {run.missing:,} bytes in the middle were not kept" if run.missing else ""
         lines.append(f"[whole output: {_path_text(path)}{left_out}]")
     return "\n".join(lines)
-
-
-def _result_line(run: feed.Run) -> str:
-    """Return the same line as on the card, such as `✗ failed · 2 of 14 tests · 45 s`."""
-    ok = run.code == 0 and not run.interrupted
-    parts = ["✓ passed" if ok else "✗ interrupted" if run.interrupted else "✗ failed"]
-    if run.passed is not None and run.failed is not None and not run.interrupted:
-        total = run.passed + run.failed
-        count = f"{total:,} test{'' if total == 1 else 's'}"
-        parts.append(count if ok else f"{run.failed:,} of {count}")
-    if run.seconds < 9.95:
-        parts.append(f"{run.seconds:.1f} s")
-    else:
-        minutes, seconds = divmod(round(run.seconds), 60)
-        parts.append(f"{minutes} min {seconds} s" if minutes else f"{seconds} s")
-    return " · ".join(parts)
 
 
 def stop(path: Path) -> int:

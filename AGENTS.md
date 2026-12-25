@@ -23,6 +23,7 @@ Zoshyt (зошит, "notebook") is a terminal notebook pane that sits beside a c
 - `src/zoshyt/viewer/pane.py`: what all panes share: position, selection, opened outputs, drawing
 - `src/zoshyt/viewer/app.py`: the notebook pane, the loop, and running cells in the background
 - `src/zoshyt/viewer/cards.py`: cards of the feed to styled rows and pictures
+- `src/zoshyt/viewer/texts.py`: lays out Markdown with its pictures and formulas, for both views
 - `src/zoshyt/viewer/watch.py`: the pane of `zoshyt watch`
 - `src/zoshyt/viewer/{render,layout,kitty}.py`: cells to styled rows, plot sizes, Kitty graphics
 - `tests/test_e2e.py`: the installed program with a real kernel in a pseudo-terminal

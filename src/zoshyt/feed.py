@@ -357,6 +357,46 @@ def run_output(root: Path, card: Card) -> bytes | None:
     return None
 
 
+def output_path(root: Path, card: Card) -> Path | None:
+    """Return where the whole output of the card's run is, or None if it cannot be read there."""
+    if run_output(root, card) is None:
+        return None
+    return feed_path(root).with_name(_output_name(card))
+
+
+def result_line(run: Run) -> str:
+    """Return how a run ended, such as `✗ failed · 2 of 14 tests · exit 101 · 45 s`."""
+    if run.interrupted:
+        parts = ["interrupted"]
+    elif run.code == 0:
+        parts = ["✓ passed", "" if run.passed is None else _tests(run.passed)]
+    else:
+        parts = ["✗ failed", _counts(run), f"exit {run.code}" if run.code != 1 else ""]
+    return " · ".join(filter(None, [*parts, _duration(run.seconds)]))
+
+
+def _counts(run: Run) -> str:
+    """Return what is known about the tests of a failed run."""
+    if run.failed is None:
+        return "" if run.passed is None else f"{_tests(run.passed)} passed"
+    if run.passed is None:
+        return f"{_tests(run.failed)} failed"
+    return f"{run.failed:,} of {_tests(run.passed + run.failed)}"
+
+
+def _tests(count: int) -> str:
+    return f"{count:,} test{'' if count == 1 else 's'}"
+
+
+def _duration(seconds: float) -> str:
+    if seconds < 9.95:
+        return f"{max(0.1, seconds):.1f} s"
+    minutes, rest = divmod(round(seconds), 60)
+    if minutes < 60:
+        return f"{minutes} min {rest} s" if minutes else f"{rest} s"
+    return f"{minutes // 60:,} h {minutes % 60} min"
+
+
 def _output_name(card: Card) -> str:
     """Return the name of the output's file. It is a new one for every run of a card.
 

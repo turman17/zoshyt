@@ -477,20 +477,37 @@ def test_show_selected_prints_a_passed_run(project: Path, watch: Publisher) -> N
     ("changes", "line"),
     [
         ({"passed": None, "failed": None}, "✗ failed · 45 s"),
-        ({"passed": None, "failed": 1}, "✗ failed · 45 s"),
+        ({"passed": None, "failed": 1}, "✗ failed · 1 test failed · 45 s"),
+        ({"failed": None}, "✗ failed · 1,346 tests passed · 45 s"),
+        ({"code": 101}, "✗ failed · 2 of 1,348 tests · exit 101 · 45 s"),
         ({"passed": 0, "failed": 1}, "✗ failed · 1 of 1 test · 45 s"),
-        ({"code": 0, "passed": 1, "failed": 0, "seconds": 0.04}, "✓ passed · 1 test · 0.0 s"),
+        ({"code": 0, "passed": 1, "failed": 0, "seconds": 0.04}, "✓ passed · 1 test · 0.1 s"),
         ({"code": 0, "passed": 0, "failed": 0, "seconds": 9.96}, "✓ passed · 0 tests · 10 s"),
-        ({"interrupted": True, "code": 130}, "✗ interrupted · 45 s"),
-        ({"interrupted": True, "code": 0}, "✗ interrupted · 45 s"),
-        ({"passed": None, "seconds": 59.7}, "✗ failed · 1 min 0 s"),
-        ({"passed": None, "seconds": 3725}, "✗ failed · 62 min 5 s"),
+        ({"code": 0, "passed": 5, "failed": None}, "✓ passed · 5 tests · 45 s"),
+        ({"code": 0, "passed": None, "failed": 0}, "✓ passed · 45 s"),
+        ({"interrupted": True, "code": 130}, "interrupted · 45 s"),
+        ({"interrupted": True, "code": 0}, "interrupted · 45 s"),
+        ({"seconds": 9.94}, "✗ failed · 2 of 1,348 tests · 9.9 s"),
+        ({"seconds": 59.7}, "✗ failed · 2 of 1,348 tests · 1 min 0 s"),
+        ({"seconds": 3725}, "✗ failed · 2 of 1,348 tests · 1 h 2 min"),
     ],
 )
 def test_the_result_of_a_run_is_one_line(
     project: Path, watch: Publisher, changes: dict[str, object], line: str
 ) -> None:
-    assert show_run(project, watch, run_of(**changes))[1] == line
+    run = run_of(**changes)
+    assert show_run(project, watch, run)[1] == line
+    from zoshyt.viewer import cards
+
+    [shown] = cards._run_rows(replace(run, names=(), more=0, excerpt=""), 200)
+    assert "".join(segment.text for segment in shown) == line  # the card says the same
+
+
+def test_show_selected_prints_no_failures_of_an_interrupted_run(
+    project: Path, watch: Publisher
+) -> None:
+    lines = show_run(project, watch, run_of(interrupted=True, code=130, more=3))
+    assert lines == ["pytest -q", "interrupted · 45 s", "]"]  # like the card
 
 
 def test_show_selected_says_how_much_of_the_output_is_missing(

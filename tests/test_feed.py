@@ -821,6 +821,20 @@ def test_a_run_and_its_output_are_kept(root: Path) -> None:
         card.run.code = 0
 
 
+def test_the_path_of_an_output_is_given_only_if_it_can_be_read(root: Path) -> None:
+    old = feed.add_run(root, run_of(), b"old")
+    card = feed.add_run(root, run_of(), b"new")
+    path = feed.output_path(root, card)
+    assert path is not None
+    assert path.read_bytes() == b"new"
+    assert path.parent == root / ".zoshyt"
+    assert feed.output_path(root, old) is None
+    assert feed.output_path(root, feed.add_note(root, "a")) is None
+    path.unlink()
+    path.symlink_to("/etc/hosts")
+    assert feed.output_path(root, card) is None
+
+
 def test_an_empty_output_is_not_a_missing_one(root: Path) -> None:
     card = feed.add_run(root, run_of(passed=None, failed=None, names=(), excerpt=""), b"")
     assert feed.run_output(root, card) == b""

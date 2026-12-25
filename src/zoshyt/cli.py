@@ -7,6 +7,7 @@ import argparse
 import importlib
 import os
 import shlex
+import shutil
 import sys
 from collections.abc import Sequence
 from contextlib import suppress
@@ -131,11 +132,14 @@ def _test(command: list[str]) -> int:
     # Before the run, which can replace the installed zoshyt.
     from zoshyt import feed, results, runs
 
+    for stream in (sys.stdout, sys.stderr):  # the command writes directly to the files below them
+        if stream is not None:  # as it is if the shell closed it
+            stream.flush()
     try:
         ran = runs.run(command)
     except FileNotFoundError:  # the codes are those of a shell
-        exists = os.path.exists(command[0])
-        problem = "cannot be started: its interpreter is missing" if exists else "command not found"
+        found = shutil.which(command[0])
+        problem = "cannot be started: its interpreter is missing" if found else "command not found"
         _warn(f"{command[0]}: {problem}")
         return 127
     except OSError as e:
@@ -144,14 +148,16 @@ def _test(command: list[str]) -> int:
     try:
         folder = Path.cwd()
         result = results.read(ran.output, ran.code)
+        # The part that is cut can hide a whole run of tests, and nothing left would tell.
+        is_whole = ran.missing == 0
         run = feed.Run(
             command=shlex.join(command),
             folder=str(folder),
             code=ran.code,
             seconds=ran.seconds,
             interrupted=ran.interrupted,
-            passed=result.passed,
-            failed=result.failed,
+            passed=result.passed if is_whole else None,
+            failed=result.failed if is_whole else None,
             names=tuple(result.names),
             more=result.more,
             excerpt=result.excerpt,

@@ -90,8 +90,8 @@ but only the first 8,000 characters of each cell. Outputs are never sent. `zoshy
 
 ### Watch a project
 
-`zoshyt watch` shows what your agent makes in a project, not only in a notebook: images, documents
-and short notes, newest at the bottom. Scrolling, selecting and `z` work as in a notebook.
+`zoshyt watch` shows what your agent makes in a project, not only in a notebook: images, documents,
+short notes and [test results](#test-results), newest at the bottom. Scrolling, selecting and `z` work as in a notebook.
 
 ```sh
 zoshyt watch
@@ -124,20 +124,23 @@ zoshyt test pytest -q
 ```
 
 The command runs as usual, with the same output and exit code. The card says `✓ passed` if that code
-is 0 and `✗ failed` if not, so it works for tests, linters and builds alike. The same command in the
-same folder has one card: the next run replaces it.
+is 0 and `✗ failed` if not, so it works for tests, linters and builds alike. After `Ctrl+C` it says
+`interrupted`. The same command in the same folder has one card: the next run replaces it, at the
+bottom. The pane need not be open.
 
-- For pytest, cargo test, go test, vitest and jest, the card also counts the tests. A failed run
-  shows the names of up to 10 failed tests and the output about the first failure.
-- For anything else, a failed run shows the last 20 lines.
-- `z` opens the whole output. Of a very long one, only the start and the end are kept.
+- For pytest, cargo test, go test, vitest and jest, a failed run shows the names of up to 10 failed
+  tests and up to 60 lines about the first failure. For anything else, it shows the last 20 lines.
+- For these five, the card also counts the tests, unless the output leaves a doubt. `go test` tells
+  how many passed only with `-v`.
+- `z` opens the whole output. Of one over 1 MB, only the start and the end are kept, and the card
+  has no counts.
 
 It takes one command, not a line for the shell. For `&&` or a pipe, use
 `zoshyt test bash -c 'ruff check . && pytest -q'`.
 
 Outputs are saved as they are, **with any passwords or keys that the command prints**. They stay on
-this computer in `.zoshyt/`, out of git, and are deleted with their card. One takes up to 2 MB and
-all together up to 50 MB; beyond that the oldest are deleted, and their cards stay.
+this computer in `.zoshyt/`, out of git, and are deleted with their card. One takes up to about 1 MB
+and all together up to 50 MB; beyond that the oldest are deleted, and their cards stay.
 
 #### What is kept
 
@@ -159,7 +162,7 @@ Cells are numbered from 1. Cell source is read from stdin.
 | `zoshyt show FILE [N]` | print source and output; save plots as PNG files and print their paths |
 | `zoshyt show FILE --selected` | the same for the cell selected in the open pane, the one with the bar |
 | `zoshyt stop FILE` | end the kernel |
-| `zoshyt watch [FOLDER]` | show new images, documents and notes of a project; without FOLDER, of the current one |
+| `zoshyt watch [FOLDER]` | show new images, documents, notes and test results of a project; without FOLDER, of the current one |
 | `zoshyt post [FILE…]` | show images or Markdown files there; without FILE, a Markdown note from stdin |
 | `zoshyt test COMMAND…` | run a command, such as tests, with the same output and exit code, and show its result there |
 | `zoshyt show FOLDER --selected` | print the card selected in the watch pane: a note's text; the path of a file, as a JSON string if it has unprintable characters; or the result of a run, with its failures and the path of the whole output |
@@ -171,8 +174,8 @@ exits with 1 if the notebook or folder is not open in a pane. With several panes
 selection moved last counts.
 
 `zoshyt test` exits with the code of the command, or like a shell with 127 if it is not found and 126
-if it cannot be started; then there is no card. If the card cannot be saved, it prints one warning
-and the code stays that of the command.
+if it cannot be started, such as a script without a `#!` line; then there is no card. If the card
+cannot be saved, it prints one warning and the code stays that of the command.
 
 ## Tell your agent
 
@@ -232,6 +235,8 @@ I watch this project in a zoshyt pane. New images and Markdown files appear ther
   started with a command are not affected.
 - `zoshyt test` started by hand in a terminal: some tools leave out their colours, because their
   output goes through zoshyt.
+- What a command of `zoshyt test` leaves running in the background can print for one more second.
+  Send the output of a server that is to stay to a file.
 - The kernel lives until `zoshyt stop`, or until its code ends it.
 - One run at a time: a cell started during another run waits, and the pane shows it as running.
 - The status line shows only the start of an error. If a cell does not start at all,

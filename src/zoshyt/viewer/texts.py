@@ -1,4 +1,4 @@
-"""Lay out a text with pictures and formulas in it, such as a note, a document or a notebook cell.
+"""Lay out texts with images and formulas in them: notes, documents and Markdown cells.
 
 Texts are untrusted. Pictures are drawn elsewhere: until one is there, its place is held.
 """
@@ -6,7 +6,7 @@ Texts are untrusted. Pictures are drawn elsewhere: until one is there, its place
 import os
 import re
 from bisect import bisect_left, bisect_right
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
@@ -217,13 +217,13 @@ def lay_out(
     text: Formatted,
     frame: Frame,
     look: Look,
-    image_in: Callable[[Image, int, int], Plot | list[Row]],
+    image_in: Callable[[Image, int, int], Plot | list[Row]] | None = None,
     limit: int | None = None,
 ) -> Laid:
     """Put the pictures of a text in place. With a limit, leave out the rows after it.
 
     `image_in` returns an image of the text at row and column 0, or the rows to show instead, for
-    a pane of so many rows and a room of so many columns.
+    a pane of so many rows and a room of so many columns. A text without images needs none.
     """
     rows: list[Row] = []
     plots: list[Plot] = []
@@ -333,8 +333,13 @@ def _beside(left: Row, column: int, rows: list[Row]) -> list[Row]:
 # Formatting
 
 
-def format_text(key: tuple[object, ...], source: str, width: int) -> Formatted:
-    """Format Markdown, and find its pictures and formulas. The key is kept for the caller."""
+def format_text(
+    key: tuple[object, ...], source: str, width: int, *, images: bool = True
+) -> Formatted:
+    """Format Markdown, and find its formulas and images. The key is kept for the caller.
+
+    Without `images`, they are only named, as in any other Markdown of a notebook.
+    """
     source = _RESERVED.sub("", clean(source))
     if not source.strip():
         return Formatted(key, problem="empty")
@@ -345,7 +350,7 @@ def format_text(key: tuple[object, ...], source: str, width: int) -> Formatted:
             found.append(piece)
         else:
             pieces.append(piece)
-    marks = _Marks(found)
+    marks = _Marks(found, images)
     rows, places, letters = [], [], []
     count = 0
     for row in markdown_rows("".join(pieces), width, marks.set, source):
@@ -365,7 +370,8 @@ def format_text(key: tuple[object, ...], source: str, width: int) -> Formatted:
 class _Marks:
     """Puts a "picture" token where a formula was, and below each paragraph with images."""
 
-    def __init__(self, formulas: list[Formula]) -> None:
+    def __init__(self, formulas: list[Formula], images: bool) -> None:
+        self._images = images
         self.found: list[Formula | Image] = list(formulas)
 
     def set(self, tokens: list[Token]) -> list[Token]:
@@ -393,7 +399,7 @@ class _Marks:
         return marked
 
     def _inline(self, token: Token, waiting: list[Token]) -> Token:
-        if token.type != "image":
+        if token.type != "image" or not self._images:
             token.content = self._restore(token.content)
             return token
         address = str(token.attrs.get("src", ""))
@@ -414,3 +420,97 @@ class _Marks:
     def _restore(self, text: str) -> str:
         """Put back formulas that turned out to be inside something else, such as code."""
         return _PLACE.sub(lambda place: self.found[int(place[1])].source, text)
+
+
+# Notebooks
+
+
+class _Cell(NamedTuple):
+    """A cached Markdown cell, and what it was made from."""
+
+    made_from: tuple[object, ...]
+    text: Formatted | None  # None if it has no formulas
+    laid: Laid | None
+    seen: dict[Key, object]  # each formula that was looked up, and what was there
+
+
+class Formulas:
+    """Lays out the Markdown cells with formulas, reusing those that did not change."""
+
+    def __init__(self, pictures: Pictures) -> None:
+        self._pictures = pictures
+        self._sizes = Sizes()
+        self._cells: dict[str, _Cell] = {}
+        # Kept here because `Pictures` forgets: asking again for ever would never end.
+        self._held: dict[Key, Found] = {}
+
+    def lay_out(
+        self,
+        cells: Mapping[str, str],
+        width: int,
+        pane_rows: int,
+        cell: CellSize | None,
+        colour: str,
+        near: Collection[str] | None = None,
+    ) -> dict[str, Laid]:
+        """Lay out those of a notebook's Markdown cells, given as id and source, with formulas.
+
+        A cell that did not change gives the same object again. Only the formulas of cells whose
+        ids are in `near` are drawn, or all without it. `cell` and `colour` are as in `Frame`.
+        """
+        frame = Frame(width, 0, pane_rows, cell, colour)
+        held, self._held = self._held, {}
+        self._cells = {
+            name: self._cell(
+                self._cells.get(name), source, frame, near is None or name in near, held
+            )
+            for name, source in cells.items()
+        }
+        return {name: done.laid for name, done in self._cells.items() if done.laid}
+
+    @property
+    def cells(self) -> set[str]:
+        """The cells with a formula that is drawn, not only written as text."""
+        return {name for name, done in self._cells.items() if done.text and done.text.places}
+
+    def spot_in(self, cell_id: str, row: int) -> Spot | None:
+        """What was on this row of a cell at the last call of `lay_out`, if it has formulas."""
+        done = self._cells.get(cell_id)
+        return spot_on(done.text, done.laid.places, row) if done and done.laid else None
+
+    def row_in(self, cell_id: str, spot: Spot) -> int | None:
+        """The row of the cell where that is now."""
+        done = self._cells.get(cell_id)
+        return row_of(done.text, done.laid.places, spot) if done and done.laid else None
+
+    def poll(self) -> bool:
+        """Whether a formula was drawn since the last call."""
+        return self._pictures.poll()
+
+    def close(self) -> None:
+        self._pictures.close()
+
+    def _cell(
+        self, done: _Cell | None, source: str, frame: Frame, near: bool, held: dict[Key, Found]
+    ) -> _Cell:
+        look = Look(self._pictures, self._sizes, near, held, self._held)
+        made_from = source, frame, near
+        if done and done.made_from == made_from:
+            if all(look.at(key) is found for key, found in done.seen.items()):
+                return done
+            look.seen.clear()
+        key = source, frame.width
+        if done and done.made_from[0] == source and (not done.text or done.text.key == key):
+            text = done.text
+        else:
+            text = format_text(key, source, frame.width, images=False) if _changes(source) else None
+        laid = lay_out(text, frame, look) if text else None
+        return _Cell(made_from, text, laid, look.seen)
+
+
+def _changes(source: str) -> bool:
+    """Whether a text has formulas: `split` leaves any other as it is, without empty lines."""
+    if "$" not in source and "\\" not in source:
+        return False  # most cells, and this is much faster
+    source = clean(source)
+    return bool(source.strip()) and split(source) != [source.strip("\n")]

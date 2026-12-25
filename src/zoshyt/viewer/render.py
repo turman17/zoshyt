@@ -9,7 +9,7 @@ import io
 import re
 from collections.abc import Callable, Collection, Iterable, Sequence
 from functools import lru_cache
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 from markdown_it.token import Token
 from nbformat import NotebookNode
@@ -28,6 +28,9 @@ from zoshyt import store
 from zoshyt.table import Table, parse_table
 from zoshyt.viewer.kitty import png_size
 from zoshyt.viewer.layout import CellSize, Size, fit_image
+
+if TYPE_CHECKING:
+    from zoshyt.viewer.texts import Formulas, Laid  # which needs this module
 
 Row = list[Segment]
 
@@ -143,6 +146,7 @@ class _Content(NamedTuple):
     source: str
     outputs: list[NotebookNode]
     about: str | None  # the explanation, if it is shown in place of the code
+    laid: "Laid | None"  # the source with its formulas, if it is Markdown that has any
 
 
 class _Rendered(NamedTuple):
@@ -158,7 +162,9 @@ class _Rendered(NamedTuple):
 class Renderer:
     """Renders notebooks, reusing the cells that did not change since the previous call."""
 
-    def __init__(self) -> None:
+    def __init__(self, formulas: "Formulas | None" = None) -> None:
+        """Without `formulas`, those in Markdown cells are shown as they are written."""
+        self._formulas = formulas
         self._cells: dict[str, _Rendered] = {}
 
     def render(
@@ -170,24 +176,32 @@ class Renderer:
         folded: Collection[str] = (),
         *,
         shade: str | None = None,
+        text_colour: str = "#dddddd",
+        near: Collection[str] | None = None,
     ) -> Page:
         """Lay out the notebook for a pane `width` columns wide, cell numbers included.
 
         `cell` is None if the terminal cannot show images. `folded` has the ids of the cells
         whose code is shown as its explanation, or as one line if it has none. `shade` is the
-        background colour of code, if any.
+        background colour of code, if any. Formulas have the `text_colour`, and only those in
+        the cells whose ids are in `near` are drawn, or all without it.
         """
         width = max(1, width)
         gutter = max(3, len(str(len(nb.cells)))) + 1
         if width < gutter + _MIN_TEXT_WIDTH:
             gutter = 0
+        laid = {}
+        if self._formulas:
+            texts = {node.id: node.source for node in nb.cells if node.cell_type == "markdown"}
+            laid = self._formulas.lay_out(texts, width - gutter, pane_rows, cell, text_colour, near)
         page = Page([], [], [], [])
         cells = {}
         for number, node in enumerate(nb.cells, 1):
             settings = _Settings(gutter, width - gutter, pane_rows, cell, node.id in folded, shade)
             hidden = settings.folded and node.cell_type == "code"
             about = store.about(node) if hidden else None
-            content = _Content(node.cell_type, node.source, node.get("outputs", []), about)
+            outputs = node.get("outputs", [])
+            content = _Content(node.cell_type, node.source, outputs, about, laid.get(node.id))
             done = self._cells.get(node.id)
             if done is None or done.settings != settings or done.content != content:
                 done = _render_cell(node.id, content, settings)
@@ -230,9 +244,13 @@ def to_ansi(row: Row) -> str:
 
 
 def _render_cell(cell_id: str, content: _Content, settings: _Settings) -> _Rendered:
-    kind, source, outputs, about = content
+    kind, source, outputs, about, laid = content
     width = settings.width
-    if kind == "markdown":
+    plots = []
+    if laid:
+        rows = list(laid.rows)
+        plots += [plot._replace(column=settings.gutter + plot.column) for plot in laid.plots]
+    elif kind == "markdown":
         rows = markdown_rows(source, width)
     elif kind == "code":
         rows = _about(about or "", width) or _code(source, width, settings.folded)
@@ -241,7 +259,6 @@ def _render_cell(cell_id: str, content: _Content, settings: _Settings) -> _Rende
     else:
         rows = wrap(Text(clean(source)), width)
     rows = rows or [[]]
-    plots = []
     shown = []
     rows.append([])
     code_rows = len(rows)

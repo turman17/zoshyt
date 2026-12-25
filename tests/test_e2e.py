@@ -1,5 +1,6 @@
 """The whole program: the installed `zoshyt` commands and viewer together on a real kernel."""
 
+import os
 import signal
 import subprocess
 import sys
@@ -8,13 +9,15 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
+from PIL import Image
 from test_app import Pane
 
-from zoshyt import kernel, selection, store
+from zoshyt import feed, kernel, selection, store
 
 ZOSHYT = str(Path(sys.executable).with_name("zoshyt"))
 # The pane's own process only checks the terminal; the viewer is the installed program.
 OPEN = f"import subprocess\napp.open = lambda path: subprocess.call([{ZOSHYT!r}, 'open', path])"
+WATCH = OPEN.replace("'open'", "'watch'")
 SLEEP = "import time\nprint('be' + 'gun', flush=True)\ntime.sleep(60)"
 CODE = "first_value = 1\nsecond_value = 2"
 ABOUT = "Keeps two small numbers for later."
@@ -43,9 +46,9 @@ def start() -> Iterator[Callable[..., Pane]]:
         pane.close()
 
 
-def zoshyt(*args: str | Path, stdin: str = "") -> tuple[int, str, str]:
+def zoshyt(*args: str | Path, stdin: str = "", cwd: Path | None = None) -> tuple[int, str, str]:
     argv = [ZOSHYT, *map(str, args)]
-    done = subprocess.run(argv, input=stdin, capture_output=True, text=True, timeout=60)
+    done = subprocess.run(argv, input=stdin, capture_output=True, text=True, timeout=60, cwd=cwd)
     return done.returncode, done.stdout, done.stderr
 
 
@@ -303,3 +306,102 @@ def test_open_with_no_ai_never_calls_claude(
     assert_clean_exit(pane, 0)
     assert not claude_calls.exists()
     assert store.about(store.load(path).cells[0]) is None
+
+
+@pytest.fixture
+def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A git repository that ignores `build/`."""
+    monkeypatch.setenv("JUPYTER_RUNTIME_DIR", str(tmp_path / "runtime"))
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    folder = tmp_path / "project"
+    (folder / "build").mkdir(parents=True)
+    subprocess.run(["git", "init", "--quiet"], cwd=folder, check=True)
+    (folder / ".gitignore").write_text("build/\n")
+    return folder
+
+
+def write_image(path: Path, colour: str) -> None:
+    Image.new("RGB", (200, 100), colour).save(path)
+
+
+def descendants(pid: int) -> dict[int, str]:
+    """Return the commands of all running processes that this one started, also indirectly."""
+    argv = ["ps", "-A", "-o", "pid=,ppid=,command="]
+    lines = subprocess.run(argv, capture_output=True, text=True, check=True).stdout.splitlines()
+    rows = [
+        (int(p), int(parent), command) for p, parent, command in (x.split(None, 2) for x in lines)
+    ]
+    found: dict[int, str] = {}
+    parents = {pid}
+    while parents:
+        new = {p: command for p, parent, command in rows if parent in parents}
+        found |= new
+        parents = set(new)
+    return found
+
+
+def is_running(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def wait_until(condition: Callable[[], bool], seconds: float) -> None:
+    deadline = time.monotonic() + seconds
+    while not condition():
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+
+
+def wait_for_selected(project: Path, text: str) -> None:
+    """Wait until `show --selected` prints this."""
+    wait_until(lambda: zoshyt("show", project, "--selected") == (0, f"{text}\n", ""), 5)
+
+
+def test_watch_shows_what_the_agent_makes(project: Path, start: Callable[..., Pane]) -> None:
+    pane = start(project, WATCH)
+
+    note = "Trying **ridge** first:\n\n$$x^2 + y$$"
+    assert zoshyt("post", stdin=note, cwd=project) == (0, "", "")
+    pane.wait_for(b"ridge")
+    pane.wait_for(b"a=p")  # the formula, as an image
+    wait_for_selected(project, note)
+
+    pane.output = b""
+    plot = project / "plot.png"
+    write_image(plot, "red")
+    pane.wait_for(b"plot.png")
+    pane.wait_for(b"a=p")
+    wait_for_selected(project, str(plot.resolve()))
+
+    ignored = project / "build" / "secret.png"
+    write_image(ignored, "blue")
+    # Written later, so once it is there the ignored one would be too.
+    (project / "plan.md").write_text("# Next\n\nMeasure everything twice.")
+    pane.wait_for(b"plan.md")
+    pane.wait_for(b"twice")
+    assert b"secret.png" not in pane.log
+    assert zoshyt("post", "build/secret.png", cwd=project) == (0, "", "")
+    pane.wait_for(b"secret.png")
+    wait_for_selected(project, str(ignored.resolve()))
+    pane.send(b"k")
+    wait_for_selected(project, str(project.resolve() / "plan.md"))
+    status = subprocess.run(
+        ["git", "status", "--porcelain"], cwd=project, capture_output=True, text=True, check=True
+    )
+    assert ".zoshyt" not in status.stdout
+
+    started = descendants(pane.process.pid)
+    assert any("zoshyt.pictures" in command for command in started.values())
+    pane.send(b"q")
+    assert_clean_exit(pane, 0)
+    wait_until(lambda: not any(map(is_running, started)), 2)
+    assert zoshyt("show", project, "--selected")[0] == 1
+    assert [card.file for card in feed.load(project)] == [
+        None,
+        Path("plot.png"),
+        Path("plan.md"),
+        Path("build/secret.png"),
+    ]

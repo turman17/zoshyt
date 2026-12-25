@@ -58,7 +58,7 @@ def _dispatch(args: argparse.Namespace) -> int:
         case "stop":
             return _module("zoshyt.commands").stop(args.file)
         case _:
-            return _module("zoshyt.viewer.app").open(args.file)
+            return _module("zoshyt.viewer.app").open(args.file, ai=not args.no_ai)
 
 
 def _add(args: argparse.Namespace) -> int:
@@ -128,7 +128,8 @@ def _parser() -> argparse.ArgumentParser:
         sub.add_argument("file", type=Path, help="notebook file (.ipynb)")
         return sub
 
-    command("open", "Show the notebook and follow its changes.")
+    view = command("open", "Show the notebook and follow its changes.")
+    view.add_argument("--no-ai", action="store_true", help="never ask claude to explain code")
 
     add = command("add", "Append a cell with source from stdin and print its number.")
     kind = add.add_mutually_exclusive_group()

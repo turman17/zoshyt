@@ -48,8 +48,8 @@ echo 'print("hello")' | zoshyt add notes.ipynb --run
 | `g` / `G` | top / bottom |
 | `r` | run the selected cell; further cells wait their turn |
 | `i` | cancel your first `r` that has not begun; otherwise interrupt the running cell, also one that a command started |
-| `enter` | fold or unfold the cell's code |
-| `c` | hide all code, leaving one line for each cell; again to show it. New cells follow, and `enter` still works on one cell |
+| `enter` | show the selected cell's explanation in place of its code, or the code again; never asks the AI |
+| `c` | show [explanations](#explanations) in place of all code; again to show the code. New cells follow, and `enter` still works on one cell |
 | `z` | open a plot, long table or long text over the whole pane: the first one in view of the selected cell, else of any cell |
 | `q` or `Ctrl+C` | quit; the kernel stays |
 
@@ -73,15 +73,26 @@ The wheel scrolls and a click selects a cell. A click on a plot or a shortened t
 it, and the next click closes it. The wheel also scrolls an opened table or text, sideways too. A
 click on a code cell's number folds the cell.
 
+### Explanations
+
+An explanation says in a few plain sentences what a cell does. A cell without one shows its first
+line. Explanations are saved in the `.ipynb`.
+
+Asking for them needs the `claude` command, installed and logged in; it uses Haiku. Pressing `c`
+sends the code of cells without an explanation to Anthropic, and so does a new or changed cell
+while the code stays hidden. The code goes as it is, including any passwords or keys written in it,
+but only the first 8,000 characters of each cell. Outputs are never sent. `zoshyt open FILE
+--no-ai` turns these requests off.
+
 ### Commands
 
 Cells are numbered from 1. Cell source is read from stdin.
 
 | Command | Action |
 |---|---|
-| `zoshyt add FILE [--run]` | append a code cell and print its number; `--run` also runs it |
+| `zoshyt add FILE [--run] [--about TEXT]` | append a code cell and print its number; `--run` also runs it, `--about` saves its explanation |
 | `zoshyt add FILE --markdown` | append a text cell |
-| `zoshyt edit FILE N` | replace a cell's source and clear its output |
+| `zoshyt edit FILE N [--about TEXT]` | replace a cell's source and clear its output; `--about` explains the new code |
 | `zoshyt run FILE N` | run a cell, save its output and print the text |
 | `zoshyt run FILE --all` | run every cell on a fresh kernel, up to the first failure |
 | `zoshyt show FILE [N]` | print source and output; save plots as PNG files and print their paths |
@@ -103,13 +114,15 @@ Paste this into your project's `AGENTS.md`:
 I watch `notes.ipynb` in a zoshyt pane. Use these commands and do not edit the file directly.
 - Add and run a cell (prints its number, then its output):
   ```sh
-  zoshyt add notes.ipynb --run <<'EOF'
+  zoshyt add notes.ipynb --run --about "Prints a greeting." <<'EOF'
   print("hello")
   EOF
   ```
 - Add text: the same with `--markdown` in place of `--run`.
 - Fix cell 3: `zoshyt edit notes.ipynb 3` with the new source on stdin, then
   `zoshyt run notes.ipynb 3`.
+- Whenever you add or edit a code cell, pass `--about` with 1-3 plain sentences, without code, that
+  say what it does.
 - See cell 3 with its plots: `zoshyt show notes.ipynb 3` prints the paths of PNG files; open them.
 - When I say "this cell", "this chart" or "this table", I mean the cell selected in my pane. Run
   `zoshyt show notes.ipynb --selected` first: it prints that cell with its number and plots.

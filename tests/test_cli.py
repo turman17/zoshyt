@@ -112,7 +112,7 @@ def test_commands_receive_parsed_arguments_and_set_exit_code(
 ) -> None:
     calls: list[tuple] = []
 
-    def record(*args: object) -> int:
+    def record(*args: object, **kwargs: object) -> int:
         calls.append(args)
         return 7
 
@@ -122,6 +122,22 @@ def test_commands_receive_parsed_arguments_and_set_exit_code(
     for args in (["run", "2"], ["run", "--all"], ["show"], ["show", "3"], ["stop"], ["open"]):
         assert cli.main([args[0], str(path), *args[1:]]) == 7
     assert calls == [(path, 2), (path, None), (path, None), (path, 3), (path,), (path,)]
+
+
+@pytest.mark.parametrize(("flags", "ai"), [([], True), (["--no-ai"], False)])
+def test_open_passes_on_whether_the_ai_may_be_asked(
+    path: Path, monkeypatch: pytest.MonkeyPatch, flags: list[str], ai: bool
+) -> None:
+    calls: list[tuple[Path, bool]] = []
+
+    def record(file: Path, *, ai: bool) -> int:
+        calls.append((file, ai))
+        return 7
+
+    fake_module(monkeypatch, "zoshyt.viewer", __path__=[])
+    fake_module(monkeypatch, "zoshyt.viewer.app", open=record)
+    assert cli.main(["open", str(path), *flags]) == 7
+    assert calls == [(path, ai)]
 
 
 def test_show_selected_has_its_own_command(path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

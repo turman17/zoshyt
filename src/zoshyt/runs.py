@@ -263,8 +263,11 @@ class _Run:
 
 
 def _same_destination(one: int, other: int) -> bool:
-    """Return whether both lead to the same file, pipe or terminal; False if that is not known."""
+    """Return whether both write to the same file, pipe or terminal; False if that is not known."""
     try:
+        for fd in (one, other):
+            if fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY:
+                return False
         a, b = os.fstat(one), os.fstat(other)
     except OSError:  # closed
         return False

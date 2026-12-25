@@ -15,6 +15,7 @@ import json
 import math
 import os
 import re
+import shlex
 import stat
 import struct
 import sys
@@ -46,6 +47,7 @@ _FOLDER = ".zoshyt"
 _FILE = "feed.jsonl"
 _TEMP = "feed.jsonl.tmp"
 _IGNORE = ".gitignore"
+_GIT_SECONDS = 5  # until git is given up; it takes some milliseconds
 _VERSION = 1
 _RUN_VERSION = 2  # of lines with a run; the first version of zoshyt skips them
 _ID = re.compile(r"[A-Za-z0-9-]{1,64}")
@@ -319,6 +321,7 @@ def add_run(root: Path, run: Run, output: bytes) -> Card:
     run = replace(run, folder=str(place), names=names)
     if not _is_valid(run):
         raise FeedError("the run cannot be saved: a value is missing or too large")
+    _check_untracked(root)  # before the lock, as it can take long
     card = _new_card(run=run)
     with _locked(root) as folder:
         if not _is_ignored_by_git(folder):
@@ -532,6 +535,48 @@ def _ignore_in_git(folder: int) -> None:
         open(os.open(_IGNORE, flags, 0o600, dir_fd=folder), "w") as f,
     ):
         f.write("*\n")
+
+
+def _check_untracked(root: Path) -> None:
+    """Raise FeedError if git tracks the feed, as then it does not ignore it, or if git fails."""
+    top = git_root(root)
+    if top is None:
+        return
+    import subprocess  # not needed for a note or a file
+
+    from zoshyt import files  # which imports this module
+
+    path = root / _FOLDER / _FILE
+    # From the top and for all folders: git ignores the case of only this pattern, not of the
+    # folder that it is called in.
+    options = files._GIT[: files._GIT.index("ls-files")]
+    command = [*options, "ls-files", "-z", "--", f":(icase,glob)**/{_FOLDER}/{_FILE}"]
+    env = {k: v for k, v in os.environ.items() if k not in files._GIT_PLACES} | files._GIT_ENV
+    env["GIT_LITERAL_PATHSPECS"] = "0"  # else it would take the pattern for a name
+    try:
+        done = subprocess.run(
+            command,
+            cwd=top,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=_GIT_SECONDS,
+            start_new_session=True,  # no terminal to ask in
+        )
+    except FileNotFoundError:  # no git
+        return
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise FeedError(f"{path}: cannot find out whether git tracks it: {e}") from e
+    if done.returncode != 0:
+        if done.stderr.startswith(b"fatal: not a git repository"):  # such as an empty `.git`
+            return
+        problem = done.stderr.decode(errors="replace").strip() or f"exit {done.returncode}"
+        raise FeedError(f"{path}: cannot find out whether git tracks it: {problem}")
+    wanted = _loosely(path.relative_to(top))
+    names = {name for name in os.fsdecode(done.stdout).split("\0") if _loosely(name) == wanted}
+    if names:
+        remove = shlex.join(["git", "-C", str(top), "rm", "--cached", "--", *sorted(names)])
+        raise FeedError(f"{path}: git tracks it, and would commit the outputs; run `{remove}`")
 
 
 def _is_ignored_by_git(folder: int) -> bool:

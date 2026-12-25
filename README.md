@@ -141,8 +141,8 @@ It takes one command, not a line for the shell. For `&&` or a pipe, use
 Outputs are saved as they are, **with any passwords or keys that the command prints**. They stay on
 this computer in `.zoshyt/`, out of git, and are deleted with their card. One takes up to about 1 MB
 and all together up to 50 MB; beyond that the oldest are deleted, and their cards stay.
-If `.zoshyt/.gitignore` was changed so that git could see them, `zoshyt test` saves neither the
-output nor a card, and prints a warning.
+If git could see them, because `.zoshyt/.gitignore` was changed or git already tracks the feed,
+`zoshyt test` saves neither the output nor a card, and prints a warning that says what to do.
 
 #### What is kept
 

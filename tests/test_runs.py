@@ -141,6 +141,20 @@ def test_one_destination_keeps_the_order(to: str, info: Path, tmp_path: Path) ->
     assert report(info)["output"].encode() == IN_ORDER
 
 
+@pytest.mark.parametrize("readable", ["stdout", "stderr"])
+def test_an_output_that_is_only_readable_does_not_take_the_other(
+    readable: str, info: Path, tmp_path: Path
+) -> None:
+    log = tmp_path / "log"
+    log.touch()
+    with log.open("rb") as closed, log.open("ab") as opened:
+        outputs = {"stdout": opened, "stderr": opened, readable: closed}
+        command = ["sh", "-c", "(echo out); (echo err >&2); exit 3"]
+        ours = subprocess.run(wrapped(info, command), timeout=30, **outputs)
+    assert ours.returncode == 3
+    assert log.read_bytes() == (b"err\n" if readable == "stdout" else b"out\n")
+
+
 def test_two_sockets_stay_two_destinations(info: Path) -> None:
     """macOS gives every network socket the same number."""
     with socket.create_server(("127.0.0.1", 0)) as server:

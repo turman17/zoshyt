@@ -58,10 +58,22 @@ def test_the_project_is_the_nearest_folder_with_a_feed(root: Path) -> None:
     assert feed.project_root(inner / "b" / "c") == inner
 
 
-def test_a_feed_above_the_git_root_wins(root: Path) -> None:
+def test_a_feed_above_the_git_root_does_not_count(root: Path) -> None:
     (root / ".zoshyt").mkdir()
     (root / "repo" / ".git").mkdir(parents=True)
-    assert feed.project_root(root / "repo") == root
+    assert feed.project_root(root / "repo") == root / "repo"
+
+
+def test_a_feed_in_the_home_folder_counts_only_there(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(root))
+    (root / ".zoshyt").mkdir()
+    (root / "a" / "b").mkdir(parents=True)
+    assert feed.project_root(root / "a" / "b") == root / "a" / "b"
+    assert feed.project_root(root) == root
+    (root / "a" / ".zoshyt").mkdir()
+    assert feed.project_root(root / "a" / "b") == root / "a"
 
 
 @pytest.mark.parametrize("worktree", [False, True])
@@ -123,6 +135,13 @@ def test_an_empty_note_is_an_error(root: Path) -> None:
     assert feed.load(root) == []
 
 
+def test_a_very_long_note_is_an_error(root: Path) -> None:
+    feed.add_note(root, "a" * 100_000)
+    with pytest.raises(FeedError, match="100,000"):
+        feed.add_note(root, "a" * 100_001)
+    assert len(feed.load(root)) == 1
+
+
 def test_a_changed_file_keeps_one_card_which_moves_to_the_end(root: Path) -> None:
     old = feed.add_file(root, root / "plot.png", STAMP)
     note = feed.add_note(root, "a")
@@ -139,6 +158,14 @@ def test_an_unchanged_file_changes_nothing(root: Path) -> None:
     assert feed.add_file(root, root / "plot.png", STAMP) == card
     after = feed.feed_path(root).stat()
     assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+
+
+def test_an_unchanged_file_can_be_added_again(root: Path) -> None:
+    old = feed.add_file(root, root / "plot.png", STAMP)
+    note = feed.add_note(root, "a")
+    new = feed.add_file(root, root / "plot.png", STAMP, again=True)
+    assert feed.load(root) == [note, new]
+    assert (new.id, new.stamp) == (old.id, STAMP)
 
 
 def test_a_relative_path_starts_at_the_project(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -295,6 +322,27 @@ def test_nothing_is_written_through_a_link(root: Path, name: str) -> None:
     feed.add_note(root, "a")
     assert notes(root) == ["a"]
     assert not outside.exists()
+
+
+def test_a_huge_feed_is_not_read(root: Path) -> None:
+    (root / ".zoshyt").mkdir()
+    with feed.feed_path(root).open("wb") as f:
+        f.truncate(32 * 1024 * 1024 + 1)
+    with pytest.raises(FeedError, match="larger than 32 MB"):
+        feed.load(root)
+    with pytest.raises(FeedError, match="larger than 32 MB"):
+        feed.add_note(root, "a")
+
+
+def test_long_notes_never_make_the_feed_too_large_to_read(root: Path) -> None:
+    feed.add_note(root, "first")
+    long = "📈" * 100_000
+    with feed.feed_path(root).open("ab") as f:
+        f.writelines(line_of(id=str(n), note=long) + b"\n" for n in range(27))
+    feed.add_note(root, long)
+    cards = feed.load(root)
+    assert 20 < len(cards) < 28
+    assert cards[-1].note == long
 
 
 def test_a_pipe_in_place_of_the_feed_does_not_block(root: Path) -> None:

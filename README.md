@@ -77,6 +77,7 @@ click on a code cell's number folds the cell.
 
 An explanation says in a few plain sentences what a cell does. A cell without one shows its first
 line. Explanations are saved in the `.ipynb`.
+An AI writes them, and details such as counts can be wrong: check the code before you rely on one.
 
 Asking for them needs the `claude` command, installed and logged in; it uses Haiku. Pressing `c`
 sends the code of cells without an explanation to Anthropic, and so does a new or changed cell

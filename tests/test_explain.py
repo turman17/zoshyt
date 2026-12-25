@@ -88,6 +88,38 @@ def test_long_text_is_cut(install: Install) -> None:
     assert text.endswith("word…")
 
 
+@pytest.mark.parametrize(
+    ("start", "kept"),
+    [
+        ("Loads sales. Draws them (by month). ", "Loads sales. Draws them (by month)."),
+        ('Titles it "Sales." ', 'Titles it "Sales."'),
+        ("Rounds to 2.5 units, e.g. for prices, ", None),
+    ],
+)
+def test_long_text_ends_after_a_whole_sentence_or_word(
+    install: Install, start: str, kept: str | None
+) -> None:
+    text = start + "Then combines " * 100
+    install(replying(json.dumps({"a": text})))
+    about = ask()["a"]
+    if kept is not None:
+        assert about == kept
+    else:
+        assert len(about) <= explain.MAX_TEXT
+        assert about.endswith((" Then…", " combines…"))
+
+
+def test_sentence_that_just_fits_is_kept(install: Install) -> None:
+    sentence = "x" * (explain.MAX_TEXT - 1) + "."
+    install(replying(json.dumps({"a": sentence + " More."})))
+    assert ask() == {"a": sentence}
+
+
+def test_long_text_without_spaces_is_cut(install: Install) -> None:
+    install(replying(json.dumps({"a": "x" * 1000})))
+    assert ask() == {"a": "x" * (explain.MAX_TEXT - 1) + "…"}
+
+
 def test_huge_cell_is_sent_in_part(install: Install) -> None:
     install(
         "cells = json.load(sys.stdin)\n"

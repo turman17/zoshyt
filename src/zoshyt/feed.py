@@ -26,6 +26,7 @@ _FILE = "feed.jsonl"
 _TEMP = "feed.jsonl.tmp"
 _VERSION = 1
 _ID = re.compile(r"[A-Za-z0-9-]{1,64}")
+_SAME_COUNT = 5  # seconds in which several panes report the same change
 _MAX_TIME = 253_000_000_000  # the year 9987: later ones are not dates any more
 
 type Stamp = tuple[int, ...]  # changes whenever the file does
@@ -122,7 +123,10 @@ def add_file(root: Path, path: Path, stamp: Stamp, again: bool = False) -> Card:
 
 
 def add_count(root: Path, n: int) -> Card:
-    """Add a card that says that `n` files changed."""
+    """Add a card that says that `n` files changed.
+
+    Changes nothing if the last card says so and is new: two panes may report the same change.
+    """
     return _add(root, _new_card(count=n))
 
 
@@ -152,6 +156,11 @@ def _add(root: Path, card: Card, again: bool = False) -> Card:
                         return old
                     card = replace(card, id=old.id)
                     entries = [e for e in entries if e[1] is None or e[1].file != card.file]
+            last = entries[-1][1] if entries else None
+            if card.count is not None and last is not None and last.count == card.count:
+                # The other pane may have started later and got the lock first.
+                if abs(card.time - last.time) < _SAME_COUNT:
+                    return last
             lines = [line for line, _ in entries] + [_format(card)]
             _write(folder, _join(lines[-MAX_CARDS:]))
             return card

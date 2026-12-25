@@ -123,6 +123,22 @@ def test_cards_are_kept_oldest_first(root: Path) -> None:
     assert len({note.id, file.id, count.id}) == 3
 
 
+def test_the_same_count_from_two_panes_is_one_card(root: Path) -> None:
+    first = feed.add_count(root, 34)
+    assert feed.add_count(root, 34) == first
+    other = feed.add_count(root, 35)
+    note = feed.add_note(root, "a")
+    last = feed.add_count(root, 35)
+    assert feed.load(root) == [first, other, note, last]
+
+
+def test_the_same_count_later_is_a_new_card(root: Path) -> None:
+    feed.add_note(root, "a")
+    append(root, line_of(note=None, count=34, time=time.time() - 6))
+    feed.add_count(root, 34)
+    assert [card.count for card in feed.load(root)] == [None, 34, 34]
+
+
 def test_a_card_cannot_be_changed(root: Path) -> None:
     card = feed.add_note(root, "a")
     with pytest.raises(dataclasses.FrozenInstanceError):

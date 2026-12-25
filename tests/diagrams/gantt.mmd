@@ -1,0 +1,11 @@
+gantt
+    title Release plan
+    dateFormat YYYY-MM-DD
+    axisFormat %d %b
+    section Build
+    Feed           :done, a1, 2026-12-01, 6d
+    Test results   :active, a2, after a1, 5d
+    section Check and publish
+    Review by another model :crit, 2026-12-12, 3d
+    Write the notes :2026-12-12, 5d
+    Release        :milestone, 2026-12-17, 0d

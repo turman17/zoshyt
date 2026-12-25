@@ -1,0 +1,16 @@
+classDiagram
+    class Pane {
+        <<abstract>>
+        +int scroll
+        +press(key) None
+        #_lay_out() Page
+    }
+    class View
+    class FeedView {
+        -Cards cards
+        +poll() None
+    }
+    Pane <|-- View
+    Pane <|-- FeedView
+    FeedView *-- "1" Cards : has
+    Cards o-- "many" Card

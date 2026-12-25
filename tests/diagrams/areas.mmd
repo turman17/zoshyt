@@ -1,0 +1,13 @@
+sequenceDiagram
+    autonumber
+    box rgb(255,238,255) Команда
+    participant A as Claude
+    end
+    participant B as Codex
+    rect rgb(255,240,200)
+    A->>B: Перевір зміни
+    Note over A,B: Нотатка про щось важливе
+    end
+    critical Умова
+        B-->>A: 确定
+    end

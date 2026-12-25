@@ -2,7 +2,11 @@
 
 import copy
 import io
+import os
 import re
+import subprocess
+import sys
+import time
 from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path
@@ -245,6 +249,78 @@ def test_bars_of_a_gantt_chart_do_not_cover_a_long_section() -> None:
             element.set("style", "display:none")
     ink = draw(root).getchannel("A").getbbox()
     assert ink is not None and ink[2] / 2 < bar
+
+
+def is_opened(pipe: Path, code: str, text: str) -> bool:
+    """Run code with this text on stdin, and return whether it opens the named pipe."""
+    process = subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.PIPE, text=True)
+    assert process.stdin
+    process.stdin.write(text)
+    process.stdin.close()
+    deadline = time.monotonic() + 20
+    try:
+        while process.poll() is None:
+            assert time.monotonic() < deadline
+            try:  # works only while somebody has it open for reading
+                os.close(os.open(pipe, os.O_WRONLY | os.O_NONBLOCK))
+                return True
+            except OSError:
+                time.sleep(0.005)
+        assert process.returncode == 0
+        return False
+    finally:
+        process.kill()
+        process.wait()
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        '<image width="9" height="9" href="{}"/>',
+        '<image width="9" height="9" xlink:href="{}"/>',
+        '<g><pattern id="p" width="9" height="9"><image width="9" height="9" href="{}"/></pattern>'
+        '<text y="20" fill="url(#p)">x</text></g>',
+        '<filter id="f"><feImage href="{}"/></filter><text y="20" filter="url(#f)">x</text>',
+    ],
+    ids=["image", "old attribute", "pattern", "filter"],
+)
+def test_measuring_opens_no_other_file(tmp_path: Path, content: str) -> None:
+    pipe = tmp_path / "pipe.png"
+    os.mkfifo(pipe)
+    svg = (
+        '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink"'
+        ' viewBox="0 0 50 50" width="50" height="50">'
+        f"{content.format(pipe)}<text>words</text></svg>"
+    )
+    draw_it = "import sys, resvg_py; resvg_py.svg_to_bytes(svg_string=sys.stdin.read())"
+    assert is_opened(pipe, draw_it, svg)  # the library itself does, so the test would notice
+    measure = (
+        "import sys; from xml.etree import ElementTree; from zoshyt import diagram;"
+        "diagram._make_room(ElementTree.fromstring(sys.stdin.read()))"
+    )
+    assert not is_opened(pipe, measure, svg)
+
+
+def test_the_measured_copy_has_no_references_that_lead_out() -> None:
+    root = ElementTree.fromstring(
+        '<svg xmlns="http://www.w3.org/2000/svg" xmlns:x="http://www.w3.org/1999/xlink"'
+        ' xmlns:o="other"><g HREF="/a" x:hRef="/b" o:href=" file:///c" href=" #d"/>'
+        '<use href="#e"/><g><IMAGE href="#f"/><image/><feImage/></g><o:image/></svg>'
+    )
+    diagram._remove_references(root)
+    kept = [value for element in root.iter() for value in element.attrib.values()]
+    assert kept == [" #d", "#e"]
+    assert [element.tag.rpartition("}")[2] for element in root.iter()] == ["svg", "g", "use", "g"]
+
+
+def test_the_kept_widths_are_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(diagram, "_widths", {})
+    monkeypatch.setattr(diagram, "_MAX_WIDTHS", 5)
+    width = diagram._width("abcdefgh", "Helvetica")  # more than fit, but one text
+    assert width == diagram._width("abcdefgh", "Helvetica") > 0
+    for font in ("Helvetica", "Arial", "Times"):
+        diagram._width("xyz", font)
+    assert len(diagram._widths) <= 6
 
 
 def test_labels_do_not_cut_off_their_words() -> None:

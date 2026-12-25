@@ -31,6 +31,7 @@ _SHAPES = {
 _MARGIN = 8  # pixels, beside text that needed more room
 _MAX_ROOM = 5000  # pixels, on each side
 _MAX_MEASURED = 2_000_000  # pixels of the picture that shows where text is
+_MAX_WIDTHS = 10_000  # letters whose width is kept
 _TEXT_CONTRAST = 4.5
 _LINE_CONTRAST = 3.3  # below 3 the library replaces the colour of lines by black or white
 _FRONT_MATTER = re.compile(r"\A\s*---[ \t]*\r?\n.*?\n[ \t]*---[ \t]*(?:\r?\n|\Z)", re.S)
@@ -125,6 +126,8 @@ _widths: dict[tuple[str, str], float] = {}  # of a letter in a font, for a font 
 
 
 def _width(text: str, font: str) -> float:
+    if len(_widths) > _MAX_WIDTHS:  # not later: all letters of this text are needed at the end
+        _widths.clear()
     new = sorted({letter for letter in text if (font, letter) not in _widths})
     for start in range(0, len(new), 100):
         _measure_letters(new[start : start + 100], font)
@@ -281,6 +284,7 @@ def _make_room(root: ElementTree.Element) -> None:
     """Widen the diagram where text goes over its left or right edge, as in Gantt charts."""
     left, top, width, height = map(float, root.get("viewBox", "0 0 1 1").split())
     texts = copy.deepcopy(root)
+    _remove_references(texts)
     longest = 0
     for element in texts.iter():
         if element.tag in _SHAPES:
@@ -307,6 +311,18 @@ def _make_room(root: ElementTree.Element) -> None:
                 parent.remove(line)
     before, after = (room + _MARGIN if room > 0 else 0 for room in (before, after))
     root.set("viewBox", f"{left - before} {top} {width + before + after} {height}")
+
+
+def _remove_references(root: ElementTree.Element) -> None:
+    """Remove what leads out of an SVG, and all images: the library would load local files."""
+    for element in root.iter():
+        for name, value in list(element.attrib.items()):
+            is_reference = name.rpartition("}")[2].lower() == "href"
+            if is_reference and not value.strip().startswith("#"):
+                del element.attrib[name]
+        for child in list(element):
+            if str(child.tag).rpartition("}")[2].lower() in ("image", "feimage"):
+                element.remove(child)
 
 
 def _correct_dates(grid: ElementTree.Element) -> None:

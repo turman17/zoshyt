@@ -243,6 +243,13 @@ def test_durations(cards: Cards, seconds: float, shown: str) -> None:
     assert _body(_page(cards, _run(code=0, seconds=seconds))) == [f"✓ passed · {shown}"]
 
 
+def test_the_line_of_a_run_is_the_one_that_show_prints(
+    cards: Cards, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(feed, "result_line", lambda run: f"code {run.code}")
+    assert _body(_page(cards, _run(code=7))) == ["code 7"]
+
+
 def test_a_failed_run_shows_names_and_the_excerpt(cards: Cards) -> None:
     names = tuple(f"tests/test_a.py::test_{i}" for i in range(10))
     excerpt = "\x1b[31mE   assert 1 == 2\x1b[0m\n" + "x" * 100 + "\n\x1b[2J\tend\n"

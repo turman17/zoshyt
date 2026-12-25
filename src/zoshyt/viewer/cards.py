@@ -482,15 +482,8 @@ def has_failed(run: Run) -> bool:
 
 def _run_rows(run: Run, width: int) -> list[Row]:
     """How the run ended and, if it failed, which tests and the output about the first one."""
-    if run.interrupted:
-        parts, style = ["interrupted"], _INTERRUPTED
-    elif has_failed(run):
-        code = f"exit {run.code}" if run.code != 1 else ""
-        parts, style = ["✗ failed", _counts(run), code], _FAILED
-    else:
-        parts, style = ["✓ passed", "" if run.passed is None else _tests(run.passed)], _PASSED
-    parts.append(_duration(run.seconds))
-    rows = cut_row(Text.styled(" · ".join(filter(None, parts)), style), width)
+    style = _INTERRUPTED if run.interrupted else _FAILED if has_failed(run) else _PASSED
+    rows = cut_row(Text.styled(feed.result_line(run), style), width)
     if not has_failed(run):
         return rows
     for name in run.names:
@@ -499,28 +492,6 @@ def _run_rows(run: Run, width: int) -> list[Row]:
         rows += note(f"… {run.more:,} more", width)
     excerpt, _ = terminal_text(run.excerpt, width, cut=True)
     return [*rows, [], *excerpt] if excerpt else rows
-
-
-def _counts(run: Run) -> str:
-    """What is known about the tests of a failed run."""
-    if run.failed is None:
-        return "" if run.passed is None else f"{_tests(run.passed)} passed"
-    if run.passed is None:
-        return f"{_tests(run.failed)} failed"
-    return f"{run.failed:,} of {_tests(run.passed + run.failed)}"
-
-
-def _tests(count: int) -> str:
-    return f"{count:,} test{'' if count == 1 else 's'}"
-
-
-def _duration(seconds: float) -> str:
-    if seconds < 9.95:
-        return f"{max(0.1, seconds):.1f} s"
-    minutes, rest = divmod(round(seconds), 60)
-    if minutes < 60:
-        return f"{minutes} min {rest} s" if minutes else f"{rest} s"
-    return f"{minutes // 60:,} h {minutes % 60} min"
 
 
 # Reading

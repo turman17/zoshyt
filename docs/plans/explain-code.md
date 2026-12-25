@@ -11,7 +11,7 @@
 - [x] B1 (S) `add --about`, `edit --about`, and the explanation in `show`  group: B  needs: A1  owns: `src/zoshyt/cli.py`, `src/zoshyt/commands.py`, `tests/test_cli.py`, `tests/test_commands.py`  verify: `uv run pytest tests/test_cli.py tests/test_commands.py`
 - [x] C1 (S) A folded cell shows its explanation, wrapped and in its own style, else its first line  group: C  needs: A1  owns: `src/zoshyt/viewer/render.py`, `tests/test_render.py`  verify: `uv run pytest tests/test_render.py`
 - [x] C2 (M) The pane asks in the background while code is hidden: status line, changed cells, failure and retry on `c`, quitting during a request  needs: C1  owns: `src/zoshyt/viewer/app.py`, `tests/test_app.py`  verify: `uv run pytest tests/test_app.py`
-- [ ] D1 (S) `open --no-ai`; end-to-end test with a stand-in `claude`; README (keys, what is sent and where, snippet with `--about`); AGENTS.md map  needs: B1, C2  owns: `src/zoshyt/cli.py`, `src/zoshyt/viewer/app.py`, `tests/test_cli.py`, `tests/test_e2e.py`, `README.md`, `AGENTS.md`  verify: `scripts/verify.sh`
+- [x] D1 (S) `open --no-ai`; end-to-end test with a stand-in `claude`; README (keys, what is sent and where, snippet with `--about`); AGENTS.md map  needs: B1, C2  owns: `src/zoshyt/cli.py`, `src/zoshyt/viewer/app.py`, `tests/test_cli.py`, `tests/test_e2e.py`, `README.md`, `AGENTS.md`  verify: `scripts/verify.sh`
 - [ ] E1 (M) Cross-review by Codex, fixes, and a check by eye in Herdr on a copy of a real notebook  needs: D1  verify: `scripts/verify.sh`
 
 ## Risks

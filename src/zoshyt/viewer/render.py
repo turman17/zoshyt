@@ -7,16 +7,17 @@ colours and text styles (SGR). Rows and columns are terminal cells counted from 
 import base64
 import io
 import re
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
 from functools import lru_cache
 from typing import NamedTuple
 
+from markdown_it.token import Token
 from nbformat import NotebookNode
 from rich.ansi import AnsiDecoder
 from rich.cells import cell_len, set_cell_size
 from rich.color import ColorSystem
 from rich.console import Console, ConsoleOptions, RenderResult
-from rich.markdown import CodeBlock, Heading, Markdown
+from rich.markdown import CodeBlock, Heading, Markdown, MarkdownElement
 from rich.segment import Segment
 from rich.style import Style
 from rich.syntax import Syntax
@@ -32,7 +33,7 @@ Row = list[Segment]
 
 # This theme uses the terminal's own colours and background.
 _CODE_THEME = "ansi_dark"
-_DIM = Style(dim=True)
+DIM = Style(dim=True)
 # Explanations stand for code: unlike notes and output, and in no colour that code has.
 _ABOUT = Style(color="green", italic=True)
 _TAB = 8
@@ -197,7 +198,7 @@ class Renderer:
             page.starts.append(start)
             page.rows.extend(done.rows)
             if gutter:
-                label = Segment(f"{number:>{gutter - 1}} ", _DIM)
+                label = Segment(f"{number:>{gutter - 1}} ", DIM)
                 page.rows[start] = [label, *done.rows[0][1:]]
             page.plots.extend(plot._replace(row=start + plot.row) for plot in done.plots)
             page.outputs.extend(
@@ -232,13 +233,13 @@ def _render_cell(cell_id: str, content: _Content, settings: _Settings) -> _Rende
     kind, source, outputs, about = content
     width = settings.width
     if kind == "markdown":
-        rows = _markdown(source, width)
+        rows = markdown_rows(source, width)
     elif kind == "code":
         rows = _about(about or "", width) or _code(source, width, settings.folded)
         if settings.shade:
             rows = [_shaded(row, width, Style(bgcolor=settings.shade)) for row in rows]
     else:
-        rows = _wrap(Text(_clean(source)), width)
+        rows = wrap(Text(clean(source)), width)
     rows = rows or [[]]
     plots = []
     shown = []
@@ -257,7 +258,7 @@ def _render_cell(cell_id: str, content: _Content, settings: _Settings) -> _Rende
         elif "image/png" in output.data:
             plot = _plot(output.data["image/png"], settings)
             if isinstance(plot, Text):
-                new = _cut(plot, width)
+                new = cut_row(plot, width)
             else:
                 plots.append(plot._replace(row=start))
                 new = [[] for _ in range(plot.size.rows)]
@@ -295,9 +296,9 @@ def _plot(data: str, settings: _Settings) -> Plot | Text:
         png = base64.b64decode(data)
         pixels = png_size(png)
     except ValueError:
-        return Text.styled("[plot: not a valid PNG]", _DIM)
+        return Text.styled("[plot: not a valid PNG]", DIM)
     if settings.cell is None:
-        return Text.styled(f"[plot {pixels.width}×{pixels.height}]", _DIM)
+        return Text.styled(f"[plot {pixels.width}×{pixels.height}]", DIM)
     size = fit_image(pixels, settings.width, settings.pane_rows, settings.cell)
     return Plot(png, 0, settings.gutter, size)
 
@@ -305,7 +306,7 @@ def _plot(data: str, settings: _Settings) -> Plot | Text:
 def _data(data: NotebookNode, width: int) -> tuple[list[Row], Table | str | None, bool]:
     """Return the rows, the table or text they show if any, and whether it is shortened."""
     if "text/markdown" in data:
-        return _markdown(data["text/markdown"], width), None, False
+        return markdown_rows(data["text/markdown"], width), None, False
     if table := _parsed(data.get("text/html", "")):
         above, head, body, shortened = _table(table, width)
         return above + head + body, table, shortened
@@ -316,20 +317,20 @@ def _data(data: NotebookNode, width: int) -> tuple[list[Row], Table | str | None
         return rows, text, shortened
     if not data:
         return [], None, False
-    note = Text.styled(_clean(f"[output not shown: {', '.join(data)}]"), _DIM)
-    return _cut(note, width), None, False
+    note = Text.styled(clean(f"[output not shown: {', '.join(data)}]"), DIM)
+    return cut_row(note, width), None, False
 
 
-def _more(count: int, what: str, width: int) -> list[Row]:
+def more_row(count: int, what: str, width: int) -> list[Row]:
     """The line that stands for what is left out."""
     note = f"… {count} more {what}{'s' if count > 1 else ''} · z opens"
-    return _cut(Text.styled(note, _DIM), width)
+    return cut_row(Text.styled(note, DIM), width)
 
 
 # Text
 
 
-def _clean(text: str) -> str:
+def clean(text: str) -> str:
     """Remove every control code except newline and tab."""
     text = _CONTROLS.sub("", text.replace("\r\n", "\n").replace("\r", "\n"))
     return _SURROGATE.sub("\ufffd", text)
@@ -349,7 +350,7 @@ def _short_text(text: str, width: int, *, cut: bool = False) -> tuple[list[Row],
             if found[1]:
                 decoder.style = _restyle(decoder.style, found[1])
     last, _ = _terminal_lines(lines[-_TEXT_ENDS:], width, decoder, cut=cut)
-    return first + _more(len(lines) - 2 * _TEXT_ENDS, "line", width) + last, True
+    return first + more_row(len(lines) - 2 * _TEXT_ENDS, "line", width) + last, True
 
 
 def _terminal_text(text: str, width: int | None, *, cut: bool = False) -> tuple[list[Row], bool]:
@@ -390,9 +391,9 @@ def _terminal_lines(
             shown.truncate(width, overflow="crop")
         if cut:
             shortened |= shown.cell_len > width
-            rows += _cut(shown, width)
+            rows += cut_row(shown, width)
         else:
-            rows += _wrap(shown, width)
+            rows += wrap(shown, width)
     return rows, shortened
 
 
@@ -434,12 +435,12 @@ def _overwrite(line: str, decoder: AnsiDecoder) -> Text:
     return shown
 
 
-def _wrap(text: Text, width: int) -> list[Row]:
+def wrap(text: Text, width: int) -> list[Row]:
     lines = text.wrap(_CONSOLE, width, overflow="fold", tab_size=_TAB)
     return [_fit(line.render(_CONSOLE), width) for line in lines]
 
 
-def _cut(text: Text, width: int) -> list[Row]:
+def cut_row(text: Text, width: int) -> list[Row]:
     """Show a one-line text on one row."""
     text.truncate(width, overflow="ellipsis")
     return [_fit(text.render(_CONSOLE), width)]
@@ -454,22 +455,22 @@ def _fit(segments: Iterable[Segment], width: int) -> Row:
 
 
 def _code(source: str, width: int, folded: bool) -> list[Row]:
-    source = _clean(source).rstrip("\n")
+    source = clean(source).rstrip("\n")
     lines = source.split("\n")
     rows = [row for line in _highlight(source).split("\n") for row in _code_line(line, width)]
     if folded and len(rows) > 1:
         first = next((line for line in lines if line.strip()), "")
-        label = Text(f" … {len(lines)} line{'s' if len(lines) > 1 else ''}", _DIM)
+        label = Text(f" … {len(lines)} line{'s' if len(lines) > 1 else ''}", DIM)
         text = _highlight(first)
         text.truncate(max(0, width - label.cell_len), overflow="ellipsis")
-        return _cut(text.append_text(label), width)
+        return cut_row(text.append_text(label), width)
     return rows
 
 
 def _about(text: str, width: int) -> list[Row]:
     """Show an explanation, which the store has cleaned, as one paragraph; no rows without one."""
     text = " ".join(text.split())
-    return _wrap(Text.styled(text, _ABOUT), width) if text else []
+    return wrap(Text.styled(text, _ABOUT), width) if text else []
 
 
 def _code_line(line: Text, width: int) -> list[Row]:
@@ -486,7 +487,7 @@ def _code_line(line: Text, width: int) -> list[Row]:
     indent = len(line.plain) - len(line.plain.lstrip()) + _CONTINUATION
     indent = min(indent, width // 2)
     blank = Segment(" " * indent)
-    return rows + [[blank, *row] for row in _wrap(rest, width - indent)]
+    return rows + [[blank, *row] for row in wrap(rest, width - indent)]
 
 
 def _shaded(row: Row, width: int, background: Style) -> Row:
@@ -515,8 +516,8 @@ def _table(table: Table, width: int | None) -> tuple[list[Row], list[Row], list[
     With a width, only the first rows are shown, and text columns are made narrower if needed.
     """
     body = table.body if width is None else table.body[:_TABLE_ROWS]
-    head = [[_cell(text) for text in row] for row in table.head]
-    lines = [[_cell(text) for text in row] for row in body]
+    head = [[one_line(text) for text in row] for row in table.head]
+    lines = [[one_line(text) for text in row] for row in body]
     columns = list(zip(*head, *lines, strict=True))
     widths = [max(map(cell_len, column)) for column in columns]
     values = [[text for text in column if text] for column in zip(*lines, strict=True)]
@@ -548,16 +549,16 @@ def _table(table: Table, width: int | None) -> tuple[list[Row], list[Row], list[
         return [Segment(line if width is None else _shorten(line, total), style)]
 
     def note(line: str) -> list[Row]:
-        text = Text.styled(_cell(line), _DIM)
-        return [list(text.render(_CONSOLE))] if width is None else _wrap(text, width)
+        text = Text.styled(one_line(line), DIM)
+        return [list(text.render(_CONSOLE))] if width is None else wrap(text, width)
 
     above = [row for line in [*table.above, table.caption] if line for row in note(line)]
     names = [show(row, Style(bold=True)) for row in head]
     if head:
-        names.append([Segment("─" * total, _DIM)])
+        names.append([Segment("─" * total, DIM)])
     rows = [show(row) for row in lines]
     if width is not None and left_out:
-        rows += _more(left_out, "row", width)
+        rows += more_row(left_out, "row", width)
     rows += [row for line in table.below for row in note(line)]
     return above, names, rows, shortened
 
@@ -584,8 +585,8 @@ def _shorten(text: str, width: int) -> str:
     return text if cell_len(text) <= width else set_cell_size(text, width - 1) + "…"
 
 
-def _cell(text: str) -> str:
-    return " ".join(_clean(text).split())
+def one_line(text: str) -> str:
+    return " ".join(clean(text).split())
 
 
 # Markdown
@@ -613,25 +614,61 @@ class _CodeBlock(CodeBlock):
         yield Syntax(code, self.lexer_name, theme=self.theme, word_wrap=True, padding=(0, 2))
 
 
+class _PicturePlace(MarkdownElement):
+    """A row that tells where a picture belongs; the parser never makes one."""
+
+    @classmethod
+    def create(cls, markdown: Markdown, token: Token) -> "_PicturePlace":
+        return cls(token.meta["picture"])
+
+    def __init__(self, number: int) -> None:
+        self._number = number
+
+    def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
+        yield Segment("·", Style(meta={"picture": self._number}))
+        yield Segment.line()
+
+
+def picture_at(row: Row) -> tuple[int, int] | None:
+    """The index of the segment that stands for a picture, and the picture's number."""
+    for i, segment in enumerate(row):
+        if segment.style and (number := segment.style.meta.get("picture")) is not None:
+            return i, number
+    return None
+
+
 class _Markdown(Markdown):
     elements = Markdown.elements | {
         "heading_open": _Heading,
         "fence": _CodeBlock,
         "code_block": _CodeBlock,
+        "picture": _PicturePlace,
     }
 
 
-def _markdown(source: str, width: int) -> list[Row]:
-    source = _clean(source)
+def markdown_rows(
+    source: str,
+    width: int,
+    change: Callable[[list[Token]], list[Token]] | None = None,
+    plain: str | None = None,
+) -> list[Row]:
+    """Format Markdown. `change` may replace what the parser found.
+
+    A token of the type "picture" becomes a row with a segment that `picture_at` finds. `plain`
+    is what to show if formatting fails, if that is not the source.
+    """
+    source = clean(source)
     # Without `hyperlinks=False`, addresses would be hidden in terminal link codes.
     try:
         renderable = _Markdown(source, code_theme=_CODE_THEME, hyperlinks=False)
+        if change:
+            renderable.parsed = change(renderable.parsed)
         lines = _CONSOLE.render_lines(renderable, _CONSOLE.options.update(width=width), pad=False)
     except Exception:
         # rich fails on some input, such as an unmatched </kbd>. Show the source instead.
-        return _wrap(Text(source), width)
+        return wrap(Text(source if plain is None else clean(plain)), width)
     # Character references such as &#x9b; can bring control codes back.
-    rows = [_fit([Segment(_clean(s.text), s.style) for s in line], width) for line in lines]
+    rows = [_fit([Segment(clean(s.text), s.style) for s in line], width) for line in lines]
     while rows and _is_blank(rows[-1]):
         rows.pop()
     return rows

@@ -4,6 +4,7 @@
 arrives through its file, also from other panes and `zoshyt post`.
 """
 
+from bisect import bisect_right
 from collections.abc import Collection
 from functools import partial
 from pathlib import Path
@@ -50,6 +51,8 @@ class FeedView(Pane):
         self._near: set[str] = set()  # the cards that have their pictures
         # The row where an opened document is, and what is there.
         self._spot: tuple[int, Spot | None] | None = None
+        # The card at the top of the view, which of its rows, and what is there.
+        self._top: tuple[tuple[str, int], Spot | None] | None = None
         self._publisher: Publisher | None = None
         self._pictures = Pictures()
         self._cards = Cards(self._root, self._pictures)
@@ -150,11 +153,29 @@ class FeedView(Pane):
         return near | {self._ids[self._selected]}
 
     def _lay_out(self) -> Page:
-        if not self._feed:
-            return self._empty_page()
-        return self._cards.page(
+        self._note_top()
+        page = self._cards.page(  # also without cards, to let go of the last ones
             self._feed, self._columns, self._pane_rows, self.cell, self.text_colour, self._near
         )
+        return page if self._feed else self._empty_page()
+
+    def _note_top(self) -> None:
+        """Remember what is at the top of the view, before the page changes."""
+        if not self._ids:
+            return
+        index = bisect_right(self._page.starts, self.scroll) - 1
+        at = self._ids[index], self.scroll - self._page.starts[index]
+        if self._top is None or self._top[0] != at:
+            self._top = at, self._cards.spot_in(*at)
+
+    def _find_row(self, item_id: str, row: int) -> int | None:
+        if self._top is None or self._top[0] != (item_id, row) or self._top[1] is None:
+            return None
+        spot = self._top[1]
+        found = self._cards.row_in(item_id, spot)
+        if found is not None:  # used again until the reader moves, as in an opened document
+            self._top = (item_id, found), spot
+        return found
 
     def _empty_page(self) -> Page:
         if not self._loaded:

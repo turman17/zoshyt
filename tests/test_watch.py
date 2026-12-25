@@ -6,6 +6,7 @@ import struct
 import subprocess
 import sys
 import termios
+import threading
 import time
 import zlib
 from collections.abc import Callable, Iterator
@@ -14,7 +15,9 @@ from pathlib import Path
 import pytest
 
 from zoshyt import feed, files, selection
+from zoshyt.feed import Card
 from zoshyt.pictures import Picture, PictureError
+from zoshyt.viewer import cards as card_layout
 from zoshyt.viewer import watch
 from zoshyt.viewer.layout import CellSize
 from zoshyt.viewer.watch import FeedView
@@ -59,6 +62,19 @@ class Pictures:
 
     def close(self) -> None:
         pass
+
+
+def _allowed(root: Path, card: Card) -> Path | None:
+    """What `feed.allowed` does for a project without posts from this user."""
+    path = Path(os.path.realpath(root / card.file))
+    return path if path.is_relative_to(os.path.realpath(root)) else None
+
+
+@pytest.fixture(autouse=True)
+def allowed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only until the real one is merged."""
+    if not hasattr(feed, "allowed"):
+        monkeypatch.setattr(feed, "allowed", _allowed, raising=False)
 
 
 @pytest.fixture
@@ -430,6 +446,9 @@ class Terminal:
         self.master, slave = os.openpty()
         fcntl.ioctl(self.master, termios.TIOCSWINSZ, struct.pack("4H", 30, 80, 0, 0))
         code = f"{setup}\nimport sys\nfrom pathlib import Path\nfrom zoshyt.viewer import watch\n"
+        # Only until the real one is merged; `_allowed` does the same in this process.
+        code += "from zoshyt import feed\nif not hasattr(feed, 'allowed'):\n"
+        code += "    feed.allowed = lambda root, card: (root / card.file).resolve()\n"
         code += "sys.exit(watch.open(Path(sys.argv[1])))"
         self.process = subprocess.Popen(
             [sys.executable, "-c", code, str(folder)],
@@ -553,3 +572,83 @@ def test_a_signal_ends_it(root: Path, start: Callable[..., Terminal]) -> None:
     pane.process.send_signal(signal.SIGTERM)
     pane.read(lambda: pane.process.poll() is not None, "exit")
     assert pane.process.returncode == 128 + signal.SIGTERM
+
+
+# The place in a preview
+
+
+def test_pictures_above_and_below_the_top_row_keep_it(
+    root: Path, pictures: Pictures, show: Callable[..., FeedView]
+) -> None:
+    for name in ("a.jpg", "b.jpg"):
+        (root / name).write_bytes(b"x")
+    text = "start\n\n![](a.jpg)\n\nbetween 0\n\nbetween 1\n\nbetween 2\n\n![](b.jpg)\n\nend"
+    _add(root, "plan.md", text)
+    _notes(root, *"abcdef")
+    view = show()
+    _press(view, "g", *["down"] * 9)
+    assert "between 1" in _text(view)[0]
+    pictures.add("a.jpg", 200, 100)
+    pictures.add("b.jpg", 200, 100)
+    _settle(view)
+    assert "between 1" in _text(view)[0]
+    for columns in (30, 90, 25, 60):
+        view.resize(columns, 11, CELL)
+        _settle(view)
+        assert "between 1" in _text(view)[0]
+
+
+def test_a_row_that_is_left_out_now_becomes_the_last_line(
+    root: Path, pictures: Pictures, show: Callable[..., FeedView]
+) -> None:
+    for name in ("a.jpg", "b.jpg"):
+        (root / name).write_bytes(b"x")
+    lines = "\n".join(f"- line {i}" for i in range(24))
+    _add(root, "plan.md", f"![](a.jpg)\n\n{lines}\n\n![](b.jpg)\n\nend")
+    _notes(root, *"abcdef")
+    view = show()
+    _press(view, "g", *["down"] * 28)
+    assert "line 23" in _text(view)[0]
+    pictures.add("a.jpg", 600, 600)
+    pictures.add("b.jpg", 600, 600)
+    _settle(view)
+    assert "more lines · z opens" in _text(view)[0]
+
+
+# Repeated ids, and an empty feed
+
+
+def test_an_output_of_another_card_with_the_same_id_opens_nothing(
+    root: Path, pictures: Pictures, show: Callable[..., FeedView], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cards = []
+    for name in ("a.png", "b.png"):
+        pictures.add(name, 100, 40)
+        (root / name).write_bytes(b"x")
+        cards.append(Card("same", time.time(), file=Path(name), stamp=files.stamp(root / name)))
+    monkeypatch.setattr(feed, "load", lambda root: cards)
+    view = show(lines=30)
+    second = view._page.outputs[1]
+    view.click(second.rows.start, second.columns.start)
+    assert not view.opened
+    view._open(second._replace(cell_id="unknown"))
+    assert not view.opened
+    _press(view, "z", "z", "j", "z")
+
+
+def test_an_emptied_feed_lets_go_of_its_texts(
+    root: Path, show: Callable[..., FeedView], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    view = show()
+    ready = threading.Event()
+    real = card_layout._format
+    monkeypatch.setattr(card_layout, "_format", lambda job: ready.wait(10) and real(job))
+    _notes(root, "a")
+    view.poll()
+    feed.feed_path(root).unlink()
+    view.poll()
+    ready.set()
+    time.sleep(0.1)
+    view.changed = False
+    view.poll()
+    assert not view.changed

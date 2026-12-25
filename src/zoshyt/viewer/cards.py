@@ -7,6 +7,7 @@ pictures are drawn elsewhere, so a page may have gaps: `Cards.poll` tells when t
 import os
 import re
 import stat
+import sys
 import threading
 from bisect import bisect_left, bisect_right
 from collections.abc import Collection, Iterable
@@ -23,7 +24,7 @@ from rich.segment import Segment
 from rich.style import Style
 from rich.text import Text
 
-from zoshyt import files
+from zoshyt import feed, files
 from zoshyt.feed import Card, Stamp
 from zoshyt.formula import Formula, split
 from zoshyt.pictures import Picture, PictureError, Pictures
@@ -112,6 +113,43 @@ class Spot(NamedTuple):
     offset: int  # rows from the picture's first row, or from the first row after the letters
 
 
+_END = Spot(sys.maxsize, None, 0)  # below everything
+
+
+def _spot(text: _Text, places: list[range], row: int) -> Spot | None:
+    """What is on a row of a text with pictures that take up these `places`."""
+    if not text.rows:
+        return None
+    number = bisect_right(places, row, key=lambda place: place.start) - 1
+    if number >= 0:
+        if row in places[number]:
+            before = text.letters[text.places[number].row]
+            return Spot(before, number, row - places[number].start)
+        row = text.places[number].row + 1 + row - places[number].stop
+    row = min(max(0, row), len(text.rows) - 1)
+    letters = text.letters[row]
+    return Spot(letters, None, row - bisect_left(text.letters, letters))
+
+
+def _row_of(text: _Text, places: list[range], spot: Spot) -> int:
+    """The row where that is now. A shortened text has no places for the pictures left out."""
+    if not text.rows:
+        return 0
+    if spot.picture is not None and spot.picture < len(places):
+        place = places[spot.picture]
+        return place.start + min(spot.offset, len(place) - 1)
+    # The row with the letter that came next, or a blank row before it.
+    last = max(0, bisect_right(text.letters, spot.letters) - 1)
+    row = min(bisect_left(text.letters, spot.letters) + spot.offset, last)
+    number = bisect_right(text.places, row, key=lambda place: place.row) - 1
+    number = min(number, len(places) - 1)
+    if number < 0:
+        return row
+    if text.places[number].row == row:
+        return places[number].start
+    return places[number].stop + row - text.places[number].row - 1
+
+
 class _Settings(NamedTuple):
     width: int  # without the number column
     gutter: int
@@ -134,6 +172,8 @@ class _Done(NamedTuple):
     """A cached card without its number, and what it was made from."""
 
     made_from: tuple[object, ...]
+    text: _Text | None
+    laid: _Laid | None  # what is below the title
     seen: dict[_Key, object]  # each picture that was looked up, and what was there
     stamps: dict[Path, Stamp | None]  # of the images in its text
     rows: list[Row]
@@ -158,6 +198,7 @@ class Cards:
         self._places: tuple[_Text, list[range]] | None = None  # of the opened document
         self._sizes: dict[object, ImageSize | None] = {}  # of images that are not there now
         self._stamps: dict[Path, Stamp | None] = {}  # of the files looked at for the page
+        self._real: dict[str, Path | None] = {}  # what may be read for each card with a file
 
     def page(
         self,
@@ -183,6 +224,9 @@ class Cards:
         self._cards = {card.id: card for card in cards}
         self._stamps = {
             path: files.stamp(path) for card in cards if (path := self._path(card)) is not None
+        }
+        self._real = {
+            card.id: feed.allowed(self._root, card) for card in cards if card.file is not None
         }
         self._read(cards, settings.width, near)
         held, self._held = self._held, {}
@@ -221,36 +265,27 @@ class Cards:
 
     def spot(self, row: int) -> Spot | None:
         """What is on this row of the document that `full` returned last."""
-        if self._places is None or not self._places[0].rows:
-            return None
-        text, places = self._places
-        number = bisect_right(places, row, key=lambda place: place.start) - 1
-        if number >= 0:
-            if row in places[number]:
-                before = text.letters[text.places[number].row]
-                return Spot(before, number, row - places[number].start)
-            row = text.places[number].row + 1 + row - places[number].stop
-        row = min(max(0, row), len(text.rows) - 1)
-        letters = text.letters[row]
-        return Spot(letters, None, row - bisect_left(text.letters, letters))
+        return _spot(*self._places, row) if self._places else None
 
     def row_of(self, spot: Spot) -> int:
         """Where that is in the document that `full` returned last."""
-        if self._places is None or not self._places[0].rows:
-            return 0
-        text, places = self._places
-        if spot.picture is not None and spot.picture < len(places):
-            place = places[spot.picture]
-            return place.start + min(spot.offset, len(place) - 1)
-        # The row with the letter that came next, or a blank row before it.
-        last = max(0, bisect_right(text.letters, spot.letters) - 1)
-        row = min(bisect_left(text.letters, spot.letters) + spot.offset, last)
-        number = bisect_right(text.places, row, key=lambda place: place.row) - 1
-        if number < 0:
-            return row
-        if text.places[number].row == row:
-            return places[number].start
-        return places[number].stop + row - text.places[number].row - 1
+        return _row_of(*self._places, spot) if self._places else 0
+
+    def spot_in(self, card_id: str, row: int) -> Spot | None:
+        """What is on this row of a card on the last page; None for a title or an image."""
+        done = self._done.get(card_id)
+        if done is None or done.text is None or done.laid is None or row < 1:
+            return None
+        if done.laid.shortened and row >= len(done.laid.rows):
+            return _END
+        return _spot(done.text, done.laid.places, row - 1)
+
+    def row_in(self, card_id: str, spot: Spot) -> int | None:
+        """Where that is in the card on the last page; its last row if it is left out there."""
+        done = self._done.get(card_id)
+        if done is None or done.text is None or done.laid is None:
+            return None
+        return min(1 + _row_of(done.text, done.laid.places, spot), len(done.laid.rows))
 
     def poll(self) -> bool:
         """Whether the page or the opened document may look different if made again."""
@@ -276,23 +311,20 @@ class Cards:
         """Take in the texts that are ready, and ask for those that are missing, newest first."""
         wanted = {}
         for card in reversed(cards):
-            path = self._path(card)
+            path = self._real.get(card.id)
             if card.note is not None:
                 wanted[card.id] = _Job((card.id, None, width), width, note=card.note)
-            elif path and self._stamps[path] and _is_document(path):
-                wanted[card.id] = _Job((card.id, card.stamp, width), width, path=path)
-        current = {name: job.key for name, job in wanted.items()}
+            elif path and self._stamps[self._path(card)] and _is_document(card.file):
+                key = (card.id, card.stamp, width, path)
+                wanted[card.id] = _Job(key, width, path=path)
         self._texts = {name: text for name, text in self._texts.items() if name in wanted}
 
         def missing() -> list[_Job]:
             jobs = [j for name, j in wanted.items() if not _is_current(self._texts.get(name), j)]
             return sorted(jobs, key=lambda job: near is not None and job.key[0] not in near)
 
-        if jobs := missing():
-            for text in self._reader.read(jobs):
-                name = text.key[0]
-                if current.get(name) == text.key:
-                    self._texts[name] = text
+        for text in self._reader.read(missing()):
+            self._texts[text.key[0]] = text
 
     # Cards
 
@@ -303,7 +335,8 @@ class Cards:
         stamp = self._stamps[path] if path else None
         text = self._texts.get(card.id)
         title = _title(card, settings.width)
-        made_from = (card, title, settings, near, text, stamp is None)
+        real = self._real.get(card.id)
+        made_from = (card, title, settings, near, text, stamp is None, real)
         look = _Look(self, near, held, self._held)
         done = self._done.get(card.id)
         if done and done.made_from == made_from:
@@ -312,9 +345,9 @@ class Cards:
                 self._stamps |= done.stamps
                 return done
             look.seen.clear()
-        rows, plots, outputs = [title], [], []
+        rows, plots, outputs, laid = [title], [], [], None
         if card.count is None:
-            laid, content = self._content(card, path, stamp, text, settings, look)
+            laid, content = self._content(card, real, stamp, text, settings, look)
             start, gutter = len(rows), settings.gutter
             rows += laid.rows
             plots = [p._replace(row=start + p.row, column=gutter + p.column) for p in laid.plots]
@@ -331,29 +364,31 @@ class Cards:
             blank = Segment(" " * settings.gutter)
             rows = [[blank, *row] for row in rows]
         self._stamps |= look.stamps
-        return _Done(made_from, look.seen, look.stamps, rows, plots, outputs)
+        return _Done(made_from, text, laid, look.seen, look.stamps, rows, plots, outputs)
 
     def _content(
         self,
         card: Card,
-        path: Path | None,
+        real: Path | None,
         stamp: Stamp | None,
         text: _Text | None,
         settings: _Settings,
         look: "_Look",
     ) -> tuple[_Laid, bytes | str | None]:
         """What is below the title, and what it opens as."""
-        if path is not None and stamp is None:
+        if card.file is not None and real is None:
+            return _said("outside the project · zoshyt post shows it", settings.width), None
+        if card.file is not None and stamp is None:
             return _said("the file is missing", settings.width), None
-        if path is None or _is_document(path):
+        if card.file is None or _is_document(card.file):
             if text is None:
                 return _said("reading…", settings.width, plain=True), None
             if text.problem:
                 return _said(text.problem, settings.width), None
-            limit = _NOTE_ROWS if path is None else _DOCUMENT_ROWS
+            limit = _NOTE_ROWS if card.file is None else _DOCUMENT_ROWS
             return self._lay(text, card, settings, look, limit), text.source
         # The stamp of the card: one that is newer than that may be half-written.
-        key = ("image", path, card.stamp)
+        key = ("image", real, card.stamp)
         shown = _image(look, key, settings, settings.pane_rows, "", settings.width)
         if isinstance(shown, Plot):
             rows: list[Row] = [[] for _ in range(shown.size.rows)]
@@ -470,12 +505,15 @@ class _Look:
             kind, *arguments = key
             pictures = self._cards._pictures
             found = (pictures.image if kind == "image" else pictures.formula)(*arguments)
+        if isinstance(found, Picture) and self._left is not None and key not in self._used:
+            if len(found.png) > self._left:
+                self._left = 0  # the rest are left out too
+                return PictureError("too many images in one document")
+            self._left -= len(found.png)
         if isinstance(found, Picture):
             self._cards._sizes[key[1]] = ImageSize(found.width, found.height)
             if not self._near:
                 found = None
-            elif self._left is not None and key not in self._used:
-                self._left -= len(found.png)
         if found is not None:
             self._used[key] = found
         self.seen[key] = found
@@ -619,17 +657,18 @@ class _Reader:
         self._thread: threading.Thread | None = None
 
     def read(self, jobs: list[_Job]) -> list[_Text]:
-        """Take the texts that are ready. Only these jobs are done from now on.
+        """Take the texts that are ready. Only these jobs are done, and kept, from now on.
 
         New ones get a moment, but a page is never held up twice for the same text.
         """
         with self._changed:
+            keys = {job.key for job in jobs}
+            self._ready = [text for text in self._ready if text.key in keys]
             ready = {text.key for text in self._ready}
             self._jobs = [j for j in jobs if j.key not in ready and j.key != self._current]
-            keys = {job.key for job in jobs}
             is_new = not keys <= self._asked
             self._asked = keys
-            if self._thread is None:
+            if jobs and self._thread is None:
                 self._thread = threading.Thread(target=self._work, name="cards", daemon=True)
                 self._thread.start()
             self._changed.notify_all()
@@ -667,7 +706,8 @@ class _Reader:
                 text = _Text(job.key, problem="the text cannot be shown")
             with self._changed:
                 self._current = None
-                self._ready.append(text)
+                if job.key in self._asked:
+                    self._ready.append(text)
                 self._changed.notify_all()
 
 
@@ -767,8 +807,11 @@ def _is_document(path: Path) -> bool:
 
 
 def _read_file(path: Path, size: int) -> bytes:
-    """Read the start of a regular file. A named pipe must not hold up anything."""
-    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    """Read the start of a regular file. A named pipe must not hold up anything.
+
+    A link is not followed: the path was checked, and must not lead to another file since.
+    """
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
     with open(fd, "rb") as file:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise OSError(0, "not a regular file")

@@ -221,6 +221,10 @@ class Pane:
     def _click_number(self) -> None:
         """Handle a click on the number of the item that is now selected."""
 
+    def _find_row(self, item_id: str, row: int) -> int | None:
+        """Where the content of this row of an item is now, if the subclass can tell."""
+        return None
+
     def _full(self, output: Output) -> Full:
         """Lay out a table or text to be opened."""
         return open_full(output.content)
@@ -426,6 +430,10 @@ class Pane:
                 and self._page.rows[end - len(below) : end] == below
             ):
                 return end - len(below)
+            if self.scroll < old_end:
+                row = self._find_row(old_ids[top], offset)
+                if row is not None:
+                    return min(start + row, end - 1)
         # Otherwise keep the first item that starts in view.
         for item_id, row in zip(old_ids[top + 1 :], old.starts[top + 1 :], strict=True):
             if row >= self.scroll + self._pane_rows:
@@ -469,14 +477,18 @@ class Pane:
 
     def _open(self, output: Output) -> None:
         """Fill the pane with this output, if it can be opened, and select its item."""
-        if not output.openable:
+        if not output.openable or output.cell_id not in self._ids:
             return
-        self._selected = self._ids.index(output.cell_id)
+        index = self._ids.index(output.cell_id)
         if isinstance(output.content, bytes):
-            plots = self._item_plots(self._selected)
-            number = [plot.row for plot in plots].index(output.rows.start)
-            self._zoom = Zoom(output.cell_id, output.content, number, len(plots))
+            rows = [plot.row for plot in self._item_plots(index)]
+            if output.rows.start not in rows:
+                return
+            self._selected = index
+            number = rows.index(output.rows.start)
+            self._zoom = Zoom(output.cell_id, output.content, number, len(rows))
         else:
+            self._selected = index
             source = self._source(output.cell_id)
             self._sheet = Sheet(output, source, self._full(output))
 

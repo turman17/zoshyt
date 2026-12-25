@@ -1,5 +1,6 @@
 import os
 import struct
+import threading
 import time
 import zlib
 from collections.abc import Iterator
@@ -9,7 +10,7 @@ from pathlib import Path
 import pytest
 from rich.cells import cell_len
 
-from zoshyt import files
+from zoshyt import feed, files
 from zoshyt.feed import Card
 from zoshyt.pictures import Picture, PictureError
 from zoshyt.viewer import cards as module
@@ -60,6 +61,19 @@ class Pictures:
     def poll(self) -> bool:
         new, self.new = self.new, False
         return new
+
+
+def _allowed(root: Path, card: Card) -> Path | None:
+    """What `feed.allowed` does for a project without posts from this user."""
+    path = Path(os.path.realpath(root / card.file))
+    return path if path.is_relative_to(os.path.realpath(root)) else None
+
+
+@pytest.fixture(autouse=True)
+def allowed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only until the real one is merged."""
+    if not hasattr(feed, "allowed"):
+        monkeypatch.setattr(feed, "allowed", _allowed, raising=False)
 
 
 @pytest.fixture
@@ -386,7 +400,8 @@ def test_an_opened_document_has_a_limit_for_images(
     for name in ("a.png", "b.png"):
         (tmp_path / name).write_bytes(b"x")
         pictures.add(name)
-    monkeypatch.setattr(module, "_MAX_OPENED", 10)
+    size = len(pictures.there["a.png"].png)
+    monkeypatch.setattr(module, "_MAX_OPENED", size + 10)
     text = "x\n\n" * 40 + "![](a.png)\n\n![](b.png)"
     full = cards.full(_page(cards, _file(tmp_path, "a.md", text)).outputs[0])
     assert len(full.images) == 1
@@ -575,3 +590,123 @@ def test_cards_that_did_not_change_are_reused(
     page = _page(cards, second, first)
     assert [row.strip() for row in _text(page)][1::3] == ["two", "one"]
     assert _text(page)[0].startswith("  1 b.md")
+
+
+# What may be read
+
+
+@pytest.mark.parametrize("name", ["secret.md", "secret.png"])
+def test_a_file_that_is_not_allowed_is_never_read(
+    cards: Cards,
+    pictures: Pictures,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+) -> None:
+    pictures.add("secret.png")
+    card = _file(tmp_path, name, "secret")
+    monkeypatch.setattr(feed, "allowed", lambda root, card: None, raising=False)
+    monkeypatch.setattr(module, "_read_file", lambda *_: pytest.fail("read"))
+    page = _page(cards, card)
+    assert _body(page) == ["[outside the project · zoshyt post shows it]"]
+    assert page.outputs == page.plots == pictures.asked == []
+
+
+@pytest.mark.parametrize("name", ["link.md", "link.png"])
+def test_the_path_that_was_allowed_is_the_one_that_is_read(
+    cards: Cards,
+    pictures: Pictures,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+) -> None:
+    real = tmp_path / f"real{Path(name).suffix}"
+    real.write_text("the text")
+    (tmp_path / name).symlink_to(real)
+    pictures.add("real.png")
+    seen = []
+    read = module._read_file
+    monkeypatch.setattr(module, "_read_file", lambda p, n: seen.append(p) or read(p, n))
+    card = Card("f", time.time(), file=Path(name), stamp=files.stamp(real))
+    page = _page(cards, card)
+    assert "the text" in _body(page)[0] if name == "link.md" else page.plots
+    assert {path.name for path in seen} | set(pictures.asked) == {real.name}
+
+
+def test_a_card_is_checked_again_when_its_link_changes(
+    cards: Cards, pictures: Pictures, tmp_path: Path
+) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    cards = Cards(root, pictures)
+    (root / "a.md").write_text("inside")
+    (tmp_path / "b.md").write_text("outside!")
+    (root / "link.md").symlink_to(root / "a.md")
+    card = Card("f", time.time(), file=Path("link.md"), stamp=files.stamp(root / "a.md"))
+    assert _body(_page(cards, card)) == ["inside"]
+    (root / "link.md").unlink()
+    (root / "link.md").symlink_to(tmp_path / "b.md")
+    assert cards.poll()
+    assert _body(_page(cards, card)) == ["[outside the project · zoshyt post shows it]"]
+    cards.close()
+
+
+def test_a_link_or_a_device_is_not_read(tmp_path: Path) -> None:
+    (tmp_path / "a.md").write_text("x")
+    (tmp_path / "link.md").symlink_to(tmp_path / "a.md")
+    for path in (tmp_path / "link.md", Path("/dev/zero")):
+        with pytest.raises(OSError):
+            module._read_file(path, 10)
+
+
+# Results that come late, and limits
+
+
+@pytest.mark.parametrize("others", [0, 1])
+def test_a_text_that_nobody_waits_for_is_dropped(
+    cards: Cards, monkeypatch: pytest.MonkeyPatch, others: int
+) -> None:
+    rest = [_note("here", "h")] * others
+    _page(cards, *rest)
+    release = threading.Event()
+    ended = threading.Event()
+    real = module._format
+
+    def slow(job: object) -> object:
+        release.wait(10)
+        try:
+            return real(job)
+        finally:
+            ended.set()
+
+    monkeypatch.setattr(module, "_format", slow)
+    cards.page([*rest, _note("gone", "g")], WIDTH, 50, CELL, COLOUR)
+    cards.page(rest, WIDTH, 50, CELL, COLOUR)
+    release.set()
+    assert ended.wait(10)
+    time.sleep(0.05)
+    assert not cards.poll()
+
+
+def test_a_text_that_became_ready_too_late_is_dropped(cards: Cards) -> None:
+    card = _note("gone", "g")
+    cards.page([], WIDTH, 50, CELL, COLOUR)
+    cards._reader._ready.append(module._Text(("g", None, 60)))
+    assert cards.poll()
+    cards.page([], WIDTH, 50, CELL, COLOUR)
+    assert not cards.poll()
+    assert _body(_page(cards, card)) == ["gone"]
+
+
+def test_images_that_are_there_already_count_for_the_limit(
+    cards: Cards, pictures: Pictures, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in ("a.png", "b.png"):
+        (tmp_path / name).write_bytes(b"x")
+        pictures.add(name)
+    page = _page(cards, _note("![](a.png)\n\n![](b.png)\n\n![](a.png)"))
+    assert len(cards.full(page.outputs[0]).images) == 3
+    monkeypatch.setattr(module, "_MAX_OPENED", 10)
+    assert cards.full(page.outputs[0]).images == []
+    monkeypatch.setattr(module, "_MAX_OPENED", len(pictures.there["a.png"].png))
+    assert len(cards.full(page.outputs[0]).images) == 2  # the same one twice

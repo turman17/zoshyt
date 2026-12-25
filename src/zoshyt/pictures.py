@@ -95,7 +95,10 @@ class Pictures:
             return self._helper.pid if self._helper else None
 
     def image(self, path: str | os.PathLike[str], stamp: Hashable) -> Result | None:
-        """Return the image or SVG in a file; a new `stamp` means that the file has changed."""
+        """Return the image or SVG in a file; a new `stamp` means that the file has changed.
+
+        A path that ends in a link is not followed: resolve it first.
+        """
         return self._ask((("image", os.path.abspath(path)), stamp))
 
     def formula(
@@ -329,8 +332,11 @@ def _read(path: str) -> bytes:
 
 
 def _open_at_once(path: str, flags: int) -> int:
-    """Open a file; a named pipe too, without waiting for its other end."""
-    return os.open(path, flags | os.O_NONBLOCK)
+    """Open a file; a named pipe too, without waiting for its other end.
+
+    Not a link: the caller has checked where the path leads, and it may have changed since.
+    """
+    return os.open(path, flags | os.O_NONBLOCK | os.O_NOFOLLOW)
 
 
 def _open(data: bytes) -> "Image":

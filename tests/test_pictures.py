@@ -170,6 +170,13 @@ def test_files_that_cannot_be_shown_say_why(drawn: Pictures, tmp_path: Path) -> 
     assert reason(lambda: drawn.image(pipe, 1)) == "not a file"
 
 
+def test_a_link_is_not_followed(drawn: Pictures, tmp_path: Path) -> None:
+    Image.new("RGB", (10, 10)).save(tmp_path / "a.png")
+    (tmp_path / "link.png").symlink_to(tmp_path / "a.png")
+    assert isinstance(wait(lambda: drawn.image(tmp_path / "a.png", 1)), Picture)
+    assert "links" in reason(lambda: drawn.image(tmp_path / "link.png", 1))
+
+
 def test_folders_do_not_use_up_the_open_files(drawn: Pictures, tmp_path: Path) -> None:
     assert reason(lambda: drawn.image(tmp_path, 0)) == "is a directory"
     helper = drawn.helper_pid

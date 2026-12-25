@@ -14,7 +14,7 @@ from rich.style import Style
 from rich.text import Text
 
 from zoshyt.viewer.kitty import png_size
-from zoshyt.viewer.layout import CellSize, Slice, fit_image, visible_slice
+from zoshyt.viewer.layout import CellSize, Size, Slice, fit_image, visible_slice
 from zoshyt.viewer.render import Full, Output, Page, Plot, Row, Table, open_full, to_ansi
 from zoshyt.viewer.texts import Spot
 
@@ -130,8 +130,12 @@ class Sheet(NamedTuple):
         return [_part(row, shown.column, columns) for row in view[:rows]]
 
     def plots(self, columns: int, rows: int) -> list[tuple[bytes, int, Slice]]:
-        """The images in view, as `Images.frame` takes them."""
-        return _in_view(self.full.images, self.within(columns, rows).row, rows)
+        """The images in view, as `Images.frame` takes them.
+
+        A text whose file is gone keeps its layout, so its images may have to be made narrower.
+        """
+        images = [_narrowed(image, columns) for image in self.full.images if image.column < columns]
+        return _in_view(images, self.within(columns, rows).row, rows)
 
     def place(self, columns: int, rows: int) -> list[str]:
         """What is in view, for the status line."""
@@ -342,6 +346,15 @@ class Pane:
 
     def _at_bottom(self) -> bool:
         return self.scroll >= self._max_scroll()
+
+    def _stays_at_end(self) -> bool:
+        """Whether to stay at the end when the same items get other heights.
+
+        A page that fits is at its bottom too, but must not jump there when it grows, unless the
+        user went there.
+        """
+        at_end = self._at_bottom() and self._selected == len(self._ids) - 1
+        return at_end and (self._max_scroll() > 0 or self._went_to_end)
 
     def _extent(self, index: int) -> tuple[int, int]:
         """The first row of an item and the row after its last, without the blank row between."""
@@ -659,6 +672,14 @@ class Pane:
             text.append(f" · {hints}")
         text.truncate(self._columns, overflow="ellipsis", pad=True)
         return [Segment(text.plain, _REVERSE)]
+
+
+def _narrowed(plot: Plot, columns: int) -> Plot:
+    """The plot, made smaller if it is wider than a pane of so many columns."""
+    size, room = plot.size, columns - plot.column
+    if size.columns <= room:
+        return plot
+    return plot._replace(size=Size(room, max(1, round(size.rows * room / size.columns))))
 
 
 def _in_view(plots: Sequence[Plot], scroll: int, rows: int) -> list[tuple[bytes, int, Slice]]:

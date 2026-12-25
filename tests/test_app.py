@@ -25,7 +25,7 @@ from zoshyt import explain, kernel, selection, store
 from zoshyt.explain import ExplainError
 from zoshyt.pictures import Picture, PictureError
 from zoshyt.store import NotebookError
-from zoshyt.viewer import app
+from zoshyt.viewer import app, texts
 from zoshyt.viewer.app import Click, Keys, View, draw
 from zoshyt.viewer.kitty import Images
 from zoshyt.viewer.layout import CellSize, Size, Slice
@@ -2216,6 +2216,34 @@ def test_z_and_a_click_open_a_cell_with_a_diagram(path: Path, formulas: FakePict
     assert not view.opened
     view.click(3, 6)
     assert view.opened
+
+
+def test_a_diagram_with_no_room_is_there_once_the_pane_is_wider(
+    path: Path, formulas: FakePictures
+) -> None:
+    formulas.draw(FLOW, 100, 50)
+    _save(path, _words("m", ">>> " + FENCE.replace("\n", "\n>>> ")))
+    view = _open(path, columns=20)
+    view.resize(64, 11, CELL)
+    assert view.plots()
+
+
+def test_the_pictures_of_one_cell_have_a_limit(
+    path: Path, formulas: FakePictures, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sources = [f"graph LR\n  a --> b{i}\n" for i in range(4)]
+    pngs = [formulas.draw(source, 100, 20) for source in sources]
+    monkeypatch.setattr(texts, "MAX_OPENED", 2 * len(pngs[0]) + 1)
+    _save(path, _words("m", "\n\n".join(f"```mermaid\n{s}```" for s in sources)))
+    view = _open(path, lines=30)
+    assert view.pngs() == pngs[:2]
+    assert len(view._formulas._held) == 2
+    shown = " ".join(_text(view))
+    assert "b2" in shown
+    assert "b3" in shown
+    view.changed = False
+    view.poll()
+    assert not view.changed
 
 
 def test_a_long_diagram_keeps_its_size_and_scrolls(path: Path, formulas: FakePictures) -> None:

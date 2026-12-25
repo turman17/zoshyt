@@ -105,6 +105,7 @@ class Cards:
         self._held: dict[Key, Found] = {}  # of the page
         self._opened: dict[Key, Found] = {}  # of the opened document
         self._places: tuple[Formatted, list[range]] | None = None  # of the opened document
+        self.only_drawn = False  # whether the last `poll` found new pictures and nothing else
         self._wanted: list[_Job] = []  # the texts of the page, the most urgent first
         self._run: str | None = None  # the card whose output is opened,
         self._output: Formatted | None = None  # and that output, or the one before it
@@ -233,9 +234,13 @@ class Cards:
     def poll(self) -> bool:
         """Whether the page or the opened document may look different if made again."""
         drawn, read = self._pictures.poll(), self._reader.poll()
-        if None in self._real.values() and feed.posted_stamp(self._root) != self._posted:
-            return True
-        return drawn or read or any(files.stamp(p) != old for p, old in self._stamps.items())
+        changed = (
+            read
+            or (None in self._real.values() and feed.posted_stamp(self._root) != self._posted)
+            or any(files.stamp(p) != old for p, old in self._stamps.items())
+        )
+        self.only_drawn = drawn and not changed
+        return drawn or changed
 
     @property
     def problem(self) -> str:

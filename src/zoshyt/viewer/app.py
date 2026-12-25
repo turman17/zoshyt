@@ -406,15 +406,6 @@ class View(Pane):
             near=self._near,
         )
 
-    def _stays_at_end(self) -> bool:
-        """Whether to stay at the end when the same cells get other heights.
-
-        A notebook that fits is at its bottom too, but must not jump there when it grows, unless
-        the user went there.
-        """
-        at_end = self._at_bottom() and self._selected == len(self._ids) - 1
-        return at_end and (self._max_scroll() > 0 or self._went_to_end)
-
     def _refresh(self) -> None:
         """Lay out the same cells with other pictures, keeping the place and the selection."""
         if self._nb is None:

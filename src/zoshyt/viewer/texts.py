@@ -44,7 +44,8 @@ _ENLARGED = 1.5
 # The size of the letters in a formula, as a part of the height of a row.
 _FORMULA_FONT = 0.9
 _MAX_SIZES = 5000
-# An opened text has all its pictures at once; after this many bytes, the rest are left out.
+# An opened text and a cell have all their pictures at once; after this many bytes, the rest are
+# left out.
 MAX_OPENED = 64_000_000
 # How the reasons begin that are not about a mistake in the diagram.
 _LIMITS = ("the diagram is too ", "it takes too long", "too many images", "cannot start the helper")
@@ -610,14 +611,14 @@ class Formulas:
     def _cell(
         self, done: _Cell | None, source: str, frame: Frame, near: bool, held: dict[Key, Found]
     ) -> _Cell:
-        look = Look(self._pictures, self._sizes, near, held, self._held)
+        look = Look(self._pictures, self._sizes, near, held, self._held, MAX_OPENED)
         made_from = source, frame, near
         if done and done.made_from == made_from:
             if all(look.at(key) is found for key, found in done.seen.items()):
                 return done
             look.seen.clear()
         key = source, frame.width
-        if done and done.made_from[0] == source and (not done.text or done.text.key == key):
+        if done and done.made_from[0] == source and done.made_from[1].width == frame.width:
             text = done.text
         else:
             text = _formatted(key, source)

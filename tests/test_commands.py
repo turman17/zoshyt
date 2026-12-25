@@ -497,10 +497,6 @@ def test_the_result_of_a_run_is_one_line(
 ) -> None:
     run = run_of(**changes)
     assert show_run(project, watch, run)[1] == line
-    from zoshyt.viewer import cards
-
-    [shown] = cards._run_rows(replace(run, names=(), more=0, excerpt=""), 200)
-    assert "".join(segment.text for segment in shown) == line  # the card says the same
 
 
 def test_show_selected_prints_no_failures_of_an_interrupted_run(

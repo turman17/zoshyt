@@ -8,6 +8,7 @@ they are what a failed test printed. A report that has no end, or does not add u
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass
+from itertools import islice
 
 NAMES = 10
 LINES = 60
@@ -56,6 +57,18 @@ _EVENT = re.compile(
 )
 _NUMBER = re.compile(r"(\d{1,9}) ([a-z]+)(?=[,;| ]|$)")
 _JS_FILE = re.compile(r" ?(?:PASS|FAIL) {1,2}(?:\./)?(\S.*\.[cm]?[jt]sx?)(?: \(.*\))?$")
+# The end of a failure of `pytest --tb=line`, which has no title: `a.py:15: AssertionError: …`
+_ONE_LINE = re.compile(r"(?!E  )\S.*?:\d+: ")
+_SECTION = re.compile(r"=+ (?:ERRORS|FAILURES) =+$")
+_COLOUR = re.compile(r"\x1b\[([0-9;]{0,64})m")
+_ERASE = "\x1b[2K"
+# What each code that ends a style ends; the colours of text and background go by 39 and 49.
+_ENDS = {22: (1, 2), 23: (3,), 24: (4, 21), 25: (5,), 26: (6,), 27: (7,), 28: (8,), 29: (9,)} | {
+    39: (39,),
+    49: (49,),
+    54: (51, 52),
+    55: (53,),
+}
 _SUBTEST = re.compile(r"SUBFAILED(?:\[.*?\])? (?:\(.*?\) )?")
 
 
@@ -70,10 +83,8 @@ class Result:
 
 def read(output: bytes, code: int) -> Result:
     """Return what the output says about the tests of a command that ended with this exit code."""
-    raw = [
-        line.rstrip("\r").rpartition("\r")[2]
-        for line in output.decode("utf-8", "replace").split("\n")
-    ]
+    whole = output.decode("utf-8", "replace").split("\n")
+    raw = [line.rstrip("\r").rpartition("\r")[2] for line in whole]
     report = _Report([_CODES.sub("", line[:_LOOKED_AT]) for line in raw])
     passed, failed = report.counts()
     if code == 0:
@@ -81,13 +92,62 @@ def read(output: bytes, code: int) -> Result:
         return Result(None, None, (), 0, "") if failed else Result(passed, failed, (), 0, "")
     names = list(dict.fromkeys(report.names))
     chosen = report.first_failure() or _last(report.lines)
+    excerpt = ["⋯" if i is None else raw[i] for i in chosen]
+    if chosen and (start := chosen[0]) is not None:
+        colours = _Colours()
+        for line in whole[:start]:
+            colours.read(line)
+        if _ERASE not in raw[start]:
+            colours.read(whole[start].rstrip("\r").removesuffix(raw[start]))
+        excerpt[0] = str(colours) + excerpt[0]
     return Result(
         passed,
         failed or None,
         tuple(name if len(name) <= _NAME else name[: _NAME - 1] + "…" for name in names[:NAMES]),
         max(0, len(names) - NAMES),
-        _fit(["⋯" if i is None else raw[i] for i in chosen]),
+        _fit(excerpt),
     )
+
+
+class _Colours:
+    """The colours and styles that are active after some output, as the codes that set them."""
+
+    def __init__(self) -> None:
+        self.active: dict[int, str] = {}
+
+    def read(self, line: str) -> None:
+        if "\x1b" not in line:
+            return
+        for found in _COLOUR.finditer(line.rpartition(_ERASE)[2]):  # the pane drops the rest too
+            codes = iter([min(255, int(code or 0)) for code in found[1].split(";")])
+            for code in codes:
+                self._apply(code, codes)
+
+    def _apply(self, code: int, more: Iterator[int]) -> None:
+        if code == 0:
+            self.active.clear()
+        elif code in _ENDS:
+            for ended in _ENDS[code]:
+                self.active.pop(ended, None)
+        elif code in (38, 48):
+            kind = next(more, 0)
+            count = {5: 1, 2: 3}.get(kind, 0)
+            values = list(islice(more, count))
+            if values and len(values) == count:
+                self._set(code + 1, ";".join(map(str, [code, kind, *values])))
+        elif 30 <= code <= 37 or 90 <= code <= 97:
+            self._set(39, str(code))
+        elif 40 <= code <= 47 or 100 <= code <= 107:
+            self._set(49, str(code))
+        elif 1 <= code <= 9 or code == 21 or 51 <= code <= 53:
+            self._set(code, str(code))
+
+    def _set(self, what: int, code: str) -> None:
+        self.active.pop(what, None)
+        self.active[what] = f"\x1b[{code}m"
+
+    def __str__(self) -> str:
+        return "".join(self.active.values())
 
 
 class _Report:
@@ -104,6 +164,8 @@ class _Report:
         self.listed: int | None = None  # names in the summary; None before it
         self.pending: tuple[int, int] | None = None  # an end that a failed test may have printed
         self.after_pending = False  # and lines of another tool came after it
+        self.failures_at = 0  # the first section of the report
+        self.believed = False  # an end without a list of names was taken as real
         self.doubtful = False  # the last end may have been part of a message
         self.running = 0  # cargo
         self.names_at = 0
@@ -138,6 +200,10 @@ class _Report:
             else:
                 return
         tool, _, what = kind.partition("_")
+        if self.pending and tool != "pytest" and self._is_real_end(i):
+            self._add(*self.pending)
+            self.open, self.sections, self.pending = "", set(), None
+            self.after_pending, self.believed = False, True
         if self.open and tool != self.open:
             self.after_pending = self.after_pending or what != "trouble"
             return
@@ -160,7 +226,22 @@ class _Report:
         """A line of a script that shows only the end of a report: `✓ name: 44 passed in 2.50s`."""
         self._add(*_pytest_numbers(line.partition(": ")[2]))
 
+    def _is_real_end(self, end: int) -> bool:
+        """Tell if the end that waits has as many failures as the report showed before it."""
+        if not (self.sure and self.pending) or self.after_pending:
+            return False
+        shown = one_line = 0
+        for i in range(self.failures_at, end):
+            line = self.lines[i]
+            if _SECTION.match(line):
+                one_line = not _is_title(self.lines[i + 1])
+            elif _ONE_LINE.match(line) if one_line else _is_title(line):
+                shown += 1
+        return shown == self.pending[1]
+
     def _pytest(self, what: str, i: int, line: str) -> None:
+        if self.believed and what != "name" and (what != "progress" or "%" in line):
+            self.sure = False  # another run, or the rest of a report that printed that end
         if what == "progress":
             self.doubtful = False
             if self.pending and "%" in line:
@@ -182,12 +263,13 @@ class _Report:
             if self.open and (what == "start" or title in self.sections or self.pending):
                 self.sure = False  # a report in a report, or one that was killed
             if self.listed is not None or not self.open:
-                self.sections, self.listed = set(), None
+                self.sections, self.listed, self.failures_at = set(), None, i
             self.open, self.pending, self.doubtful = "pytest", None, False
             if what == "section":
                 self.sections.add(title)
-                if i + 1 < len(self.lines) and _is_title(self.lines[i + 1]):
-                    self._failure("pytest", i + 1)
+                if i + 1 < len(self.lines):
+                    is_title = _is_title(self.lines[i + 1])
+                    self._failure("pytest" if is_title else "pytest_lines", i + 1)
 
     def _pytest_end(self, numbers: tuple[int, int]) -> None:
         if self.listed is None and self.sections:
@@ -337,6 +419,8 @@ class _Report:
         while end < len(self.lines) and not self._ends(tool, self.lines[end]):
             end += 1
         found = self._trim(list(range(start, end)))
+        if tool == "pytest_lines":  # all failures, as each has only a few lines
+            return [*found] if len(found) <= LINES else [*found[: LINES - 1], None]
         if tool == "pytest" and len(found) > LINES:
             # What the test printed is worth less than the error above it.
             for n, i in enumerate(found):
@@ -348,6 +432,11 @@ class _Report:
     def _ends(self, tool: str, line: str) -> bool:
         if tool == "pytest":
             return _is_title(line) or (line.startswith("=") and line.endswith("="))
+        if tool == "pytest_lines":
+            event = _EVENT.match(line)
+            return bool(
+                event and event.lastgroup in ("pytest_end", "pytest_section", "pytest_names")
+            )
         if tool == "cargo":
             return line == "failures:" or (line.startswith("---- ") and line.endswith(" ----"))
         if tool == "trouble":
@@ -445,9 +534,12 @@ def _fit(lines: list[str]) -> str:
 
 
 def _shorter(lines: list[str], width: int) -> Iterator[str]:
+    colours = _Colours()
     for line in lines:
+        colours.read(line)
         if len(line) > width:
-            # Not in the middle of a colour code, and without its colour for the next lines.
-            line = re.sub(r"\x1b[^A-Za-z]*$", "", line[: width - 5]) + "…"
-            line += "\x1b[0m" if "\x1b" in line else ""
+            # The next lines have the colours that they would have after the whole line.
+            end = f"…\x1b[0m{colours}" if "\x1b" in line else "…"
+            # Not in the middle of a colour code.
+            line = re.sub(r"\x1b[^A-Za-z]*$", "", line[: width - len(end)]) + end
         yield line

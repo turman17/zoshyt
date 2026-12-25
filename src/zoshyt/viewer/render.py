@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, NamedTuple
 from markdown_it.token import Token
 from nbformat import NotebookNode
 from rich.ansi import AnsiDecoder
-from rich.cells import cell_len, set_cell_size
+from rich.cells import cell_len, set_cell_size, split_graphemes
 from rich.color import ColorSystem
 from rich.console import Console, ConsoleOptions, RenderResult
 from rich.markdown import CodeBlock, Heading, Markdown, MarkdownElement
@@ -439,17 +439,68 @@ def _restyle(style: Style, code: str) -> Style:
 
 def _overwrite(line: str, decoder: AnsiDecoder) -> Text:
     """Decode one line; text after a carriage return replaces what was there."""
-    shown = Text()
+    # What can be seen of each part, from where in it; the last one is the leftmost.
+    seen: list[tuple[Text, int]] = []
     for part in _ERASE_LINE.sub("", line).split("\r"):
         erased = _ERASE_TO_END.search(part)
         part = _CONTROLS_BUT_SGR.sub(lambda found: found[1] or "", part)
         new = decoder.decode_line(_SURROGATE.sub("\ufffd", part))
         new.expand_tabs(_TAB)
-        if not erased:
-            covered = len(set_cell_size(shown.plain, cell_len(new.plain)))
-            new.append_text(shown[covered:])
-        shown = new
+        if erased:
+            seen.clear()
+        else:
+            _cover(seen, cell_len(new.plain))
+        if new:
+            seen.append((new, 0))
+    shown = Text()
+    for text, start in reversed(seen):
+        shown.append_text(text[start:] if start else text)
     return shown
+
+
+def _cover(seen: list[tuple[Text, int]], width: int) -> None:
+    """Remove what new text of this width covers, without a look at the rest of the line."""
+    if not width:
+        return
+    size = width + 1
+    while True:
+        # Enough of the line to be wider: characters without a width can make that longer.
+        start, missing = "", size
+        for text, first in reversed(seen):
+            start += text.plain[first : first + missing]
+            missing = size - len(start)
+            if not missing:
+                break
+        covered = _covered(start, width)
+        if missing or covered is not None:
+            break
+        size *= 2
+    if covered is None:
+        seen.clear()
+        return
+    while seen and covered > 0:
+        text, first = seen.pop()
+        left = len(text) - first
+        if left > covered:
+            seen.append((text, first + covered))
+        covered -= left
+
+
+def _covered(text: str, width: int) -> int | None:
+    """Count the characters below new text of this width; None if it covers all of them.
+
+    Not with `set_cell_size`: it fails on some texts that begin with a joiner.
+    """
+    if text.isascii():  # as wide as it is long: control codes are gone
+        return width if len(text) > width else None
+    left = 0
+    for start, _, size in split_graphemes(text)[0]:
+        if left == width:
+            return start
+        if left + size > width:  # half of a wide character
+            return start + 1
+        left += size
+    return None
 
 
 def wrap(text: Text, width: int) -> list[Row]:

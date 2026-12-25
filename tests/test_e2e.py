@@ -1,0 +1,238 @@
+"""The whole program: the installed `zoshyt` commands and viewer together on a real kernel."""
+
+import signal
+import subprocess
+import sys
+import time
+from collections.abc import Callable, Iterator
+from pathlib import Path
+
+import pytest
+from test_app import Pane
+
+from zoshyt import kernel, selection, store
+
+ZOSHYT = str(Path(sys.executable).with_name("zoshyt"))
+# The pane's own process only checks the terminal; the viewer is the installed program.
+OPEN = f"import subprocess\napp.open = lambda path: subprocess.call([{ZOSHYT!r}, 'open', path])"
+SLEEP = "import time\nprint('be' + 'gun', flush=True)\ntime.sleep(60)"
+
+
+@pytest.fixture
+def path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    monkeypatch.setenv("JUPYTER_RUNTIME_DIR", str(tmp_path / "runtime"))
+    notebook = tmp_path / "nb.ipynb"
+    yield notebook
+    kernel.stop(notebook)
+
+
+@pytest.fixture
+def start() -> Iterator[Callable[..., Pane]]:
+    panes: list[Pane] = []
+
+    def start(path: Path, setup: str = OPEN) -> Pane:
+        panes.append(Pane(path, setup))
+        panes[-1].size(100, 30)
+        panes[-1].wait_for(b"q quit")
+        return panes[-1]
+
+    yield start
+    for pane in panes:
+        pane.close()
+
+
+def zoshyt(*args: str | Path, stdin: str = "") -> tuple[int, str, str]:
+    argv = [ZOSHYT, *map(str, args)]
+    done = subprocess.run(argv, input=stdin, capture_output=True, text=True, timeout=60)
+    return done.returncode, done.stdout, done.stderr
+
+
+def slow_launch(launched: Path) -> str:
+    """Setup for a pane that creates this file when a kernel is launched, then takes a while."""
+    # The process id is recorded right after this first look at the new process.
+    return f"""
+import pathlib, time
+from zoshyt import kernel
+look = kernel._process
+def slow(pid):
+    pathlib.Path({str(launched)!r}).touch()
+    time.sleep(0.5)
+    return look(pid)
+kernel._process = slow
+"""
+
+
+def wait_for_file(file: Path) -> None:
+    deadline = time.monotonic() + 20
+    while not file.exists():
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+
+
+def assert_clean_exit(pane: Pane, code: int) -> None:
+    assert pane.wait_exit() == code
+    pane.assert_restored()
+    after = pane.output[pane.output.rindex(b"\x1b[?1049l") + len(b"\x1b[?1049l") :]
+    assert after.split() == b"settings restored: True".split()  # so no traceback either
+
+
+def test_the_agent_and_the_viewer_share_a_notebook(path: Path, start: Callable[..., Pane]) -> None:
+    pane = start(path)
+    pane.wait_for(b"waiting for the file")
+    pane.output = b""
+    assert zoshyt("add", path, "--run", stdin="x = 20\nprint(x * 2 + 1)") == (0, "1\n41\n", "")
+    pane.wait_for(b"41")
+    pane.output = b""
+    zoshyt("add", path, stdin="print('seen', x + 3)")
+    pane.wait_for(b"cell 2/2")
+    pane.send(b"r")
+    pane.wait_for(b"seen 23")
+    pane.wait_for(b"cell 2 done")
+    pane.output = b""
+    zoshyt("add", path, stdin="y = x\n1 / 0")
+    pane.wait_for(b"cell 3/3")
+    pane.send(b"r")
+    pane.wait_for(b"cell 3 failed: ZeroDivisionError: division by zero")
+    assert zoshyt("add", path, "--run", stdin="y + 1") == (0, "4\n21\n", "")
+    pane.send(b"q")
+    assert_clean_exit(pane, 0)
+
+
+def test_the_agent_can_show_the_cell_selected_in_the_pane(
+    path: Path, start: Callable[..., Pane]
+) -> None:
+    for source in ("one", "two", "three"):
+        store.add_cell(path, source)
+    pane = start(path, "")  # the viewer in the pane's own process, to kill just that
+    assert zoshyt("show", path, "--selected") == zoshyt("show", path, "1")
+    second = store.load(path).cells[1].id
+    sent = time.monotonic()
+    pane.send(b"j")
+    while selection.read(path) != second:
+        assert time.monotonic() - sent < 1
+        time.sleep(0.01)
+    shown = zoshyt("show", path, "--selected")
+    assert shown == zoshyt("show", path, "2")
+    assert shown[0] == 0 and "two" in shown[1]
+    pane.process.kill()  # kill -9
+    pane.wait_exit()
+    code, out, error = zoshyt("show", path, "--selected")
+    assert (code, out) == (1, "")
+    assert "not open in a pane" in error
+
+
+def test_the_view_does_not_freeze_during_a_run(path: Path, start: Callable[..., Pane]) -> None:
+    store.add_cell(path, SLEEP)
+    store.add_cell(path, "2")
+    pane = start(path)
+    pane.send(b"r")
+    pane.wait_for(b"running cell 1")
+    slowest = 0.0
+    # Covers loading the kernel client and starting the kernel, up to the first output.
+    while b"begun" not in pane.log:
+        for key, shown in ((b"j", b"cell 2/2"), (b"k", b"cell 1/2")):
+            sent = time.monotonic()
+            pane.send(key)
+            pane.wait_for(shown)
+            slowest = max(slowest, time.monotonic() - sent)
+    assert slowest < 1
+    pane.send(b"i")
+    pane.wait_for(b"cell 1 was interrupted")
+
+
+@pytest.mark.parametrize("launch_first", [False, True])
+def test_i_while_the_kernel_starts_cancels_the_run(
+    path: Path, start: Callable[..., Pane], launch_first: bool
+) -> None:
+    ran = path.with_name("ran")
+    store.add_cell(path, f"open({str(ran)!r}, 'w').close()")
+    store.add_cell(path, "'next'")
+    launched = path.with_name("launched")
+    pane = start(path, slow_launch(launched))
+    pane.send(b"r")
+    if launch_first:
+        wait_for_file(launched)
+    pane.send(b"i")
+    pane.wait_for(b"cell 1 was cancelled")
+    pane.send(b"jr")
+    pane.wait_for(b"cell 2 done")
+    assert not ran.exists()
+    pane.send(b"q")
+    assert_clean_exit(pane, 0)
+
+
+def test_i_interrupts_a_cell_that_a_background_job_started(
+    path: Path, start: Callable[..., Pane]
+) -> None:
+    pane = start(path)
+    # Without job control, a shell lets its background jobs ignore SIGINT, and they pass that on
+    # to the kernel. Agents often start commands this way.
+    script = '"$@" <"$0" & wait $!'
+    source = path.with_name("source.py")
+    source.write_text(SLEEP)
+    argv = ["sh", "-c", script, str(source), ZOSHYT, "add", str(path), "--run"]
+    job = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    pane.wait_for(b"begun")
+    pane.send(b"i")
+    pane.wait_for(b"interrupt sent")
+    out, err = job.communicate(timeout=20)
+    assert job.returncode == 130
+    assert "KeyboardInterrupt" in out
+    assert err == "zoshyt: cell 1 was interrupted\n"
+    # The kernel is still there, and so are its variables.
+    assert zoshyt("add", path, "--run", stdin="time.__name__") == (0, "2\n'time'\n", "")
+
+
+@pytest.mark.parametrize(
+    ("stop", "code"),
+    [
+        (lambda pane: pane.send(b"q"), 0),
+        (lambda pane: pane.send(b"\x03"), 130),
+        (lambda pane: pane.process.send_signal(signal.SIGTERM), 143),
+    ],
+    ids=["q", "ctrl-c", "term"],
+)
+def test_quitting_during_a_run_leaves_the_kernel(
+    path: Path, start: Callable[..., Pane], stop: Callable[[Pane], None], code: int
+) -> None:
+    source = "import time\nprint('be' + 'gun', flush=True)\ntime.sleep(2)\nprint('late')\nkept = 5"
+    store.add_cell(path, source)
+    store.add_cell(path, "never = 1")
+    pane = start(path, "")  # signals must reach the viewer itself
+    pane.send(b"rjr")
+    pane.wait_for(b"running cell 1, 1 waiting")
+    pane.wait_for(b"begun")
+    quitting = time.monotonic()
+    stop(pane)
+    assert_clean_exit(pane, code)
+    assert time.monotonic() - quitting < 1.5
+    # The cell runs on, the waiting one never starts, and the late output is not saved.
+    assert zoshyt("add", path, "--run", stdin="kept, 'never' in dir()")[1] == "3\n(5, False)\n"
+    assert store.load(path).cells[0].outputs[0].text == "begun\n"
+    assert not list(path.parent.glob(".*.tmp"))
+
+
+@pytest.mark.parametrize("delay", [0, 0.1, 0.2, 0.3, 0.5, 0.8])
+def test_quitting_while_the_kernel_starts(
+    path: Path, start: Callable[..., Pane], delay: float
+) -> None:
+    store.add_cell(path, "1 + 1")
+    pane = start(path)
+    pane.send(b"r")
+    time.sleep(delay)
+    pane.send(b"q")
+    assert_clean_exit(pane, 0)
+    assert zoshyt("run", path, "1") == (0, "2\n", "")
+
+
+def test_quitting_never_loses_a_kernel_that_was_just_launched(
+    path: Path, start: Callable[..., Pane]
+) -> None:
+    store.add_cell(path, "1 + 1")
+    launched = path.with_name("launched")
+    pane = start(path, slow_launch(launched))
+    pane.send(b"r")
+    wait_for_file(launched)
+    pane.send(b"q")
+    assert_clean_exit(pane, 0)
+    assert kernel.stop(path)

@@ -1,19 +1,18 @@
 # Agents and models
-<!-- Written by /kickoff, read by the pipeline. Defaults below until kickoff runs. -->
-kickoff: pending
+kickoff: done
 mode: balanced          # quality | balanced | lean
-autonomy: ask           # ask | commit | pr
+autonomy: commit         # ask | commit | pr
 max_parallel: 3
 herdr: yes              # yes | no
 
 | Tier | Provider · model · effort | Plan |
 |---|---|---|
-| top | claude · opus · medium (high for plan/review) | ? |
-| mid | claude · sonnet · low | ? |
-| cheap | claude · haiku | ? |
-| cross-review | codex · (default model) · high | ? |
+| top | claude · opus · medium (high for plan/review) | subscription |
+| mid | claude · sonnet · low | subscription |
+| cheap | claude · haiku | subscription |
+| cross-review | codex · gpt-6.2-sol · high | subscription |
 
 ## Project
-stack: ?
-deploy: ?
-external APIs: ?
+stack: Python, uv, Jupyter kernel and notebook libraries
+deploy: none yet (local install)
+external APIs: none

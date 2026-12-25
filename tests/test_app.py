@@ -1,0 +1,1866 @@
+import base64
+import fcntl
+import os
+import queue
+import select
+import signal
+import struct
+import subprocess
+import sys
+import termios
+import threading
+import time
+import zlib
+from collections.abc import Callable, Iterator
+from pathlib import Path
+
+import nbformat
+import pytest
+from nbformat import NotebookNode
+from nbformat.v4 import new_code_cell, new_markdown_cell, new_notebook, new_output
+from rich.cells import cell_len
+
+from zoshyt import kernel, selection, store
+from zoshyt.store import NotebookError
+from zoshyt.viewer import app
+from zoshyt.viewer.app import Click, Keys, View, draw
+from zoshyt.viewer.kitty import Images
+from zoshyt.viewer.layout import CellSize
+
+CELL = CellSize(10, 20)
+
+
+def _png(width: int = 400, height: int = 200) -> bytes:
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return (
+            struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+        )
+
+    header = struct.pack(">IIBBBBB", width, height, 8, 0, 0, 0, 0)
+    pixels = zlib.compress(b"\0" * (width + 1) * height)
+    return (
+        b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", pixels) + chunk(b"IEND", b"")
+    )
+
+
+def _code(name: str, lines: int = 3) -> NotebookNode:
+    cell = new_code_cell("\n".join(f"{name}_{i}" for i in range(lines)))
+    cell.id = name
+    return cell
+
+
+def _plot(name: str, *pngs: bytes) -> NotebookNode:
+    cell = _code(name, 1)
+    cell.outputs = [
+        new_output("display_data", {"image/png": base64.b64encode(p).decode()}) for p in pngs
+    ]
+    return cell
+
+
+def _printed(name: str, *texts: str) -> NotebookNode:
+    """A cell whose outputs are texts, each one apart from the others."""
+    cell = _code(name, 1)
+    cell.outputs = [new_output("display_data", {"text/plain": text}) for text in texts]
+    return cell
+
+
+def _numbered(count: int, name: str = "line") -> str:
+    return "\n".join(f"{name} {i}" for i in range(count))
+
+
+def _table(name: str, rows: int, *, head: int = 1, text: str = "n") -> NotebookNode:
+    """A cell with a table of two columns; `head` is how many rows its head has."""
+    top = "".join(f"<tr><th>head{i}</th><th>value</th></tr>" for i in range(head))
+    body = "".join(f"<tr><td>{text}{i}</td><td>{i}</td></tr>" for i in range(rows))
+    cell = _code(name, 1)
+    html = f"<table><thead>{top}</thead><tbody>{body}</tbody></table>"
+    cell.outputs = [new_output("display_data", {"text/html": html, "text/plain": "x"})]
+    return cell
+
+
+def _save(path: Path, *cells: NotebookNode) -> None:
+    """Replace the file as zoshyt does, so that its inode changes."""
+    temp = path.with_suffix(".tmp")
+    nbformat.write(new_notebook(cells=list(cells)), temp)
+    temp.replace(path)
+
+
+def _open(path: Path, columns: int = 60, lines: int = 11, cell: CellSize | None = CELL) -> View:
+    view = View(path)
+    view.resize(columns, lines, cell)
+    view.poll()
+    return view
+
+
+def _text(view: View) -> list[str]:
+    """The pane without colours; the last line is the status line."""
+    lines = view.lines()
+    return [
+        "".join(part.partition("m")[2] if i else part for i, part in enumerate(line.split("\x1b[")))
+        for line in lines
+    ]
+
+
+def _press(view: View, *keys: str) -> None:
+    for key in keys:
+        view.press(key)
+
+
+@pytest.fixture
+def path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setenv("JUPYTER_RUNTIME_DIR", str(tmp_path / "runtime"))
+    return tmp_path / "demo.ipynb"
+
+
+@pytest.fixture
+def ten(path: Path) -> Path:
+    """Ten cells of 3 rows, each followed by a blank row: 39 rows."""
+    _save(path, *(_code(f"c{i}") for i in range(10)))
+    return path
+
+
+# Keys
+
+
+@pytest.mark.parametrize(
+    ("data", "key"),
+    [
+        (b"\x1b[A", "up"),
+        (b"\x1bOB", "down"),
+        (b"\x1b[C", "right"),
+        (b"\x1bOD", "left"),
+        (b"\x1b[5~", "pageup"),
+        (b"\x1b[6~", "pagedown"),
+        (b"\r", "enter"),
+        (b"\n", "enter"),
+        (b"j", "j"),
+    ],
+)
+def test_keys_are_read_even_one_byte_at_a_time(data: bytes, key: str) -> None:
+    keys = Keys()
+    assert keys.feed(data) == [key]
+    assert [k for i in range(len(data)) for k in keys.feed(data[i : i + 1])] == [key]
+    assert not keys.pending
+
+
+def test_several_keys_in_one_read() -> None:
+    assert Keys().feed(b"j\x1b[Bk\x1b[") == ["j", "down", "k"]
+
+
+def test_a_lone_escape_is_a_key_only_after_a_pause() -> None:
+    keys = Keys()
+    assert keys.feed(b"\x1b") == []
+    assert keys.pending
+    assert keys.flush() == ["esc"]
+    assert not keys.pending
+
+
+def test_a_late_terminal_reply_is_not_read_as_keys() -> None:
+    keys = Keys()
+    assert keys.feed(b"\x1b_Gi=31;O") == []
+    assert keys.feed(b"K\x1b") == []
+    assert keys.feed(b"\\\x1b[6;20;10tj") == ["j"]
+
+
+_COLOUR = b"\x1b]11;rgb:1c1c/1c1c/1c1c"
+
+
+@pytest.mark.parametrize("end", [b"\x07", b"\x1b\\"])
+@pytest.mark.parametrize("at", range(1, len(_COLOUR) + 1))
+def test_a_reply_split_by_a_pause_is_never_read_as_keys(at: int, end: bytes) -> None:
+    keys = Keys()
+    reply = _COLOUR + end
+    events = keys.feed(reply[:at]) + keys.flush()
+    events += keys.feed(reply[at : at + 3]) + keys.flush()  # and by a second one
+    events += keys.feed(reply[at + 3 :]) + keys.flush()
+    # After the first byte alone, nothing tells it from the Esc key.
+    assert events == (["esc"] if at == 1 else [])
+    assert keys.feed(b"j") == ["j"]
+
+
+@pytest.mark.parametrize("start", [b"\x1bP1+r", b"\x1b_Gi=31;", b"\x1bXr", b"\x1b^r"])
+def test_every_kind_of_string_is_skipped_across_pauses(start: bytes) -> None:
+    keys = Keys()
+    assert keys.feed(start) + keys.flush() == []
+    assert keys.feed(b"rrc") + keys.flush() == []
+    assert keys.feed(b"r\x1b") == []
+    assert keys.feed(b"\\j") == ["j"]
+
+
+def test_a_reply_without_an_end_gives_the_keyboard_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 100.0
+    monkeypatch.setattr(app.time, "monotonic", lambda: now)
+    keys = Keys()
+    assert keys.feed(_COLOUR) + keys.feed(b"r") == []
+    now += app._STRING_SECONDS + 0.1
+    assert keys.feed(b"j") == ["j"]
+    assert keys.feed(_COLOUR + b"r" * app._STRING_BYTES) == []  # dropped, not read as keys
+    assert keys.feed(b"j") == ["j"]
+    assert keys.feed(_COLOUR) + keys.feed(b"\x1b") + keys.flush() == []  # Esc gives up too
+    assert keys.feed(b"j") == ["j"]
+    assert keys.feed(_COLOUR) + keys.feed(b"\x1b[Aj") == ["up", "j"]
+
+
+@pytest.mark.parametrize("key", [b"]", b"P", b"X", b"^", b"_"])
+def test_alt_with_a_key_that_starts_a_string_does_not_hold_up_the_next(key: bytes) -> None:
+    keys = Keys()
+    assert keys.feed(b"\x1b" + key) + keys.flush() == []
+    assert keys.feed(b"r") == ["r"]
+
+
+def test_keys_after_escape_and_alt_work() -> None:
+    keys = Keys()
+    assert keys.feed(b"\x1b") + keys.flush() + keys.feed(b"r") == ["esc", "r"]
+    assert keys.feed(b"\x1bj") == ["esc", "j"]
+
+
+def test_unknown_sequences_are_ignored() -> None:
+    assert Keys().feed(b"\x1b[1;5C\x1b[200~\xd0\xb9j") == ["j"]
+
+
+@pytest.mark.parametrize(
+    ("data", "event"),
+    [
+        (b"\x1b[<64;5;7M", "wheelup"),
+        (b"\x1b[<65;5;7M", "wheeldown"),
+        (b"\x1b[<81;5;7M", "wheeldown"),  # with Ctrl
+        (b"\x1b[<66;5;7M", "wheelleft"),
+        (b"\x1b[<67;5;7M", "wheelright"),
+        (b"\x1b[<0;5;7M", Click(row=6, column=4)),
+        (b"\x1b[<0;223;1000M", Click(row=999, column=222)),
+    ],
+)
+def test_mouse_events_are_read_even_one_byte_at_a_time(data: bytes, event: str | Click) -> None:
+    keys = Keys()
+    assert keys.feed(data) == [event]
+    assert [e for i in range(len(data)) for e in keys.feed(data[i : i + 1])] == [event]
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        b"\x1b[<0;5;7m",  # release
+        b"\x1b[<1;5;7M",  # middle button
+        b"\x1b[<2;5;7M",  # right button
+        b"\x1b[<4;5;7M",  # Shift
+        b"\x1b[<8;5;7M",  # Alt
+        b"\x1b[<16;5;7M",  # Ctrl
+        b"\x1b[<32;5;7M",  # motion
+        b"\x1b[<128;5;7M",  # extra button
+        b"\x1b[<0;5M",
+        b"\x1b[<0;" + b"9" * 5000 + b";7M",
+    ],
+)
+def test_other_mouse_events_are_ignored(data: bytes) -> None:
+    assert Keys().feed(data + b"j") == ["j"]
+
+
+# Scrolling and selection
+
+
+def test_opens_at_the_top_with_the_first_cell_selected(ten: Path) -> None:
+    text = _text(_open(ten))
+    assert len(text) == 11
+    assert "c0_0" in text[0]
+    assert "demo.ipynb" in text[-1]
+    assert "cell 1/10" in text[-1]
+    assert "q quit" in text[-1]
+
+
+def test_scrolling_stops_at_both_ends(ten: Path) -> None:
+    view = _open(ten)
+    _press(view, "up")
+    assert view.scroll == 0
+    _press(view, "down", "down")
+    assert view.scroll == 2
+    _press(view, *["pagedown"] * 9)
+    assert view.scroll == 39 - 10
+    assert "c9_2" in _text(view)[-2]
+    _press(view, *["pageup"] * 9)
+    assert view.scroll == 0
+
+
+def test_j_and_k_select_a_cell_and_show_all_of_it(ten: Path) -> None:
+    view = _open(ten)
+    _press(view, "j", "j")
+    assert "cell 3/10" in _text(view)[-1]
+    assert "c2_2" in _text(view)[-2]
+    _press(view, "j", "j", "k", "k", "k")
+    assert "cell 2/10" in _text(view)[-1]
+    assert "c1_0" in _text(view)[0]
+
+
+def test_j_shows_the_start_of_a_cell_taller_than_the_pane(path: Path) -> None:
+    _save(path, _code("a"), _code("tall", 30), _code("b"))
+    view = _open(path)
+    _press(view, "j")
+    assert "tall_0" in _text(view)[0]
+
+
+def test_g_and_shift_g_go_to_the_ends(ten: Path) -> None:
+    view = _open(ten)
+    _press(view, "G")
+    assert "cell 10/10" in _text(view)[-1]
+    assert "c9_2" in _text(view)[-2]
+    _press(view, "g")
+    assert "cell 1/10" in _text(view)[-1]
+    assert "c0_0" in _text(view)[0]
+
+
+def test_the_selection_stays_inside_the_pane_when_scrolling(ten: Path) -> None:
+    view = _open(ten)
+    _press(view, "pagedown", "pagedown")
+    assert "cell 5/10" in _text(view)[-1]
+    _press(view, "G", "pageup", "pageup")
+    assert "cell 6/10" in _text(view)[-1]
+
+
+def test_every_row_of_the_selected_cell_is_marked(ten: Path) -> None:
+    view = _open(ten)
+    _press(view, "j")
+    assert ["▌" in line for line in _text(view)[:-1]] == [False] * 4 + [True] * 3 + [False] * 3
+
+
+def test_the_selected_cell_is_marked_without_a_number_column(ten: Path) -> None:
+    view = _open(ten, columns=10)
+    before = view.lines()
+    _press(view, "j")
+    assert [a != b for a, b in zip(before, view.lines(), strict=True)][:5] == [
+        True,
+        False,
+        False,
+        False,
+        True,
+    ]
+
+
+# Folding
+
+
+def test_enter_folds_and_unfolds_code(ten: Path) -> None:
+    view = _open(ten)
+    _press(view, "enter")
+    assert "3 lines" in _text(view)[0]
+    assert "c1_0" in _text(view)[2]
+    _press(view, "enter")
+    assert "c0_2" in _text(view)[2]
+
+
+def test_folding_a_cell_whose_start_is_above_the_pane_shows_it(path: Path) -> None:
+    _save(path, _code("a"), _code("tall", 40), _code("b", 20))
+    view = _open(path)
+    _press(view, "j", "pagedown", "enter")
+    assert "tall_0" in _text(view)[0]
+    assert "40 lines" in _text(view)[0]
+
+
+def test_markdown_does_not_fold(path: Path) -> None:
+    _save(path, new_markdown_cell("one\n\ntwo"))
+    view = _open(path)
+    before = view.lines()
+    _press(view, "enter")
+    assert view.lines() == before
+
+
+# Hiding all code
+
+
+def test_c_hides_all_code_and_shows_it_again(path: Path) -> None:
+    _save(path, _code("a"), new_markdown_cell("one\n\ntwo"), _printed("b", "out"), _code("d"))
+    view = _open(path, lines=40)
+    before = view.lines()
+    _press(view, "c")
+    text = "\n".join(_text(view))
+    assert text.count("… 3 lines") == 2
+    assert all(part in text for part in ("one", "two", "out"))
+    _press(view, "c")
+    assert view.lines() == before
+
+
+def test_c_folds_or_shows_cells_that_were_toggled_alone_too(ten: Path) -> None:
+    view = _open(ten, lines=60)
+    _press(view, "enter", "c")
+    assert "\n".join(_text(view)).count("3 lines") == 10
+    _press(view, "j", "enter", "c")
+    assert "3 lines" not in "\n".join(_text(view))
+
+
+def test_enter_toggles_one_cell_while_code_is_hidden(ten: Path) -> None:
+    view = _open(ten, lines=60)
+    _press(view, "c", "j", "enter")
+    text = "\n".join(_text(view))
+    assert "c1_2" in text
+    assert text.count("3 lines") == 9
+    _press(view, "enter")
+    assert "\n".join(_text(view)).count("3 lines") == 10
+
+
+def test_a_cell_that_arrives_while_code_is_hidden_is_folded(ten: Path) -> None:
+    view = _open(ten, lines=60)
+    _press(view, "c", "enter")
+    _save(ten, *(_code(f"c{i}") for i in range(10)), _code("new"))
+    view.poll()
+    text = "\n".join(_text(view))
+    assert "new_0 … 3 lines" in text
+    assert "c0_2" in text
+
+
+def test_code_can_be_hidden_before_there_are_cells(path: Path) -> None:
+    view = _open(path)
+    _press(view, "c")
+    _save(path, _code("a"))
+    view.poll()
+    assert "a_0 … 3 lines" in _text(view)[0]
+
+
+def test_the_selected_cell_keeps_its_line_when_code_is_hidden(ten: Path) -> None:
+    view = _open(ten)
+    _press(view, "pagedown", "j", "j")
+    [line] = [i for i, row in enumerate(_text(view)) if "c4_0" in row]
+    _press(view, "c")
+    assert "cell 5/10" in _text(view)[-1]
+    assert "c4_0" in _text(view)[line]
+    _press(view, "c")
+    assert "c4_0" in _text(view)[line]
+
+
+@pytest.mark.parametrize("keys", [["G"], ["g"], ["j"] * 4, ["pagedown", "pagedown", "up"]])
+def test_the_selected_cell_stays_in_view_when_code_is_hidden(ten: Path, keys: list[str]) -> None:
+    view = _open(ten)
+    _press(view, *keys)
+    chosen = _text(view)[-1].split(" · ")[1]
+    for _ in range(3):
+        _press(view, "c")
+        assert _text(view)[-1].split(" · ")[1] == chosen
+        assert any("▌" in row and "_0" in row for row in _text(view)[:-1])
+
+
+def test_a_narrow_pane_shows_the_keys_that_matter_most(ten: Path) -> None:
+    status = _text(_open(ten, columns=47))[-1]
+    assert "z open  c code" in status
+
+
+# Reload
+
+
+def test_follows_new_cells_from_the_bottom(ten: Path) -> None:
+    view = _open(ten)
+    _press(view, "G")
+    _save(ten, *(_code(f"c{i}") for i in range(12)))
+    view.poll()
+    assert "c11_2" in _text(view)[-2]
+    assert "cell 12/12" in _text(view)[-1]
+
+
+def test_follows_when_everything_fits(path: Path) -> None:
+    _save(path, _code("a"))
+    view = _open(path)
+    _save(path, _code("a"), _code("b", 20))
+    view.poll()
+    assert "b_19" in _text(view)[-2]
+
+
+def test_keeps_its_place_when_cells_are_added_below(ten: Path) -> None:
+    view = _open(ten)
+    _press(view, "down", "down")
+    before = _text(view)[:-1]
+    _save(ten, *(_code(f"c{i}") for i in range(12)))
+    view.poll()
+    assert _text(view)[:-1] == before
+    assert "cell 1/12" in _text(view)[-1]
+
+
+@pytest.mark.parametrize("steps", [12, 13, 15])
+def test_keeps_its_place_when_cells_above_change(ten: Path, steps: int) -> None:
+    view = _open(ten)
+    _press(view, *["down"] * steps)
+    before = [line[4:] for line in _text(view)[:-1]]
+    _save(ten, _code("new"), _code("c0", 9), *(_code(f"c{i}") for i in range(2, 10)))
+    view.poll()
+    assert [line[4:] for line in _text(view)[:-1]] == before
+
+
+def test_keeps_its_place_when_the_cell_cut_by_the_top_edge_grows_above(ten: Path) -> None:
+    view = _open(ten)
+    _press(view, *["down"] * 14)
+    assert "c4_0" in _text(view)[2]
+    changed = _code("c3")
+    changed.source = "x\ny\nz\n" + changed.source
+    _save(ten, *(changed if i == 3 else _code(f"c{i}") for i in range(10)))
+    view.poll()
+    assert "c4_0" in _text(view)[2]
+
+
+def test_output_growing_below_does_not_move_the_text_being_read(path: Path) -> None:
+    def cells(lines: int) -> list[NotebookNode]:
+        run = _code("run", 1)
+        text = "".join(f"out {i}\n" for i in range(lines))
+        run.outputs = [new_output("stream", text=text)]
+        return [run, _code("after", 30)]
+
+    _save(path, *cells(10))
+    view = _open(path)
+    _press(view, *["down"] * 5)
+    top = _text(view)[0]
+    _save(path, *cells(20))
+    view.poll()
+    assert _text(view)[0] == top
+
+
+def test_the_selection_follows_its_cell(ten: Path) -> None:
+    view = _open(ten)
+    _press(view, "j")
+    _save(ten, _code("new"), *(_code(f"c{i}") for i in range(10)))
+    view.poll()
+    assert "cell 3/11" in _text(view)[-1]
+
+
+def test_all_cells_can_disappear(ten: Path) -> None:
+    view = _open(ten)
+    _press(view, "G", "enter")
+    _save(ten)
+    view.poll()
+    assert "cell 0/0" in _text(view)[-1]
+    _press(view, "j", "k", "g", "G", "enter", "z", "up", "down", "pageup", "pagedown")
+    assert len(view.lines()) == 11
+
+
+def test_a_broken_file_keeps_the_last_view_and_recovers(ten: Path) -> None:
+    view = _open(ten)
+    good = ten.read_bytes()
+    before = _text(view)
+    ten.write_bytes(good[: len(good) // 2])
+    view.poll()
+    assert _text(view)[:-1] == before[:-1]
+    assert "not valid JSON" in _text(view)[-1]
+    ten.unlink()
+    view.poll()
+    assert _text(view)[:-1] == before[:-1]
+    assert "missing" in _text(view)[-1]
+    ten.write_bytes(good)
+    view.poll()
+    assert _text(view) == before
+
+
+def test_waits_for_a_file_that_does_not_exist_yet(path: Path) -> None:
+    view = _open(path)
+    assert "waiting" in _text(view)[-1]
+    _save(path, _code("a", 30))
+    view.poll()
+    assert "waiting" not in _text(view)[-1]
+    assert "a_29" in _text(view)[-2]
+
+
+def test_only_real_changes_ask_for_a_new_frame(ten: Path) -> None:
+    view = _open(ten)
+    view.changed = False
+    view.poll()
+    _press(view, "up", "k", "x")
+    assert not view.changed
+    _press(view, "j")
+    assert view.changed
+    view.changed = False
+    _save(ten, _code("a"))
+    view.poll()
+    assert view.changed
+    ten.write_text("{")
+    view.poll()
+    view.changed = False
+    view.poll()
+    assert not view.changed
+
+
+# Resize, status line
+
+
+def test_resize_keeps_the_top_cell(ten: Path) -> None:
+    view = _open(ten)
+    _press(view, *["down"] * 12)
+    view.resize(30, 8, CELL)
+    text = _text(view)
+    assert len(text) == 8
+    assert "c3_0" in text[0]
+
+
+def test_resize_stays_at_the_bottom(ten: Path) -> None:
+    view = _open(ten)
+    _press(view, "G")
+    view.resize(60, 6, CELL)
+    assert "c9_2" in _text(view)[-2]
+
+
+@pytest.mark.parametrize("columns", [1, 5, 13, 200])
+@pytest.mark.parametrize("lines", [1, 2, 40])
+def test_any_pane_size(ten: Path, columns: int, lines: int) -> None:
+    view = _open(ten, columns, lines)
+    _press(view, "j", "G", "k", "enter", "z", "pageup", "g")
+    assert len(view.lines()) == lines
+    assert len(_text(view)[-1]) == columns
+
+
+def test_the_file_name_cannot_control_the_terminal(tmp_path: Path) -> None:
+    path = tmp_path / "a\x1b]0;x\x07\u202e\n.ipynb"
+    _save(path, _code("a"))
+    status = _open(path).lines()[-1]
+    assert not any(code in status for code in ("\x1b]", "\x07", "\u202e", "\n"))
+    assert ".ipynb" in status
+
+
+def test_a_long_file_name_leaves_room_for_the_cell_number(tmp_path: Path) -> None:
+    path = tmp_path / ("n" * 100 + ".ipynb")
+    _save(path, _code("a"))
+    assert "cell 1/1" in _text(_open(path, columns=40))[-1]
+
+
+# Plots
+
+
+def test_plots_scroll_with_the_text(path: Path) -> None:
+    _save(path, _plot("p", _png()), _code("b", 30))
+    view = _open(path)
+    [(png, column, part)] = view.plots()
+    assert (png, column, part.row) == (_png(), 4, 2)
+    _press(view, "down", "down", "down")
+    [(_, _, part)] = view.plots()
+    assert part.row == 0
+    assert part.y > 0
+    _press(view, "G")
+    assert view.plots() == []
+
+
+def test_zoom_fills_the_pane_and_closes(path: Path) -> None:
+    _save(path, _plot("p", _png()))
+    view = _open(path)
+    small = view.plots()[0][2]
+    _press(view, "z")
+    [(_, _, part)] = view.plots()
+    assert part.rows > small.rows
+    assert part.row + part.rows <= 10
+    assert not any(line.strip() for line in _text(view)[:-1])
+    _press(view, "z")
+    assert view.plots()[0][2] == small
+
+
+def test_zoom_takes_the_first_plot_in_view(path: Path) -> None:
+    first, second = _png(400, 200), _png(400, 210)
+    _save(path, _plot("p", first, second, first))
+    view = _open(path)
+    _press(view, "G", "z")
+    assert [png for png, _, _ in view.plots()] == [second]
+
+
+def test_zoom_stays_on_its_plot_when_others_come_and_go(path: Path) -> None:
+    red, green, blue = _png(400, 200), _png(400, 210), _png(400, 220)
+    _save(path, _plot("p", red, green, blue))
+    view = _open(path, lines=61)
+    [_, (_, column, part), _] = view.plots()
+    view.click(part.row, column)
+    for pngs in ([green, blue], [blue, red, red, green]):
+        _save(path, _plot("p", *pngs))
+        view.poll()
+        assert [png for png, _, _ in view.plots()] == [green]
+    _save(path, _plot("p", red, blue))  # which of them took its place is not clear
+    view.poll()
+    assert [png for png, _, _ in view.plots()] == [red, blue]
+
+
+def test_zoom_shows_the_new_plot_after_a_reload(path: Path) -> None:
+    _save(path, _plot("p", _png()))
+    view = _open(path)
+    _press(view, "z")
+    _save(path, _plot("p", _png(300, 200)))
+    view.poll()
+    assert [png for png, _, _ in view.plots()] == [_png(300, 200)]
+    _save(path, _code("p"))
+    view.poll()
+    assert "p_0" in _text(view)[0]
+
+
+@pytest.mark.parametrize("cell", [CELL, None])
+def test_zoom_without_a_plot_says_so(ten: Path, cell: CellSize | None) -> None:
+    view = _open(ten, cell=cell)
+    _press(view, "z")
+    assert "plot" in _text(view)[-1] or "images" in _text(view)[-1]
+    assert "c0_0" in _text(view)[0]
+    _press(view, "j")
+    assert "no plot" not in _text(view)[-1]
+
+
+def test_a_pane_of_one_row_shows_only_the_status_line(path: Path) -> None:
+    _save(path, _plot("p", _png()))
+    view = _open(path, lines=1)
+    for key in ("down", "down", "z"):
+        assert view.plots() == []
+        _press(view, key)
+    assert view.plots() == []
+    assert "demo.ipynb" in _text(view)[0]
+
+
+def test_a_frame_is_synchronized_with_text_before_images(path: Path) -> None:
+    _save(path, _plot("p", _png()))
+    view, images = _open(path), Images()
+    frame = draw(view, images)
+    assert frame.startswith(b"\x1b[?2026h")
+    assert frame.endswith(b"\x1b[?2026l")
+    assert frame.index(b"demo.ipynb") < frame.index(b"a=p")
+    _save(path, _code("p"))
+    view.poll()
+    assert b"a=d,d=I" in draw(view, images)
+
+
+# Opened tables and text
+
+
+def test_z_opens_a_long_table_and_its_head_stays_in_view(path: Path) -> None:
+    _save(path, _code("a", 2), _table("t", 100))
+    view = _open(path)
+    _press(view, "down", "z")
+    text = _text(view)
+    assert text[0].split() == ["head0", "value"]
+    assert [row.split()[0] for row in text[2:-1]] == [f"n{i}" for i in range(8)]
+    _press(view, "pagedown")
+    text = _text(view)
+    assert text[0].split() == ["head0", "value"]
+    assert text[2].split() == ["n7", "7"]
+    _press(view, "z")
+    assert "a_1" in _text(view)[0]
+
+
+@pytest.mark.parametrize("key", ["z", "esc", "q"])
+def test_an_opened_text_closes_at_the_same_place(path: Path, key: str) -> None:
+    _save(path, _code("a", 9), _printed("p", _numbered(50)), _code("b", 30))
+    view = _open(path)
+    _press(view, "j", "down", "down")
+    before = view.lines()
+    _press(view, "z")
+    assert view.opened
+    _press(view, "G", "l", key)
+    assert not view.opened
+    assert view.lines() == before
+
+
+def test_an_opened_text_scrolls_up_and_down(path: Path) -> None:
+    _save(path, _printed("p", _numbered(50)))
+    view = _open(path)
+    _press(view, "z")
+    for keys, first in [
+        (["down", "j"], 2),
+        (["up"], 1),
+        (["k", "k"], 0),
+        (["wheeldown"], 3),
+        (["wheelup"], 0),
+        (["pagedown"], 9),
+        (["pageup"], 0),
+        (["G", "down"], 40),
+        (["g"], 0),
+    ]:
+        _press(view, *keys)
+        assert _text(view)[0] == f"line {first}"
+
+
+def test_an_opened_text_scrolls_sideways_up_to_its_widest_line(path: Path) -> None:
+    wide = "".join(f"{i:<10}" for i in range(9)) + "end"
+    _save(path, _printed("p", f"{wide}\nshort\n{_numbered(40)}"))
+    view = _open(path)
+    _press(view, "z", "left")
+    assert _text(view)[0] == wide[:60]
+    _press(view, "right")
+    assert _text(view)[:2] == [wide[8:68], ""]
+    _press(view, "h", "l", "l")
+    assert _text(view)[0] == wide[16:76]
+    _press(view, *["right"] * 9)
+    assert _text(view)[0] == wide[-60:]
+
+
+def test_a_sideways_scroll_keeps_wide_characters_whole_and_rows_aligned(path: Path) -> None:
+    lines = ["日本" * 30 + "|", "a日本" * 24 + "|", "👩‍👩‍👧e\u0301" * 30 + "|", "x" * 120 + "|"]
+    _save(path, _printed("p", "\n".join(lines) + "\n" + _numbered(40)))
+    for columns in (31, 32):
+        view = _open(path, columns=columns)
+        _press(view, "z")
+        for step in range(20):
+            rows = _text(view)[:4]
+            assert cell_len(rows[2]) <= columns
+            assert (cell_len(rows[3]), cell_len(rows[0])) == (columns, columns)
+            at = min(8 * step, 121 - columns)
+            if at % 2:
+                assert rows[0].startswith(" ")
+            _press(view, "right")
+        assert rows[0].endswith("|") and rows[3].endswith("|")
+
+
+def test_z_opens_the_first_output_in_view_and_selects_its_cell(path: Path) -> None:
+    _save(
+        path,
+        _printed("short", "one"),
+        _printed("p", _numbered(50, "first"), _numbered(50, "second")),
+        _plot("q", _png()),
+    )
+    view = _open(path, lines=80)
+    _press(view, "z")
+    assert _text(view)[0] == "first 0"
+    assert "cell 2/3" in _text(view)[-1]
+    _press(view, "z")
+    view.resize(60, 11, CELL)
+    _press(view, "g", *["down"] * 27, "z")
+    assert _text(view)[0] == "second 0"
+
+
+def test_moving_one_way_keeps_the_place_the_other_way(path: Path) -> None:
+    wide = "x" * 200
+    _save(path, _printed("p", f"{wide}\n{_numbered(50)}"))
+    view = _open(path)
+    _press(view, "z", *["down"] * 20, *["right"] * 5)
+    _save(path, _printed("p", "short"))  # the first line of a new run
+    view.poll()
+    _press(view, "right")  # nowhere to go, and row 20 is not there yet
+    _save(path, _printed("p", f"{wide}\n{_numbered(50)}"))
+    view.poll()
+    assert "lines 21–30/51" in _text(view)[-1]
+    _press(view, *["right"] * 5)
+    view.resize(300, 11, CELL)  # wide enough to need no sideways scroll
+    _press(view, "down")
+    view.resize(60, 11, CELL)
+    status = _text(view)[-1]
+    assert "lines 22–31/51" in status
+    assert "columns 41–" in status
+
+
+def test_g_during_a_short_new_run_goes_to_the_top_and_stays_there(path: Path) -> None:
+    text = f"{'x' * 200}\n{_numbered(50)}"
+    _save(path, _printed("p", text))
+    view = _open(path)
+    _press(view, "z", *["down"] * 20, *["right"] * 5)
+    _save(path, _printed("p", "short"))
+    view.poll()
+    _press(view, "g")
+    _save(path, _printed("p", text))
+    view.poll()
+    assert "lines 1–10/51 · columns 41–" in _text(view)[-1]
+
+
+def test_the_wheel_scrolls_an_opened_text_sideways(path: Path) -> None:
+    wide = "".join(f"{i:<10}" for i in range(20))
+    _save(path, _printed("p", f"{wide}\n{_numbered(50)}"))
+    view = _open(path)
+    _press(view, "z", "wheelright", "wheelright")
+    assert _text(view)[0] == wide[6:66]
+    _press(view, "wheelleft")
+    assert _text(view)[0] == wide[3:63]
+    _press(view, "wheelleft", "wheelleft")
+    assert _text(view)[0] == wide[:60]
+
+
+def test_a_sideways_wheel_does_nothing_elsewhere(path: Path) -> None:
+    _save(path, _plot("p", _png()), _code("b"))
+    view = _open(path)
+    _press(view, "j")
+    view._message = "a message"
+    view.changed = False
+    _press(view, "wheelleft", "wheelright")
+    assert not view.changed
+    assert "a message" in _text(view)[-1]
+    _press(view, "k", "z")
+    view.changed = False
+    _press(view, "wheelleft", "wheelright")
+    assert view.opened
+    assert not view.changed
+
+
+def test_a_tiny_pane_shows_the_column_names_and_not_the_rule(path: Path) -> None:
+    _save(path, _table("t", 50))
+    view = _open(path)
+    _press(view, "z")
+    view.resize(60, 3, CELL)
+    assert [line.split() for line in _text(view)[:2]] == [["head0", "value"], ["n0", "0"]]
+
+
+@pytest.mark.parametrize(
+    ("cell", "hint"),
+    [(_printed("p", _numbered(50)), "z close"), (_plot("p", _png()), "any key closes")],
+    ids=["text", "plot"],
+)
+def test_the_end_of_a_run_leaves_the_close_hint(
+    path: Path, fake: "FakeKernel", cell: NotebookNode, hint: str
+) -> None:
+    _save(path, cell)
+    view = _open(path, columns=40)
+    _press(view, "r", "z")
+    _wait_for(lambda: fake.started)
+    error = new_output("error", ename="ValueError", evalue="a long message " * 5, traceback=[])
+    fake.finish(kernel.Outcome.FAILED, error)
+    _wait_for(lambda: view.poll() or "failed" in _text(view)[-1])
+    assert hint in _text(view)[-1]
+    assert "cell 1 failed" in _text(view)[-1]
+
+
+@pytest.mark.parametrize("sizes", [[(60, 4)], [(60, 60)], [(60, 4), (60, 60), (60, 3)]])
+@pytest.mark.parametrize("down", [0, 4, 9, 99])
+def test_an_opened_output_closes_at_the_same_place_after_resizes(
+    path: Path, sizes: list[tuple[int, int]], down: int
+) -> None:
+    _save(path, _code("a", 9), _code("b", 1), _printed("p", _numbered(50)), _code("c", 1))
+    view = _open(path, lines=18)
+    _press(view, *["down"] * down, "z")
+    assert view.opened
+    _press(view, "z")
+    before = view.lines()
+    _press(view, "z")
+    for columns, lines in sizes:
+        view.resize(columns, lines, CELL)
+        assert "cell 3/4" in _text(view)[-1]
+    view.resize(60, 18, CELL)
+    _press(view, "z")
+    assert view.lines() == before
+
+
+def test_z_prefers_the_selected_cell(path: Path) -> None:
+    _save(
+        path,
+        _printed("a", _numbered(50, "a")),
+        _printed("b", "short", _numbered(50, "b first"), _numbered(50, "b second")),
+        _code("c", 30),
+    )
+    view = _open(path, lines=100)
+    _press(view, "j", "z")
+    assert _text(view)[0] == "b first 0"
+    _press(view, "z", "j", "z")  # c has nothing to open
+    assert _text(view)[0] == "a 0"
+
+
+def test_z_opens_an_output_of_the_selected_cell_that_is_out_of_view(path: Path) -> None:
+    tall = _printed("tall", _numbered(50, "first"), _numbered(50, "second"))
+    tall.source = "\n".join(["x"] * 30)
+    _save(path, _code("a"), tall)
+    view = _open(path)
+    _press(view, "j")
+    before = view.lines()
+    _press(view, "z")
+    assert _text(view)[0] == "first 0"
+    _press(view, "z")
+    assert view.lines() == before
+
+
+def test_z_opens_a_plot_that_is_first_in_view(path: Path) -> None:
+    _save(path, _code("a", 1), _plot("p", _png()), _printed("t", _numbered(50)))
+    view = _open(path, lines=40)
+    _press(view, "z")
+    assert [png for png, _, _ in view.plots()] == [_png()]
+    assert "any key closes" in _text(view)[-1]
+
+
+def test_a_click_opens_the_output_and_another_closes_it(path: Path) -> None:
+    _save(path, _table("t", 3, text="long name " * 9), _printed("p", "short"))
+    view = _open(path)
+    before = view.lines()
+    view.click(4, 30)
+    assert view.opened
+    _press(view, *["right"] * 9)
+    assert _text(view)[4].endswith("long name 2      2")
+    view.click(4, 30)
+    assert view.lines() == before
+    view.click(9, 10)  # shown whole, so there is nothing to open
+    assert not view.opened
+
+
+def test_other_keys_do_nothing_in_an_opened_text(path: Path, fake: "FakeKernel") -> None:
+    _save(path, _printed("p", _numbered(50)))
+    view = _open(path)
+    _press(view, "z", "down")
+    view.changed = False
+    before = view.lines()
+    _press(view, "x", "r", "i", "enter", "c")
+    assert not view.changed
+    assert view.lines() == before
+    assert fake.asked == []
+
+
+def test_sideways_keys_do_nothing_in_the_notebook(ten: Path) -> None:
+    view = _open(ten)
+    view.changed = False
+    _press(view, "left", "right", "h", "l")
+    assert not view.changed
+
+
+def test_the_status_line_of_an_opened_output_says_where_and_how(path: Path) -> None:
+    _save(path, _table("t", 100, text="long name " * 9))
+    view = _open(path, columns=100)
+    assert "z open" in _text(view)[-1]
+    view.resize(80, 11, CELL)
+    _press(view, "z", "down")
+    status = _text(view)[-1]
+    assert "cell 1/1" in status
+    assert "rows 2–9/100" in status
+    assert "columns 1–80/99" in status
+    assert "z close" in status
+    assert "scroll" in status
+    assert "r run" not in status
+    view.resize(40, 11, CELL)
+    assert "z close" in _text(view)[-1]
+    assert "rows 2–9/100" in _text(view)[-1]
+
+
+def test_a_tall_head_leaves_rows_of_the_body(path: Path) -> None:
+    _save(path, _table("t", 50, head=20))
+    for lines in (2, 3, 5, 11):
+        view = _open(path, lines=60)
+        _press(view, "z")
+        view.resize(60, lines, CELL)
+        _press(view, "G")
+        assert _text(view)[-2].split() == ["n49", "49"]
+        _press(view, "g")
+        assert any(line.startswith("n0 ") for line in _text(view)[:-1])
+
+
+def _between_texts(rows: int, above: int) -> NotebookNode:
+    """A cell whose table has lines of text before it and one after it."""
+    cell = _table("t", rows)
+    data = cell.outputs[0].data
+    lines = "".join(f"<p>above {i}</p>" for i in range(above))
+    data["text/html"] = f"{lines}{data['text/html']}<p>below</p>"
+    return cell
+
+
+def test_text_above_an_opened_table_scrolls_away_and_its_head_stays(path: Path) -> None:
+    _save(path, _between_texts(50, above=3))
+    view = _open(path)
+    _press(view, "z")
+    everything = [f"above {i}" for i in range(3)] + ["head0", "───────"]
+    everything += [f"n{i}" for i in range(50)] + ["below"]
+
+    def firsts() -> list[str]:
+        return [line[:7].strip() for line in _text(view)[:-1]]
+
+    for offset in range(4):
+        assert firsts() == everything[offset : offset + 10]
+        _press(view, "down")
+    assert firsts() == ["head0", "───────", *(f"n{i}" for i in range(1, 9))]
+    _press(view, "G")
+    assert firsts() == ["head0", "───────", *(f"n{i}" for i in range(43, 50)), "below"]
+
+
+def test_only_rows_of_the_table_are_counted(path: Path) -> None:
+    _save(path, _between_texts(50, above=3))
+    view = _open(path)
+    _press(view, "z")
+    assert "rows 1–5/50" in _text(view)[-1]
+    _press(view, *["down"] * 4)
+    assert "rows 2–9/50" in _text(view)[-1]
+    _press(view, "G")
+    assert "rows 44–50/50" in _text(view)[-1]
+    _press(view, "g")
+    view.resize(60, 3, CELL)  # only the text above fits
+    assert "rows 0–0/50" in _text(view)[-1]
+
+
+def test_an_opened_output_survives_a_resize(path: Path) -> None:
+    _save(path, _table("t", 3, text="long name " * 9))
+    view = _open(path)
+    _press(view, "z", "right")
+    view.resize(200, 11, CELL)  # wide enough to show it whole
+    assert view.opened
+    assert _text(view)[2].startswith("long name")
+    for columns, lines in [(1, 1), (1, 2), (5, 3)]:
+        view.resize(columns, lines, CELL)
+        assert len(view.lines()) == lines
+        assert all(cell_len(line) <= columns for line in _text(view))
+
+
+def test_a_new_run_updates_the_opened_text_and_keeps_the_position(path: Path) -> None:
+    _save(path, _printed("p", _numbered(50, "old")))
+    view = _open(path)
+    _press(view, "z", *["down"] * 20)
+    _save(path, _printed("p"))  # a run starts by clearing the outputs
+    view.poll()
+    assert _text(view)[0] == "old 20"
+    assert "old output" in _text(view)[-1]
+    _save(path, _printed("p", "new 0\nnew 1"))
+    view.poll()
+    assert _text(view)[:3] == ["new 0", "new 1", ""]
+    assert "old output" not in _text(view)[-1]
+    _save(path, _code("above"), _printed("p", _numbered(60, "new")))
+    view.poll()
+    assert _text(view)[0] == "new 20"
+
+
+def test_an_opened_output_is_followed_when_others_come_before_it(path: Path) -> None:
+    text = _numbered(50)
+    _save(path, _printed("p", text))
+    view = _open(path)
+    _press(view, "z", "down")
+    _save(path, _printed("p", "other", text))
+    view.poll()
+    assert _text(view)[0] == "line 1"
+
+
+def _failed() -> NotebookNode:
+    cell = _code("p", 1)
+    cell.outputs = [new_output("error", ename="E", evalue="bad", traceback=[])]
+    return cell
+
+
+@pytest.mark.parametrize(
+    "cells",
+    [
+        [_code("other")],
+        [_code("p", 2)],
+        [_table("p", 50)],
+        [_plot("p", _png())],
+        [_failed()],
+    ],
+    ids=["cell gone", "source changed", "table", "plot", "error"],
+)
+def test_an_opened_text_closes_when_it_is_really_gone(
+    path: Path, cells: list[NotebookNode]
+) -> None:
+    _save(path, _printed("p", _numbered(50)))
+    view = _open(path)
+    _press(view, "z")
+    _save(path, *cells)
+    view.poll()
+    assert not view.opened
+
+
+def test_an_opened_output_stays_when_the_source_and_the_output_change(path: Path) -> None:
+    _save(path, _printed("p", _numbered(50, "old")))
+    view = _open(path)
+    _press(view, "z")
+    changed = _printed("p", _numbered(50, "new"))
+    changed.source = "changed"
+    _save(path, changed)
+    view.poll()
+    assert _text(view)[0] == "new 0"
+    changed.outputs = []
+    _save(path, changed)
+    view.poll()
+    assert _text(view)[0] == "new 0"
+
+
+# Publishing the selection
+
+
+def test_the_selection_is_published_once_the_notebook_is_there(path: Path) -> None:
+    view = _open(path)
+    view.publish()
+    with pytest.raises(NotebookError, match="not open in a pane"):
+        selection.read(path)
+    _save(path)
+    view.poll()
+    view.publish()
+    with pytest.raises(NotebookError, match="no cell is selected"):
+        selection.read(path)
+    _save(path, _code("a"), _code("b"))
+    view.poll()
+    _press(view, "g")
+    view.publish()
+    assert selection.read(path) == "a"
+    _press(view, "j")
+    view.publish()
+    assert selection.read(path) == "b"
+    _save(path, _code("new"), _code("a"), _code("b"))
+    view.poll()
+    view.publish()
+    assert selection.read(path) == "b"
+    view.close()
+    with pytest.raises(NotebookError, match="not open in a pane"):
+        selection.read(path)
+
+
+@pytest.mark.parametrize("cell", [_printed("p", _numbered(50)), _plot("p", _png())])
+def test_the_cell_of_an_opened_output_stays_selected(path: Path, cell: NotebookNode) -> None:
+    _save(path, _code("a"), cell)
+    view = _open(path)
+    _press(view, "G", "z")
+    assert view.opened
+    _save(path, _code("a"), cell, _code("new", 30))  # the pane would follow this one
+    view.poll()
+    assert "cell 2/3" in _text(view)[-1]
+    view.resize(60, 4, CELL)
+    assert "cell 2/3" in _text(view)[-1]
+    _press(view, "z")
+    assert "cell 2/3" in _text(view)[-1]
+    assert any("▌" in line for line in _text(view)[:-1])
+
+
+# Mouse
+
+
+def test_the_wheel_scrolls_three_rows(ten: Path) -> None:
+    view = _open(ten)
+    _press(view, "wheeldown", "wheeldown")
+    assert view.scroll == 6
+    _press(view, "wheelup")
+    assert view.scroll == 3
+    _press(view, "wheelup", "wheelup")
+    assert view.scroll == 0
+
+
+def test_a_click_selects_without_moving_the_view(ten: Path) -> None:
+    view = _open(ten, lines=12)
+    _press(view, "down", "down")
+    view.changed = False
+    view.click(10, 20)  # the last row in view, where only the start of cell 4 is visible
+    assert view.changed
+    assert "cell 4/10" in _text(view)[-1]
+    assert view.scroll == 2
+    view.click(0, 20)  # the last visible row of cell 1
+    assert "cell 1/10" in _text(view)[-1]
+    assert view.scroll == 2
+
+
+@pytest.mark.parametrize("column", [1, 20])
+def test_clicks_outside_the_cells_do_nothing(path: Path, column: int) -> None:
+    _save(path, _code("a"), _code("b"))
+    view = _open(path)
+    _press(view, "j", "z")  # leaves a message in the status line
+    before = view.lines()
+    view.changed = False
+    for row in (3, 7, 9, 10, 500):  # between the cells, below them, the status line, outside
+        view.click(row, column)
+    assert not view.changed
+    assert view.lines() == before
+
+
+def test_clicks_on_an_empty_view_do_nothing(path: Path) -> None:
+    view = _open(path)
+    view.click(0, 0)
+    _press(view, "wheeldown", "wheelup")
+    assert "cell 0/0" in _text(view)[-1]
+
+
+def test_a_click_on_a_plot_zooms_that_plot(path: Path) -> None:
+    first, second = _png(400, 200), _png(400, 210)
+    _save(path, _code("a", 1), _plot("p", first, second, first))
+    view = _open(path, lines=61)
+    shown = view.plots()
+    assert [png for png, _, _ in shown] == [first, second, first]
+    _, column, part = shown[1]
+    corners = [
+        (part.row, column),
+        (part.row + part.rows - 1, column + part.columns - 1),
+    ]
+    for row, col in corners:
+        view.click(row, col)
+        assert [png for png, _, _ in view.plots()] == [second]
+        assert "cell 2/2" in _text(view)[-1]
+        view.click(row, col)
+        assert view.plots() == shown
+
+
+def test_a_click_beside_a_narrow_plot_only_selects(path: Path) -> None:
+    _save(path, _code("a", 1), _plot("p", _png(100, 400)))
+    view = _open(path)
+    [(_, column, part)] = shown = view.plots()
+    view.click(part.row, column + part.columns)
+    assert view.plots() == shown
+    assert "cell 2/2" in _text(view)[-1]
+
+
+@pytest.mark.parametrize("row", [0, 9, 10])
+def test_any_click_closes_the_zoom_but_the_wheel_does_nothing(path: Path, row: int) -> None:
+    _save(path, _plot("p", _png()), _code("b", 30))
+    view = _open(path)
+    small = view.plots()
+    _press(view, "z")
+    view.changed = False
+    _press(view, "wheeldown", "wheelup", "wheeldown")
+    assert not view.changed
+    assert view.plots() != small
+    view.click(row, 1)
+    assert view.changed
+    assert view.plots() == small
+    assert "cell 1/2" in _text(view)[-1]
+    assert "p_0" in _text(view)[0]
+
+
+def test_a_click_on_the_number_column_folds_and_unfolds(ten: Path) -> None:
+    view = _open(ten)
+    view.click(4, 3)
+    assert "3 lines" in _text(view)[4]
+    assert "cell 2/10" in _text(view)[-1]
+    view.click(4, 0)
+    assert "c1_2" in _text(view)[6]
+    view.click(4, 4)  # the first column of the code
+    assert "c1_2" in _text(view)[6]
+
+
+def test_a_click_on_the_number_of_a_markdown_cell_only_selects(path: Path) -> None:
+    _save(path, _code("a"), new_markdown_cell("one\n\ntwo"))
+    view = _open(path)
+    before = _text(view)
+    view.click(4, 1)
+    assert "cell 2/2" in _text(view)[-1]
+    assert [line[4:] for line in _text(view)[:-1]] == [line[4:] for line in before[:-1]]
+
+
+def test_a_click_does_not_fold_without_a_number_column(ten: Path) -> None:
+    view = _open(ten, columns=10)
+    view.click(4, 0)
+    assert "c1_2" in _text(view)[6]
+
+
+# Running cells. The kernel is replaced here; tests/test_e2e.py uses a real one.
+
+
+class FakeKernel:
+    """Runs a cell until `finish` says how it ended."""
+
+    def __init__(self) -> None:
+        self.ran: list[str] = []
+        self.asked: list[str] = []
+        self.started: list[str] = []
+        self.may_start = threading.Event()
+        self.may_start.set()
+        self.interrupts = 0
+        self.alive = True
+        self._ends: queue.Queue[kernel.Result | Exception] = queue.Queue()
+
+    def execute(self, _: Path, cell_id: str, stop: Callable[[bool], bool]) -> kernel.Result:
+        self.asked.append(cell_id)
+        assert self.may_start.wait(10)
+        if stop(False):
+            return kernel.Result(kernel.Outcome.CANCELLED, [])
+        self.ran.append(cell_id)
+        stop(True)
+        self.started.append(cell_id)
+        end = self._ends.get(timeout=10)
+        if isinstance(end, Exception):
+            raise end
+        return end
+
+    def interrupt(self, _: Path) -> bool:
+        self.interrupts += 1
+        return self.alive
+
+    def finish(self, end: kernel.Outcome | Exception, *outputs: NotebookNode) -> None:
+        self._ends.put(end if isinstance(end, Exception) else kernel.Result(end, list(outputs)))
+
+
+@pytest.fixture
+def fake(monkeypatch: pytest.MonkeyPatch) -> FakeKernel:
+    fake = FakeKernel()
+    monkeypatch.setattr(kernel, "execute", fake.execute)
+    monkeypatch.setattr(kernel, "interrupt", fake.interrupt)
+    return fake
+
+
+def _wait_for(done: Callable[[], object]) -> None:
+    deadline = time.monotonic() + 10
+    while not done():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.01)
+
+
+def _status_with(view: View, text: str) -> str:
+    """Poll as the loop does until the status line has `text`."""
+    deadline = time.monotonic() + 10
+    while text not in (status := _text(view)[-1]):
+        assert time.monotonic() < deadline, f"no {text!r} in {status!r}"
+        time.sleep(0.01)
+        view.poll()
+    return status
+
+
+def _error(name: str, value: str) -> NotebookNode:
+    return new_output("error", ename=name, evalue=value, traceback=[])
+
+
+def test_r_runs_the_selected_cell_without_blocking(ten: Path, fake: FakeKernel) -> None:
+    view = _open(ten, columns=100)
+    _press(view, "j")
+    view.changed = False
+    _press(view, "r")
+    assert view.changed
+    assert "running cell 2" in _text(view)[-1]
+    _press(view, "j", "j")
+    assert "cell 4/10 · running cell 2" in _text(view)[-1]
+    view.changed = False
+    fake.finish(kernel.Outcome.OK)
+    status = _status_with(view, "cell 2 done")
+    assert view.changed
+    assert "running" not in status
+    assert fake.ran == ["c1"]
+    _press(view, "j")
+    assert "done" not in _text(view)[-1]
+
+
+def test_the_running_cell_is_named_by_its_current_number(ten: Path, fake: FakeKernel) -> None:
+    view = _open(ten, columns=100)
+    _press(view, "r")
+    _save(ten, _code("new"), _code("c0"))
+    view.poll()
+    assert "running cell 2" in _text(view)[-1]
+    _save(ten, _code("new"))
+    view.poll()
+    assert "running a deleted cell" in _text(view)[-1]
+    _save(ten, _code("new"), _code("newer"), _code("c0"))
+    fake.finish(kernel.Outcome.OK)
+    _status_with(view, "cell 3 done")
+
+
+def test_r_on_a_running_or_waiting_cell_only_says_so(ten: Path, fake: FakeKernel) -> None:
+    view = _open(ten, columns=100)
+    _press(view, "r", "r")
+    assert "cell 1 is already running" in _text(view)[-1]
+    _press(view, "j", "r")
+    assert "running cell 1, 1 waiting" in _text(view)[-1]
+    _press(view, "r")
+    assert "cell 2 is already waiting" in _text(view)[-1]
+    fake.finish(kernel.Outcome.OK)
+    _status_with(view, "running cell 2")
+    fake.finish(kernel.Outcome.OK)
+    _status_with(view, "cell 2 done")
+    assert fake.ran == ["c0", "c1"]
+    _press(view, "r")
+    fake.finish(kernel.Outcome.OK)
+    _status_with(view, "cell 2 done")
+    assert fake.ran == ["c0", "c1", "c1"]
+
+
+def test_r_on_markdown_says_there_is_nothing_to_run(path: Path, fake: FakeKernel) -> None:
+    _save(path, new_markdown_cell("text"))
+    view = _open(path, columns=100)
+    _press(view, "r")
+    assert "cell 1 is markdown; nothing to run" in _text(view)[-1]
+    assert "running" not in _text(view)[-1]
+
+
+@pytest.mark.parametrize(
+    ("end", "outputs", "expected"),
+    [
+        (kernel.Outcome.FAILED, [_error("ValueError", "bad")], "cell 1 failed: ValueError: bad"),
+        (
+            kernel.Outcome.FAILED,
+            [_error("E", "\x1b[31mred\x1b[0m\x1b]0;title\x07\nsecond\u202e line")],
+            "cell 1 failed: E: red ·",
+        ),
+        (kernel.Outcome.FAILED, [_error("AssertionError", "")], "cell 1 failed: AssertionError ·"),
+        (kernel.Outcome.FAILED, [], "cell 1 failed ·"),
+        (
+            kernel.Outcome.INTERRUPTED,
+            [_error("KeyboardInterrupt", "")],
+            "cell 1 was interrupted ·",
+        ),
+        (
+            NotebookError("{path}: cell c0 was edited while it ran; output not saved"),
+            [],
+            "cell 1: the cell was edited while it ran; output not saved",
+        ),
+        (
+            NotebookError("{path}: {folder}/.venv/bin/python has no ipykernel. Install it:\n  uv"),
+            [],
+            "cell 1: .venv/bin/python has no ipykernel. Install it ·",
+        ),
+        (RuntimeError(""), [], "cell 1: RuntimeError ·"),
+    ],
+)
+def test_the_result_of_a_run_is_short_and_clean(
+    ten: Path,
+    fake: FakeKernel,
+    end: kernel.Outcome | Exception,
+    outputs: list[NotebookNode],
+    expected: str,
+) -> None:
+    if isinstance(end, Exception):
+        text = str(end).replace("{path}", str(ten))
+        end = type(end)(text.replace("{folder}", os.path.realpath(ten.parent)))
+    view = _open(ten, columns=120)
+    _press(view, "r")
+    fake.finish(end, *outputs)
+    _status_with(view, expected)
+
+
+def test_a_long_error_fits_on_the_status_line_of_a_narrow_pane(
+    tmp_path: Path, fake: FakeKernel
+) -> None:
+    path = tmp_path / "a-rather-long-notebook-name.ipynb"
+    _save(path, _code("c0"))
+    view = _open(path, columns=40)
+    _press(view, "r")
+    fake.finish(kernel.Outcome.FAILED, _error("ValueError", "x" * 5000))
+    status = _status_with(view, "failed")
+    assert len(status) == 40
+    assert "cell 1 failed: ValueError: xx" in status
+
+
+def test_i_interrupts_without_blocking(ten: Path, fake: FakeKernel) -> None:
+    view = _open(ten, columns=100)
+    _press(view, "i")  # the CLI may have started the running cell, so this always tries
+    assert "interrupting" in _text(view)[-1]
+    _status_with(view, "interrupt sent")
+    assert fake.interrupts == 1
+    fake.alive = False
+    _press(view, "i")
+    _status_with(view, "no kernel is running")
+
+
+def test_i_cancels_the_first_run_that_has_not_begun(ten: Path, fake: FakeKernel) -> None:
+    view = _open(ten, columns=100)
+    fake.may_start.clear()  # as while a kernel starts, or another process runs a cell
+    _press(view, "r", "j", "r", "i")
+    status = _status_with(view, "cell 1 was cancelled")
+    assert "running cell 2 ·" in status
+    _press(view, "k", "r")  # the same cell again, behind the other one
+    assert "running cell 2, 1 waiting" in _text(view)[-1]
+    fake.may_start.set()
+    fake.finish(kernel.Outcome.OK)
+    _status_with(view, "cell 2 done")
+    fake.finish(kernel.Outcome.OK)
+    _status_with(view, "cell 1 done")
+    assert fake.ran == ["c1", "c0"]
+    assert fake.interrupts == 0
+
+
+def test_a_second_i_interrupts_the_cell_that_was_waited_for(ten: Path, fake: FakeKernel) -> None:
+    view = _open(ten, columns=100)
+    fake.may_start.clear()
+    _press(view, "r", "i")
+    _status_with(view, "cell 1 was cancelled")
+    _press(view, "i")
+    _status_with(view, "interrupt sent")
+    assert fake.interrupts == 1
+    fake.may_start.set()
+    _press(view, "j", "r")
+    fake.finish(kernel.Outcome.OK)
+    _status_with(view, "cell 2 done")
+    assert fake.ran == ["c1"]
+
+
+def test_i_interrupts_the_executing_cell_and_not_a_waiting_one(ten: Path, fake: FakeKernel) -> None:
+    view = _open(ten, columns=100)
+    _press(view, "r", "j", "r")
+    _wait_for(lambda: fake.started)
+    _press(view, "i")
+    _status_with(view, "interrupt sent")
+    assert fake.interrupts == 1
+    fake.finish(kernel.Outcome.INTERRUPTED)
+    assert "running cell 2" in _status_with(view, "cell 1 was interrupted")
+
+
+def test_a_run_that_fails_to_start_after_it_was_cancelled_is_silent(
+    ten: Path, fake: FakeKernel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(_: Path, cell_id: str, stop: Callable[[bool], bool]) -> kernel.Result:
+        fake.asked.append(cell_id)
+        assert fake.may_start.wait(10)
+        raise NotebookError("no ipykernel")
+
+    monkeypatch.setattr(kernel, "execute", fail)
+    fake.may_start.clear()
+    view = _open(ten, columns=100)
+    _press(view, "r")
+    _wait_for(lambda: fake.asked)
+    _press(view, "i")
+    _status_with(view, "cell 1 was cancelled")
+    fake.may_start.set()
+    time.sleep(0.1)
+    view.poll()
+    assert "no ipykernel" not in _text(view)[-1]
+
+
+def test_an_interrupt_that_fails_says_why(
+    ten: Path, fake: FakeKernel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(_: Path) -> bool:
+        raise NotebookError("cannot check the kernel process: no\x1b[31m way")
+
+    monkeypatch.setattr(kernel, "interrupt", fail)
+    view = _open(ten, columns=100)
+    _press(view, "i")
+    _status_with(view, "cannot check the kernel process: no way")
+
+
+def test_the_view_is_only_changed_by_its_own_thread(ten: Path, fake: FakeKernel) -> None:
+    view = _open(ten, columns=100)
+    _press(view, "r")
+    before = {t for t in threading.enumerate() if t.daemon}
+    assert before  # a run can never keep the process alive
+    view.changed = False
+    fake.finish(kernel.Outcome.OK)
+    time.sleep(0.1)
+    assert not view.changed
+    assert "running cell 1" in _text(view)[-1]
+
+
+# The real loop in a pseudo-terminal
+
+_START = """
+import fcntl, sys, termios
+from pathlib import Path
+fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+from zoshyt.viewer import app
+{setup}
+def settings():
+    found = termios.tcgetattr(0)
+    found[3] &= ~termios.PENDIN  # set by the driver itself on the way back to line input
+    return found
+before = settings()
+try:
+    code = app.open(Path(sys.argv[1]))
+finally:
+    # Checked here because macOS revokes the terminal when its session leader exits.
+    print("settings restored:", settings() == before, flush=True)
+sys.exit(code)
+"""
+_REPLY = b"\x1b_Gi=31;OK\x1b\\\x1b[6;20;10t"
+
+
+class Pane:
+    """The viewer in a pseudo-terminal that supports images."""
+
+    def __init__(self, path: Path, setup: str, typed: bytes = b"", colour: bytes = b"") -> None:
+        self.master, self.slave = os.openpty()
+        self.size(60, 11)
+        self.output = b""  # since the last `send`
+        self.log = b""  # everything
+        self.typed = typed  # sent once, just before the answer to the next size query
+        self.colour = colour  # the answer to the query for the background, if any
+        self.process = subprocess.Popen(
+            [sys.executable, "-c", _START.format(setup=setup), str(path)],
+            stdin=self.slave,
+            stdout=self.slave,
+            stderr=self.slave,
+            start_new_session=True,
+        )
+
+    def size(self, columns: int, lines: int) -> None:
+        fcntl.ioctl(self.master, termios.TIOCSWINSZ, struct.pack("4H", lines, columns, 0, 0))
+
+    def send(self, data: bytes) -> None:
+        self.output = b""
+        os.write(self.master, data)
+
+    def _read(self, done: Callable[[], bool], what: str) -> None:
+        deadline = time.monotonic() + 20  # starting a kernel is slow on a busy computer
+        while not done():
+            assert time.monotonic() < deadline, f"no {what} in {self.output[-2000:]!r}"
+            if select.select([self.master], [], [], 0.02)[0]:
+                data = os.read(self.master, 65536)
+                self.output += data
+                self.log += data
+                if b"\x1b[16t" in data:
+                    os.write(self.master, self.typed + _REPLY)
+                    self.typed = b""
+                if b"\x1b]11;?" in data and self.colour:
+                    os.write(self.master, self.colour)
+
+    def wait_for(self, text: bytes) -> None:
+        self._read(lambda: text in self.output, repr(text))
+
+    def wait_exit(self) -> int:
+        self._read(lambda: self.process.poll() is not None, "exit")
+        while select.select([self.master], [], [], 0)[0]:
+            data = os.read(self.master, 65536)
+            if not data:
+                break
+            self.output += data
+            self.log += data
+        return self.process.returncode
+
+    def assert_restored(self) -> None:
+        assert self.output.count(b"\x1b[?1049l") == 1
+        assert b"\x1b[?25h" in self.output
+        for mode in (b"1000", b"1006"):
+            assert self.log.count(b"\x1b[?%sh" % mode) == 1
+            assert self.log.rindex(b"\x1b[?%sl" % mode) > self.log.index(b"\x1b[?%sh" % mode)
+        assert b"settings restored: True" in self.output
+
+    def close(self) -> None:
+        self.process.kill()
+        # Closed first: a process cannot exit while its output waits to be read.
+        os.close(self.master)
+        os.close(self.slave)
+        self.process.wait(10)
+
+
+@pytest.fixture
+def start() -> Iterator[Callable[..., Pane]]:
+    panes: list[Pane] = []
+
+    def start(path: Path, setup: str = "", typed: bytes = b"", colour: bytes = b"") -> Pane:
+        panes.append(Pane(path, setup, typed, colour))
+        return panes[-1]
+
+    yield start
+    for pane in panes:
+        pane.close()
+
+
+def _assert_not_published(path: Path) -> None:
+    folder = store.runtime_path(path, "").parent
+    assert [file for file in folder.iterdir() if "selection" in file.name] == []
+
+
+def test_pane_reloads_survives_a_broken_file_and_quits(
+    path: Path, start: Callable[..., Pane]
+) -> None:
+    pane = start(path)
+    pane.wait_for(b"waiting")
+    _save(path, _code("first"))
+    pane.wait_for(b"first_2")
+    good = path.read_bytes()
+    pane.output = b""
+    path.write_bytes(good[:50])
+    pane.wait_for(b"not valid JSON")
+    assert b"first_2" in pane.output
+    pane.output = b""
+    changed = time.monotonic()
+    _save(path, _code("first"), _plot("second", _png()))
+    pane.wait_for(b"a=p")
+    assert time.monotonic() - changed < 1
+    assert selection.read(path) == "second"
+    pane.send(b"q")
+    assert pane.wait_exit() == 0
+    _assert_not_published(path)
+    assert pane.output.index(b"a=d,d=I") < pane.output.index(b"\x1b[?1049l")
+    pane.assert_restored()
+
+
+def test_q_closes_an_opened_output_before_it_quits(path: Path, start: Callable[..., Pane]) -> None:
+    _save(path, _printed("p", _numbered(50)))
+    pane = start(path)
+    pane.wait_for(b"line 1")
+    pane.send(b"z")
+    pane.wait_for(b"z close")
+    pane.send(b"q")
+    pane.wait_for(b"q quit")
+    pane.send(b"q")
+    assert pane.wait_exit() == 0
+
+
+def test_pane_redraws_after_a_resize(ten: Path, start: Callable[..., Pane]) -> None:
+    pane = start(ten)
+    pane.wait_for(b"cell 1/10")
+    pane.output = b""
+    pane.size(60, 20)
+    pane.wait_for(b"c4_2")
+    pane.wait_for(b"\x1b[20;1H")
+
+
+def test_pane_takes_keys_typed_during_the_size_query(ten: Path, start: Callable[..., Pane]) -> None:
+    pane = start(ten, typed=b"j\x1b[6~")
+    pane.wait_for(b"c4_0")  # the page below, so the keys came after the notebook was loaded
+    pane.send(b"\x1b")
+    pane.typed = b"[5~"
+    pane.size(60, 12)
+    pane.wait_for(b"\x1b[12;1H")
+    pane.wait_for(b"c0_0")
+    pane.output = b""
+    pane.typed = b"q"
+    pane.size(60, 13)
+    assert pane.wait_exit() == 0
+
+
+def test_pane_shades_code_and_keeps_a_key_typed_during_the_colour_query(
+    ten: Path, start: Callable[..., Pane]
+) -> None:
+    pane = start(ten, colour=b"j\x1b]11;rgb:1f1f/1f1f/2828\x1b\\\x1b[?62;c")
+    pane.wait_for(b"cell 2/10")
+    assert b"48;2;44;44;53m" in pane.output  # #2c2c35
+
+
+@pytest.mark.parametrize("at", [2, 5, 9])
+def test_pane_does_not_run_a_cell_for_a_late_split_reply(
+    ten: Path, start: Callable[..., Pane], at: int
+) -> None:
+    pane = start(ten, "app.Runner.run = lambda *_: print('RAN', flush=True)")
+    pane.wait_for(b"cell 1/10")
+    pane.send(_COLOUR[:at])
+    time.sleep(0.2)
+    pane.send(_COLOUR[at:])
+    time.sleep(0.2)
+    pane.send(b"\x07j")
+    pane.wait_for(b"cell 2/10")
+    assert b"RAN" not in pane.log
+    assert b"3 lines" not in pane.log
+
+
+def test_ctrl_c_works_while_a_reply_is_skipped(ten: Path, start: Callable[..., Pane]) -> None:
+    pane = start(ten)
+    pane.wait_for(b"cell 1/10")
+    pane.send(_COLOUR)
+    time.sleep(0.1)
+    pane.send(b"\x03")
+    assert pane.wait_exit() == 130
+
+
+def test_pane_joins_an_arrow_key_split_over_reads(ten: Path, start: Callable[..., Pane]) -> None:
+    pane = start(ten)
+    pane.wait_for(b"cell 1/10")
+    pane.send(b"\x1b")
+    os.write(pane.master, b"[6~")
+    pane.wait_for(b"c4_0")
+
+
+def test_pane_draws_a_burst_of_wheel_events_together(ten: Path, start: Callable[..., Pane]) -> None:
+    pane = start(ten)
+    pane.wait_for(b"cell 1/10")
+    pane.send(b"\x1b[<65;5;5M" * 9)
+    pane.wait_for(b"c9_0")
+    assert pane.output.count(b"\x1b[?2026h") < 4
+
+
+def test_pane_joins_a_click_split_over_reads(ten: Path, start: Callable[..., Pane]) -> None:
+    pane = start(ten)
+    pane.wait_for(b"cell 1/10")
+    pane.send(b"\x1b[<0;1")
+    os.write(pane.master, b"0;5M")
+    pane.wait_for(b"cell 2/10")
+
+
+@pytest.mark.parametrize(
+    ("stop", "code"),
+    [
+        (lambda pane: pane.send(b"\x03"), 130),
+        (lambda pane: pane.process.send_signal(signal.SIGTERM), 143),
+        (lambda pane: pane.process.send_signal(signal.SIGHUP), 129),
+    ],
+    ids=["ctrl-c", "term", "hup"],
+)
+def test_signals_restore_the_terminal(
+    path: Path, start: Callable[..., Pane], stop: Callable[[Pane], None], code: int
+) -> None:
+    _save(path, _plot("p", _png()))
+    pane = start(path)
+    pane.wait_for(b"a=p")
+    assert selection.read(path) == "p"
+    stop(pane)
+    assert pane.wait_exit() == code
+    _assert_not_published(path)
+    assert b"a=d,d=I" in pane.output
+    pane.assert_restored()
+
+
+def test_a_crash_restores_the_terminal_and_shows_the_error(
+    ten: Path, start: Callable[..., Pane]
+) -> None:
+    pane = start(ten, "def boom(*_): raise RuntimeError('boom')\napp.View.press = boom")
+    pane.wait_for(b"cell 1/10")
+    assert selection.read(ten) == "c0"
+    pane.send(b"j")
+    assert pane.wait_exit() == 1
+    _assert_not_published(ten)
+    assert pane.output.index(b"\x1b[?1049l") < pane.output.index(b"boom")
+    pane.assert_restored()
+
+
+def test_opening_does_not_load_the_kernel_client() -> None:
+    code = "import sys, zoshyt.viewer.app; sys.exit('jupyter_client' in sys.modules)"
+    assert subprocess.run([sys.executable, "-c", code]).returncode == 0
+
+
+def test_open_needs_a_terminal(ten: Path) -> None:
+    code = "import sys; from zoshyt.cli import main; sys.exit(main(['open', sys.argv[1]]))"
+    done = subprocess.run([sys.executable, "-c", code, str(ten)], capture_output=True, input=b"")
+    assert done.returncode == 1
+    assert b"needs a terminal" in done.stderr
+
+
+@pytest.mark.parametrize(
+    ("background", "shade"),
+    [((0x1F, 0x1F, 0x28), "#2c2c35"), ((255, 255, 255), "#f0f0f0"), ((0, 0, 0), "#0f0f0f")],
+)
+def test_code_background_stays_close_to_the_terminals(
+    background: tuple[int, int, int], shade: str
+) -> None:
+    assert app._shade(background) == shade

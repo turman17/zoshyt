@@ -1,0 +1,485 @@
+"""Tests of `run`, `show` and `stop` through the installed `zoshyt` program, on real kernels."""
+
+import os
+import re
+import signal
+import stat
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Iterator
+from pathlib import Path
+
+import nbformat
+import pytest
+from jupyter_client.channels import ZMQSocketChannel
+from nbformat.v4 import new_output
+
+from zoshyt import commands, kernel, store
+from zoshyt.selection import Publisher
+
+ZOSHYT = str(Path(sys.executable).with_name("zoshyt"))
+PLOT = "import matplotlib.pyplot as plt\nplt.plot([1, 2]);"
+
+
+@pytest.fixture
+def path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    monkeypatch.setenv("JUPYTER_RUNTIME_DIR", str(tmp_path / "runtime"))
+    (tmp_path / "tmp").mkdir()
+    monkeypatch.setenv("TMPDIR", str(tmp_path / "tmp"))
+    notebook = tmp_path / "nb.ipynb"
+    yield notebook
+    kernel.stop(notebook)
+
+
+def zoshyt(*args: str | Path, stdin: str = "") -> tuple[int, str, str]:
+    argv = [ZOSHYT, *map(str, args)]
+    done = subprocess.run(argv, input=stdin, capture_output=True, text=True, timeout=60)
+    return done.returncode, done.stdout, done.stderr
+
+
+def with_output(path: Path, source: str, *outputs: dict) -> int:
+    """Add a cell that has these outputs without running it."""
+    number, cell_id = store.add_cell(path, source)
+    store.set_outputs(path, cell_id, [new_output(**o) for o in outputs], 1, source=source)
+    return number
+
+
+def stream(text: str) -> dict:
+    return {"output_type": "stream", "name": "stdout", "text": text}
+
+
+def png(data: str) -> dict:
+    return {"output_type": "display_data", "data": {"image/png": data, "text/plain": "<Figure>"}}
+
+
+def wait_for_file(file: Path) -> None:
+    deadline = time.monotonic() + 20
+    while not file.exists():
+        assert time.monotonic() < deadline, "timed out"
+        time.sleep(0.02)
+
+
+def plot_paths(output: str) -> list[Path]:
+    return [Path(p) for p in re.findall(r"^\[plot: (/.*\.png)\]$", output, re.MULTILINE)]
+
+
+# run
+
+
+def test_run_prints_text_and_shares_variables(path: Path) -> None:
+    store.add_cell(path, "x = 41")
+    store.add_cell(path, "print('hi')\nx + 1")
+    assert zoshyt("run", path, "1") == (0, "(no output)\n", "")
+    assert zoshyt("run", path, "2") == (0, "hi\n42\n", "")
+
+
+def test_run_error_exits_nonzero_with_plain_traceback(path: Path) -> None:
+    store.add_cell(path, "print('before')\n1 / 0")
+    code, out, err = zoshyt("run", path, "1")
+    assert code == 1
+    assert out.startswith("before\n")
+    assert "ZeroDivisionError: division by zero" in out
+    assert "\x1b" not in out
+    assert err == "zoshyt: cell 1 failed\n"
+
+
+def test_add_run_prints_number_then_output(path: Path) -> None:
+    assert zoshyt("add", path, "--run", stdin="print('hi')") == (0, "1\nhi\n", "")
+
+
+def test_run_mentions_a_plot_and_show_exports_it(path: Path) -> None:
+    store.add_cell(path, PLOT)
+    code, out, _ = zoshyt("run", path, "1")
+    assert code == 0
+    # Matplotlib may first report that it builds its font cache.
+    assert out.endswith(f"[1 plot; save as PNG: zoshyt show {path} 1]\n")
+    code, out, _ = zoshyt("show", path, "1")
+    assert code == 0
+    [saved] = plot_paths(out)
+    import matplotlib.image
+
+    assert matplotlib.image.imread(saved).shape[2] == 4
+
+
+def test_run_markdown_cell_says_there_is_nothing_to_run(path: Path) -> None:
+    store.add_cell(path, "# Title", markdown=True)
+    assert zoshyt("run", path, "1") == (0, "cell 1 is markdown; nothing to run\n", "")
+
+
+def test_run_unknown_cell_is_a_clear_error(path: Path) -> None:
+    store.add_cell(path, "1")
+    code, out, err = zoshyt("run", path, "5")
+    assert (code, out) == (1, "")
+    assert "no cell 5" in err
+
+
+def test_run_all_uses_a_fresh_kernel_and_numbers_cells(path: Path) -> None:
+    store.add_cell(path, "# Title", markdown=True)
+    store.add_cell(path, "print('old' in globals())")
+    store.add_cell(path, "y = 1")
+    store.add_cell(path, "print(y)")
+    _, old = store.add_cell(path, "old = 1")
+    kernel.run_cell(path, old)
+    assert zoshyt("run", path, "--all") == (0, "[2]\nFalse\n[4]\n1\nran 4 cells\n", "")
+
+
+def test_run_all_stops_at_the_first_failure(path: Path) -> None:
+    for source in ("print(1)", "1 / 0", "print(3)"):
+        store.add_cell(path, source)
+    code, out, err = zoshyt("run", path, "--all")
+    assert code == 1
+    assert out.startswith("[1]\n1\n[2]\n")
+    assert err == "zoshyt: cell 2 failed; later cells were not run\n"
+    assert store.load(path).cells[2].outputs == []
+
+
+@pytest.mark.parametrize("presses", [1, 2])
+def test_ctrl_c_exits_nonzero_without_python_traceback(path: Path, presses: int) -> None:
+    # The cell survives the first interrupt only in the two-press case.
+    markers = [path.with_name("started"), path.with_name("ignored")][:presses]
+    after = f"touch({str(markers[-1])!r}); time.sleep(60)" if presses == 2 else "raise"
+    store.add_cell(
+        path,
+        "import time, pathlib\ndef touch(p): pathlib.Path(p).touch()\n"
+        f"try: touch({str(markers[0])!r}); time.sleep(60)\nexcept KeyboardInterrupt: {after}",
+    )
+    argv = [ZOSHYT, "run", str(path), "--all"]
+    process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    for marker in markers:
+        wait_for_file(marker)
+        process.send_signal(signal.SIGINT)
+    out, err = process.communicate(timeout=20)
+    assert process.returncode == 130
+    assert "Traceback" not in err
+    assert err.startswith("zoshyt: ") and "interrupted" in err
+    assert ("KeyboardInterrupt" in out) == (presses == 1)
+
+
+def test_ctrl_c_while_waiting_does_not_report_old_output(
+    path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    old = {"output_type": "error", "ename": "OldError", "evalue": "", "traceback": ["OldError"]}
+    number = with_output(path, "1", old)
+    started = path.with_name("started")
+    source = f"import pathlib, time\npathlib.Path({str(started)!r}).touch(); time.sleep(0.8)"
+    _, busy = store.add_cell(path, source)
+    holder = threading.Thread(target=kernel.run_cell, args=(path, busy))
+    holder.start()
+    wait_for_file(started)
+    threading.Timer(0.2, os.kill, (os.getpid(), signal.SIGINT)).start()
+    assert commands.run(path, number) == 130
+    holder.join()
+    assert capsys.readouterr() == ("", "zoshyt: interrupted; cell 1 was not run\n")
+
+
+def test_run_prints_its_own_output_and_not_that_of_a_later_run(
+    path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    number, cell_id = store.add_cell(path, "print('mine')")
+    real = kernel.execute
+
+    def then_somebody_else(*args: object) -> object:
+        result = real(*args)
+        later = [new_output(**stream("later\n"))]
+        store.set_outputs(path, cell_id, later, 2, source="print('mine')")
+        return result
+
+    monkeypatch.setattr(kernel, "execute", then_somebody_else)
+    assert commands.run(path, number) == 0
+    assert capsys.readouterr() == ("mine\n", "")
+
+
+def test_run_all_lets_no_other_run_in_between(path: Path) -> None:
+    started = path.with_name("started")
+    source = f"import pathlib, time\npathlib.Path({str(started)!r}).touch(); time.sleep(0.5)"
+    store.add_cell(path, source)
+    store.add_cell(path, "print('intruder' in globals())")
+    argv = [ZOSHYT, "run", str(path), "--all"]
+    process = subprocess.Popen(argv, stdout=subprocess.PIPE, text=True)
+    wait_for_file(started)
+    _, other = store.add_cell(path, "intruder = 1")
+    assert kernel.run_cell(path, other) is True
+    assert process.communicate(timeout=20)[0] == "[2]\nFalse\nran 2 cells\n"
+
+
+def test_stop_ends_run_all(path: Path) -> None:
+    started = path.with_name("started")
+    source = f"import pathlib, time\npathlib.Path({str(started)!r}).touch(); time.sleep(60)"
+    store.add_cell(path, source)
+    store.add_cell(path, "print('later')")
+    argv = [ZOSHYT, "run", str(path), "--all"]
+    process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    wait_for_file(started)
+    assert zoshyt("stop", path) == (0, "kernel stopped\n", "")
+    out, err = process.communicate(timeout=20)
+    assert process.returncode != 0
+    assert "later cells were not run" in err
+    assert "[2]" not in out
+
+
+def test_ctrl_c_while_sending_counts_as_interrupted(
+    path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    number, _ = store.add_cell(path, "import time; time.sleep(30)")
+    real, sent = ZMQSocketChannel.send, []
+
+    def interrupted(self: ZMQSocketChannel, message: dict) -> None:
+        real(self, message)
+        if message["header"]["msg_type"] == "execute_request" and not sent:
+            sent.append(message)
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(ZMQSocketChannel, "send", interrupted)
+    assert commands.run(path, number) == 130
+    assert capsys.readouterr().err == "zoshyt: cell 1 was interrupted\n"
+
+
+# show
+
+
+def test_show_prints_cells_with_numbers_source_and_output(path: Path) -> None:
+    store.add_cell(path, "# Title", markdown=True)
+    with_output(path, "print('hi')", stream("hi\n"))
+    store.add_cell(path, "x = 1")
+    everything = (
+        "[1] markdown\n# Title\n\n[2] code\nprint('hi')\n--- output\nhi\n\n[3] code\nx = 1\n"
+    )
+    assert zoshyt("show", path) == (0, everything, "")
+    assert zoshyt("show", path, "3") == (0, "[3] code\nx = 1\n", "")
+
+
+@pytest.fixture
+def pane(path: Path) -> Iterator[Publisher]:
+    publisher = Publisher(path)
+    yield publisher
+    publisher.close()
+
+
+def test_show_selected_prints_the_cell_like_show_with_its_number(
+    path: Path, pane: Publisher
+) -> None:
+    store.add_cell(path, "x = 1")
+    number = with_output(path, "plot", stream("hi\n"), png(plot_data()))
+    pane.set(store.load(path).cells[1].id)
+    code, out, err = zoshyt("show", path, "--selected")
+    assert (code, err) == (0, "")
+    assert out.startswith("[2] code\nplot\n--- output\nhi\n[plot: /")
+    assert out == zoshyt("show", path, str(number))[1]
+
+
+def test_show_selected_follows_the_cell_when_others_go(path: Path, pane: Publisher) -> None:
+    for source in ("a", "b", "c"):
+        store.add_cell(path, source)
+    nb = store.load(path)
+    pane.set(nb.cells[2].id)
+    del nb.cells[0]
+    nbformat.write(nb, path)
+    assert zoshyt("show", path, "--selected") == (0, "[2] code\nc\n", "")
+
+
+def test_show_selected_after_the_cell_was_deleted_is_a_clear_error(
+    path: Path, pane: Publisher
+) -> None:
+    store.add_cell(path, "a")
+    pane.set("deleted")
+    code, out, err = zoshyt("show", path, "--selected")
+    assert (code, out) == (1, "")
+    assert err == f"zoshyt: {path}: the selected cell is no longer in the notebook\n"
+
+
+def test_show_selected_without_a_pane_is_a_clear_error(path: Path) -> None:
+    store.add_cell(path, "a")
+    code, out, err = zoshyt("show", path, "--selected")
+    assert (code, out) == (1, "")
+    assert err == f"zoshyt: {path}: not open in a pane\n"
+
+
+def test_show_selected_of_a_missing_notebook_says_so(path: Path) -> None:
+    assert zoshyt("show", path, "--selected") == (1, "", f"zoshyt: {path}: not found\n")
+
+
+STYLER = "<pandas.io.formats.style.Styler at 0x1>"
+STYLED = (
+    "<style>#T { color: red }</style><table><caption>Spend\x1b[2J</caption><thead>"
+    "<tr><th>&nbsp;</th><th>spend</th><th>on</th></tr></thead><tbody>"
+    "<tr><th>JK  \x1b[31mBOOST\x1b[0m</th><td>$6,291</td><td>yes</td></tr>"
+    "<tr><th>日本</th><td>$42</td><td></td></tr></tbody></table>"
+)
+STYLED_TEXT = "Spend\n          spend   on\nJK BOOST  $6,291  yes\n日本      $42\n"
+
+
+def html(html: str, **plain: str) -> dict:
+    data = {"text/html": html} | {f"text/{kind}": text for kind, text in plain.items()}
+    return {"output_type": "display_data", "data": data}
+
+
+@pytest.mark.parametrize("text", [{"plain": STYLER}, {}], ids=["repr", "missing"])
+def test_show_prints_a_styled_table_as_text(path: Path, text: dict[str, str]) -> None:
+    with_output(path, "table", html(STYLED, **text))
+    assert zoshyt("show", path) == (0, f"[1] code\ntable\n--- output\n{STYLED_TEXT}", "")
+
+
+@pytest.mark.parametrize(
+    ("count", "note"), [(60, []), (61, ["… 1 more row"]), (100, ["… 40 more rows"])]
+)
+def test_show_prints_both_ends_of_a_long_styled_table(
+    path: Path, count: int, note: list[str]
+) -> None:
+    names = [f"name {i}" for i in range(count)]
+    rows = "".join(f"<tr><td>{name}</td></tr>" for name in names)
+    head = "<thead><tr><th>head</th></tr></thead>"
+    with_output(path, "table", html(f"<table>{head}{rows}</table>", plain=STYLER))
+    shown = zoshyt("show", path)[1].splitlines()[3:]
+    assert shown == ["head", *names[:30], *note, *names[-30:]]
+
+
+def test_show_does_not_pad_a_column_to_a_very_long_cell(path: Path) -> None:
+    long = "x" * 5000
+    rows = "".join(f"<tr><td>{name}</td><td>1</td></tr>" for name in ("a", "b" * 100, long))
+    with_output(path, "table", html(f"<table>{rows}</table>", plain=STYLER))
+    shown = zoshyt("show", path)[1].splitlines()[3:]
+    assert shown == [f"a{' ' * 99}  1", f"{'b' * 100}  1", f"{long}  1"]
+
+
+def test_show_prints_the_text_beside_a_table(path: Path) -> None:
+    beside = f"<p>only\npartial\x1b[2J data</p>{STYLED}<p>100 rows × 3 columns</p>"
+    with_output(path, "table", html(beside, plain=STYLER))
+    shown = zoshyt("show", path)[1].split("--- output\n")[1]
+    assert shown == f"only partial data\n{STYLED_TEXT}100 rows × 3 columns\n"
+
+
+@pytest.mark.parametrize(
+    ("output", "shown"),
+    [
+        (html(STYLED, plain="   a\n0  1"), "   a\n0  1"),
+        (html("<b>bold</b>", plain="<Thing at 0x1>"), "<Thing at 0x1>"),
+        (html("<b>bold</b>"), "[output without text: text/html]"),
+        (html("<table><tr><td><![note]</td></tr></table>", plain=STYLER), STYLER),
+    ],
+    ids=["data frame", "no table", "no table or text", "broken"],
+)
+def test_show_prints_other_html_as_its_text(path: Path, output: dict, shown: str) -> None:
+    with_output(path, "x", output)
+    assert zoshyt("show", path)[1] == f"[1] code\nx\n--- output\n{shown}\n"
+
+
+def test_run_prints_a_styled_table_as_text(path: Path) -> None:
+    source = "from IPython.display import display\n"
+    source += f"display({{'text/html': {STYLED!r}, 'text/plain': {STYLER!r}}}, raw=True)"
+    store.add_cell(path, source)
+    assert zoshyt("run", path, "1") == (0, STYLED_TEXT, "")
+
+
+def test_show_plots_have_stable_private_files_and_old_ones_go(path: Path) -> None:
+    good = plot_data()
+    number, cell_id = store.add_cell(path, "plots")
+    two = [new_output(**png(good)), new_output(**png(good))]
+    store.set_outputs(path, cell_id, two, 1, source="plots")
+    first = plot_paths(zoshyt("show", path)[1])
+    assert len(first) == 2
+    assert plot_paths(zoshyt("show", path, str(number))[1]) == first
+    folder = first[0].parent
+    assert stat.S_IMODE(folder.stat().st_mode) == 0o700
+    assert stat.S_IMODE(folder.parent.stat().st_mode) == 0o700
+    store.set_outputs(path, cell_id, two[:1], 1, source="plots")
+    zoshyt("show", path)
+    assert list(folder.iterdir()) == first[:1]
+
+
+def test_show_one_cell_keeps_the_plots_of_others(path: Path) -> None:
+    for _ in range(11):
+        with_output(path, "plot", png(plot_data()))
+    paths = plot_paths(zoshyt("show", path)[1])
+    assert len(set(paths)) == 11
+    zoshyt("show", path, "1")
+    assert all(p.exists() for p in paths)
+
+
+@pytest.mark.parametrize("data", ["not base64!", "aGVsbG8=", "é", "truncated"])
+def test_show_reports_invalid_png_and_goes_on(path: Path, data: str) -> None:
+    bad = plot_data()[:40] if data == "truncated" else data
+    with_output(path, "plot", png(bad), stream("after\n"))
+    code, out, err = zoshyt("show", path)
+    assert (code, err) == (0, "")
+    assert out.endswith("[plot: invalid PNG data, not saved]\nafter\n")
+    assert plot_paths(out) == []
+
+
+def test_show_refuses_a_plot_folder_that_others_can_write(path: Path, tmp_path: Path) -> None:
+    folder = tmp_path / "tmp" / f"zoshyt-{os.getuid()}"
+    folder.mkdir()
+    folder.chmod(0o777)
+    with_output(path, "plot", png(plot_data()))
+    code, _, err = zoshyt("show", path)
+    assert code == 1
+    assert str(folder) in err
+
+
+def test_show_deletes_nothing_through_a_planted_link(path: Path, tmp_path: Path) -> None:
+    other = tmp_path / "other"
+    (other / store.runtime_path(path, "").name).mkdir(parents=True)
+    precious = other / store.runtime_path(path, "").name / "1-1.png"
+    precious.touch()
+    (tmp_path / "tmp" / f"zoshyt-{os.getuid()}").symlink_to(other)
+    store.add_cell(path, "1")
+    assert zoshyt("show", path)[0] == 0
+    assert precious.exists()
+
+
+def test_show_does_not_load_jupyter_client_or_rich(path: Path) -> None:
+    with_output(path, "1", html(STYLED, plain=STYLER))
+    code = (
+        "import sys; from zoshyt.cli import main; main(sys.argv[1:]);"
+        "sys.exit(any(m in sys.modules for m in ('jupyter_client', 'rich')))"
+    )
+    argv = [sys.executable, "-c", code, "show", str(path)]
+    assert subprocess.run(argv, capture_output=True).returncode == 0
+
+
+def plot_data() -> str:
+    """Return a valid 1x1 PNG in base64."""
+    return (
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJ"
+        "RU5ErkJggg=="
+    )
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("\x1b[31mred\x1b[0m", "red"),
+        ("\x1b]8;;http://x\x07link\x1b]8;;\x1b\\", "link"),
+        ("\x1b(Bplain\x1b7\x07\x00", "plain"),
+        ("10%\r50%\r100%\ndone", "100%\ndone"),
+        ("10%\r100%\r", "100%"),
+        ("10%\r\x1b[K100%", "100%"),
+        ("windows\r\nlines\r\n", "windows\nlines\n"),
+        ("tab\tand зошит", "tab\tand зошит"),
+    ],
+)
+def test_plain_text(raw: str, expected: str) -> None:
+    assert commands.plain(raw) == expected
+
+
+# stop
+
+
+def test_stop_ends_the_kernel(path: Path) -> None:
+    _, cell_id = store.add_cell(path, "x = 1")
+    kernel.run_cell(path, cell_id)
+    assert zoshyt("stop", path) == (0, "kernel stopped\n", "")
+    assert kernel.interrupt(path) is False
+    assert zoshyt("stop", path) == (0, "no kernel was running\n", "")
+
+
+@pytest.mark.parametrize(
+    ("name", "shown"),
+    [("my plots.ipynb", "'{folder}/my plots.ipynb'"), ("a\x1b[31mb.ipynb", "'{folder}/ab.ipynb'")],
+)
+def test_the_plot_hint_is_a_clean_command(path: Path, name: str, shown: str) -> None:
+    outputs = [new_output(**png("x"))]
+    [line] = commands._run_lines(path.with_name(name), 2, outputs)
+    command = f"zoshyt show {shown.format(folder=path.parent)} 2"
+    assert line == f"[1 plot; save as PNG: {command}]"

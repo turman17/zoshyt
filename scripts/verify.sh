@@ -1,35 +1,51 @@
 #!/usr/bin/env bash
-# Fast checks: lint, types, unit tests. Agents run this before saying done, and the
-# agent-kit Stop hook runs it automatically. Keep it under ~60s; edit freely for this project.
+# Fast checks: lint, format, tests. Agents run this before saying done, and the
+# agent-kit Stop hook runs it automatically. Keep it under ~60s.
+# The parts run side by side; only failed ones print their output.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 export CI=1
+
+# Once, first: parallel `uv run` calls would each try to update the environment.
+uv sync --quiet || exit 1
+
+logs=$(mktemp -d) || exit 1
+trap 'rm -rf "$logs"' EXIT
+names=() pids=()
+
+# Background jobs of a script ignore Ctrl+C (SIGINT), and so would the programs under test.
+normal_sigint='import os, signal, sys
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+os.execvp(sys.argv[1], sys.argv[1:])'
+
+part() {
+  local name=$1
+  shift
+  echo "→ $name: $*"
+  uv run --no-sync python -c "$normal_sigint" "$@" >"$logs/$name" 2>&1 &
+  names+=("$name") pids+=($!)
+}
+tests() {
+  local name=$1
+  shift
+  part "$name" python -m pytest -q -x -p no:cacheprovider "$@"
+}
+
+part lint ruff check .
+part format ruff format --check .
+tests kernel tests/test_kernel.py
+tests commands tests/test_commands.py
+tests e2e tests/test_e2e.py
+tests rest --ignore=tests/test_kernel.py --ignore=tests/test_commands.py --ignore=tests/test_e2e.py
+
 fail=0
-ran=0
-run() { ran=1; echo "→ $*"; "$@" || fail=1; }
-
-if [ -f package.json ]; then
-  pm=npm
-  [ -f pnpm-lock.yaml ] && pm=pnpm
-  [ -f yarn.lock ] && pm=yarn
-  { [ -f bun.lock ] || [ -f bun.lockb ]; } && pm=bun
-  scripts=$(node -p "Object.keys(require('./package.json').scripts||{}).join(' ')" 2>/dev/null)
-  for s in lint typecheck test; do
-    case " $scripts " in *" $s "*) run "$pm" run "$s" ;; esac
-  done
-fi
-
-if [ -f pyproject.toml ] || [ -f requirements.txt ]; then
-  py=""
-  [ -f uv.lock ] && py="uv run"
-  if grep -qs 'ruff' pyproject.toml && { [ -n "$py" ] || command -v ruff >/dev/null; }; then run $py ruff check .; fi
-  if [ -d tests ] || [ -d test ]; then run $py pytest -q -x; fi
-fi
-
-[ -f go.mod ] && { run go vet ./...; run go test ./...; }
-[ -f Cargo.toml ] && run cargo test -q
-[ -f Package.swift ] && run swift test
-[ -f pubspec.yaml ] && { run dart analyze; [ -d test ] && run flutter test; }
-
-[ "$ran" = 1 ] || echo "verify.sh: no checks detected - edit scripts/verify.sh for this project" >&2
+for i in "${!pids[@]}"; do
+  if wait "${pids[$i]}"; then
+    echo "✓ ${names[$i]}: $(tail -n 1 "$logs/${names[$i]}")"
+  else
+    fail=1
+    echo "✗ ${names[$i]}"
+    cat "$logs/${names[$i]}"
+  fi
+done
 exit $fail

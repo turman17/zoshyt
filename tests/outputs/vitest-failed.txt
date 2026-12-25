@@ -1,0 +1,53 @@
+
+ RUN  v5.1.2 /work/vt
+
+stdout | calc.test.js > calc > has 2 failed > 3 passed
+hello
+
+ ❯ calc.test.js (3 tests | 2 failed) 6ms
+   ❯ calc (3)
+     × has 2 failed > 3 passed 4ms
+     ❯ deep (1)
+       × throws 0ms
+
+⎯⎯⎯⎯⎯⎯⎯ Failed Tests 2 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  calc.test.js > calc > has 2 failed > 3 passed
+AssertionError: expected { a: 1 } to deeply equal { a: 2 }
+
+- Expected
++ Received
+
+  {
+-   "a": 2,
++   "a": 1,
+  }
+
+ ❯ calc.test.js:4:80
+      2| describe('calc', () => {
+      3|   it('adds', () => expect(1 + 2).toBe(3))
+      4|   it('has 2 failed > 3 passed', () => { console.log('hello'); expect({…
+       |                                                                                ^
+      5|   describe('deep', () => { it('throws', () => { throw new Error('no da…
+      6| })
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/2]⎯
+
+ FAIL  calc.test.js > calc > deep > throws
+Error: no database
+ ❯ calc.test.js:5:55
+      3|   it('adds', () => expect(1 + 2).toBe(3))
+      4|   it('has 2 failed > 3 passed', () => { console.log('hello'); expect({…
+      5|   describe('deep', () => { it('throws', () => { throw new Error('no da…
+       |                                                       ^
+      6| })
+      7|
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/2]⎯
+
+
+ Test Files  1 failed | 1 passed (2)
+      Tests  2 failed | 2 passed | 1 skipped | 1 todo (6)
+   Start at  11:55:41
+   Duration  88ms (transform 39%, import 29%, tests 21%, worker 11%)
+

@@ -1,0 +1,3 @@
+ok  	example.com/shop/calc	0.211s
+?   	example.com/shop/empty	[no test files]
+ok  	example.com/shop/text	(cached)

@@ -1,0 +1,15 @@
+=== RUN   TestA
+=== PAUSE TestA
+=== RUN   TestB
+=== PAUSE TestB
+=== CONT  TestA
+=== CONT  TestB
+=== NAME  TestA
+    p_test.go:5: a
+=== NAME  TestB
+    p_test.go:6: b is wrong
+--- PASS: TestA (0.00s)
+--- FAIL: TestB (0.00s)
+FAIL
+FAIL	example.com/shop/par	0.328s
+FAIL

@@ -1,0 +1,45 @@
+FuuuF.                                                                   [100%]
+=================================== FAILURES ===================================
+__________________________________ test_deep ___________________________________
+
+    def test_deep():
+        print("===== 9 failed, 9 passed in 9.00s =====")
+        print("test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out")
+>       outer()
+
+test_deep.py:12: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+test_deep.py:6: in outer
+    inner(3)
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+value = 3
+
+    def inner(value):
+>       raise ValueError(f"bad {value}\nFAILED second line\n9 failed in 1.00s")
+E       ValueError: bad 3
+E       FAILED second line
+E       9 failed in 1.00s
+
+test_deep.py:2: ValueError
+----------------------------- Captured stdout call -----------------------------
+===== 9 failed, 9 passed in 9.00s =====
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+_________________________ test_subtests [number] (n=1) _________________________
+
+subtests = <_pytest.subtests.Subtests object at 0x108f2e720>
+
+    def test_subtests(subtests):
+        for n in range(3):
+            with subtests.test(msg="number", n=n):
+>               assert n != 1
+E               assert 1 != 1
+
+test_deep.py:18: AssertionError
+________________________________ test_subtests _________________________________
+contains 1 failed subtest
+=========================== short test summary info ============================
+FAILED test_deep.py::test_deep - ValueError: bad 3
+SUBFAILED[number] (n=1) test_deep.py::test_subtests - assert 1 != 1
+FAILED test_deep.py::test_subtests - contains 1 failed subtest
+3 failed, 1 passed, 2 subtests passed in 0.02s

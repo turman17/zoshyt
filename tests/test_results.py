@@ -1,0 +1,321 @@
+"""The outputs in `tests/outputs/` are real, except those with `handwritten` in their name."""
+
+import time
+from pathlib import Path
+
+import pytest
+
+from zoshyt.results import Result, read
+
+OUTPUTS = Path(__file__).parent / "outputs"
+CUT = ["pytest-failed", "cargo-failed-all", "go-failed-v", "vitest-failed", "jest-failed"]
+
+
+def output(name: str) -> bytes:
+    return (OUTPUTS / f"{name}.txt").read_bytes()
+
+
+CALC = "test_calc.py::"
+PYTEST_NAMES = (
+    f"{CALC}test_text[b - c]",
+    f"{CALC}test_text[d e]",
+    f"{CALC}TestGroup::test_inside",
+    f"{CALC}test_fixture",
+)
+VITEST_NAMES = (
+    "calc.test.js > calc > has 2 failed > 3 passed",
+    "calc.test.js > calc > deep > throws",
+)
+JEST_NAMES = ("calc › has 2 failed > 3 passed", "calc › deep › throws")
+
+
+@pytest.mark.parametrize(
+    ("name", "passed"),
+    [
+        ("pytest-passed", 5),
+        ("pytest-passed-q", 5),
+        ("pytest-passed-v", 5),
+        ("cargo-passed", 6),
+        ("cargo-passed-q", 6),
+        ("go-passed", None),  # without -v, go does not say how many
+        ("go-passed-v", 7),
+        ("vitest-passed", 1),
+        ("jest-passed", 1),
+    ],
+)
+def test_passed(name: str, passed: int | None) -> None:
+    assert read(output(name), 0) == Result(passed, 0, (), 0, "")
+
+
+@pytest.mark.parametrize(
+    ("name", "passed", "failed", "names", "first", "last"),
+    [
+        ("pytest-failed", 7, 4, PYTEST_NAMES, "ERROR at setup of", "test_calc.py:25: RuntimeError"),
+        ("pytest-failed-q", 7, 4, PYTEST_NAMES, "ERROR at setup of", "py:25: RuntimeError"),
+        ("pytest-failed-x", 2, 1, PYTEST_NAMES[:1], "test_text[b - c]", "captured b - c"),
+        ("pytest-failed-v-color", 7, 4, PYTEST_NAMES, "ERROR at setup of", "RuntimeError"),
+        ("pytest-failed-short", 2, 4, (), "ERROR at setup of", "RuntimeError: no database"),
+        ("pytest-failed-no-tb", 2, 4, PYTEST_NAMES, "..FFFEsxX", "1 error in 0.01s"),
+        (
+            "pytest-failed-line",
+            2,
+            4,
+            PYTEST_NAMES,
+            "ERROR at setup of",
+            "RuntimeError: no database",
+        ),
+        ("pytest-collection", 0, 1, ("test_import.py",), "ERROR collecting", "'missing_module'"),
+        (
+            "pytest-collection-continue",
+            5,
+            1,
+            ("test_import.py",),
+            "ERROR collecting",
+            "'missing_module'",
+        ),
+        ("pytest-no-summary", None, None, PYTEST_NAMES, "ERROR at setup of", "RuntimeError"),
+        (
+            "pytest-subtests",
+            1,
+            3,
+            ("test_deep.py::test_deep", "test_deep.py::test_subtests"),
+            " test_deep ",
+            "Captured stdout call",
+        ),
+        (
+            "pytest-xdist-handwritten",
+            2,
+            1,
+            PYTEST_NAMES[:1],
+            "test_text[b - c]",
+            "test_calc.py:15: AssertionError",
+        ),
+        ("cargo-failed", 2, 1, ("tests::prices",), "---- tests::prices stdout", "right: 5"),
+        (
+            "cargo-failed-all",
+            4,
+            2,
+            ("tests::prices", "closes"),
+            "---- tests::prices stdout",
+            "right: 5",
+        ),
+        ("cargo-failed-q", 4, 2, ("tests::prices", "closes"), "---- tests::prices", "right: 5"),
+        (
+            "cargo-failed-color",
+            4,
+            2,
+            ("tests::prices", "closes"),
+            "---- tests::prices",
+            "note: run",
+        ),
+        ("go-failed", None, 2, ("TestTable/case_2", "TestSub"), "--- FAIL: TestTable", "want 3"),
+        (
+            "go-failed-v",
+            5,
+            2,
+            ("TestTable/case_2", "TestSub"),
+            "=== RUN   TestTable/case_2",
+            "--- FAIL: TestTable/case_2",
+        ),
+        ("go-parallel-v", 1, 1, ("TestB",), "=== RUN   TestB", "--- FAIL: TestB"),
+        ("go-panic", None, 1, ("TestPanics",), "--- FAIL: TestPanics", "testing.go:2260"),
+        ("go-panic-v", 3, 1, ("TestPanics",), "=== RUN   TestPanics", "testing.go:2260"),
+        ("go-build", None, 1, ("example.com/shop/build",), "# example.com", "undefined: undefined"),
+        ("go-timeout", None, 1, ("example.com/shop/hang",), "panic: test timed", "testing.go:2260"),
+        ("vitest-failed", 2, 2, VITEST_NAMES, "FAIL  calc.test.js", "})"),
+        ("vitest-failed-color", 2, 2, VITEST_NAMES, "FAIL", "})"),
+        ("vitest-verbose", 2, 2, VITEST_NAMES, "FAIL  calc.test.js", "})"),
+        ("vitest-import", 1, 1, ("import.test.js",), "FAIL  import.test.js", "2|"),
+        ("jest-failed", 2, 2, JEST_NAMES, "● calc › has 2", "(calc.test.js:3:80)"),
+        ("jest-failed-color", 2, 2, JEST_NAMES, "calc › has 2", "calc.test.js"),
+        ("jest-verbose", 2, 2, JEST_NAMES, "● calc › has 2", "(calc.test.js:3:80)"),
+        ("jest-import", 1, 1, ("import.test.js",), "● Test suite failed", "(import.test.js:1:24)"),
+    ],
+)
+def test_failed(
+    name: str, passed: int | None, failed: int | None, names: tuple[str, ...], first: str, last: str
+) -> None:
+    result = read(output(name), 1)
+    assert (result.passed, result.failed) == (passed, failed)
+    assert (result.names, result.more) == (names, 0)
+    lines = result.excerpt.split("\n")
+    assert first in lines[0]
+    assert last in lines[-1]
+    assert len(lines) <= 60
+
+
+@pytest.mark.parametrize("name", ["cargo-build", "pytest-usage", "vitest-none", "pytest-no-tests"])
+def test_no_tests_and_other_tools_show_the_last_lines(name: str) -> None:
+    result = read(output(name), 1)
+    assert (result.failed, result.names) == (None, ())
+    assert result.excerpt.split("\n") == output(name).decode().strip("\n").split("\n")[-20:]
+
+
+def test_go_shows_the_log_of_the_failed_case_only() -> None:
+    assert read(output("go-failed-v"), 1).excerpt.split("\n") == [
+        "=== RUN   TestTable/case_2",
+        "    calc_test.go:10: checking 2",
+        "    calc_test.go:12: got 2, want 3",
+        "--- FAIL: TestTable (0.00s)",
+        "    --- FAIL: TestTable/case_2 (0.00s)",
+    ]
+
+
+@pytest.mark.parametrize("name", ["pytest-failed-v-color", "vitest-failed-color", "cargo-failed"])
+def test_the_excerpt_is_a_part_of_the_output_as_it_was(name: str) -> None:
+    assert read(output(name), 1).excerpt in output(name).decode()
+
+
+def test_colours_are_kept() -> None:
+    assert "\x1b[31m" in read(output("pytest-failed-v-color"), 1).excerpt
+
+
+def test_a_message_that_looks_like_a_summary_makes_the_counts_unsure() -> None:
+    result = read(output("pytest-failed-ci"), 1)  # with CI=1 messages have all their lines
+    assert (result.passed, result.failed) == (None, None)
+    assert result.names == ("test_deep.py::test_deep", "test_deep.py::test_subtests")
+
+
+VERIFY = (
+    "→ kernel: python -m pytest -q\n✓ lint: All checks passed!\n✓ kernel: 44 passed in 25.52s\n"
+)
+
+
+def test_parts_of_verify_are_added_up() -> None:
+    passed = VERIFY + "✓ rest: 300 passed, 2 skipped in 61.00s (0:01:01)\n"
+    assert read(passed.encode(), 0) == Result(344, 0, (), 0, "")
+    failed = (
+        VERIFY.encode()
+        + "✗ rest\n".encode()
+        + output("pytest-failed-q")
+        + b"\xe2\x9c\x93 a: 1 passed in 1.00s\n"
+    )
+    result = read(failed, 1)
+    assert (result.passed, result.failed, result.names) == (52, 4, PYTEST_NAMES)
+
+
+def test_different_tools_are_added_up() -> None:
+    names = ["pytest-failed", "cargo-failed-all", "go-failed-v", "vitest-failed", "jest-import"]
+    result = read(b"".join(map(output, names)), 1)
+    assert (result.passed, result.failed) == (7 + 4 + 5 + 2 + 1, 4 + 2 + 2 + 2 + 1)
+    assert (len(result.names), result.more) == (10, 1)
+    assert "ERROR at setup" in result.excerpt
+
+
+@pytest.mark.parametrize("first", ["pytest-failed", "pytest-failed-x", "pytest-passed-q", *CUT[1:]])
+def test_two_runs_are_added_up(first: str) -> None:
+    for second in ["pytest-failed-no-tb", "pytest-collection", "cargo-passed", *CUT]:
+        both = read(output(first) + output(second), 1)
+        one, two = read(output(first), 1), read(output(second), 1)
+        assert both.passed == (one.passed or 0) + (two.passed or 0), second
+        assert both.failed == ((one.failed or 0) + (two.failed or 0) or None), second
+
+
+def test_runs_that_cannot_be_told_apart_are_unsure() -> None:
+    result = read(output("pytest-failed-short") + output("pytest-failed-no-tb"), 1)
+    assert (result.passed, result.failed) == (None, None)
+
+
+def test_an_unknown_part_makes_the_sum_unknown() -> None:
+    result = read(output("pytest-passed") + output("go-passed"), 0)
+    assert (result.passed, result.failed) == (None, 0)
+
+
+def test_counts_that_contradict_the_exit_code_are_dropped() -> None:
+    assert read(output("pytest-failed"), 0) == Result(None, None, (), 0, "")
+    result = read(output("pytest-passed"), 1)  # such as too little coverage
+    assert (result.passed, result.failed) == (5, None)
+    assert "5 passed" in result.excerpt
+
+
+@pytest.mark.parametrize("name", CUT)
+def test_a_cut_output_never_gives_more_than_the_whole(name: str) -> None:
+    lines = output(name).split(b"\n")
+    whole = read(output(name), 1)
+    assert whole.passed is not None and whole.failed is not None
+    for end in range(len(lines)):
+        for kept in (lines[:end], lines[end:]):
+            result = read(b"\n".join(kept), 1)
+            assert (result.passed or 0) <= whole.passed
+            assert (result.failed or 0) <= whole.failed
+
+
+def test_a_run_that_was_killed_has_no_counts() -> None:
+    cut = output("pytest-failed").rpartition(b"====")[0].rpartition(b"\n")[0]
+    result = read(cut + b"\n" + output("cargo-passed"), 1)
+    assert (result.passed, result.failed) == (None, None)
+
+
+def test_test_output_inside_a_failure_is_not_counted() -> None:
+    inner = output("jest-failed") + output("cargo-passed") + b"3 passed in 0.10s\n"
+    whole = output("pytest-failed").replace(b"captured d e\n", inner)
+    result = read(whole, 1)
+    assert (result.passed, result.failed, result.names) == (7, 4, PYTEST_NAMES)
+
+
+def test_pytest_inside_pytest_is_unsure() -> None:
+    whole = output("pytest-failed").replace(b"captured d e\n", output("pytest-failed"))
+    result = read(whole, 1)
+    assert (result.passed, result.failed) == (None, None)
+
+
+def test_windows_line_ends_and_progress_lines() -> None:
+    text = b"collecting 1\rcollecting 2\r" + output("pytest-failed-q").replace(b"\n", b"\r\n")
+    assert read(text, 1).passed == 7
+    assert "\r" not in read(text, 1).excerpt
+
+
+def test_a_long_failure_keeps_its_start_and_end() -> None:
+    body = b"".join(b"    line %d\n" % n for n in range(500))
+    text = output("pytest-failed-x").replace(b"text = 'b - c'\n", body)
+    lines = read(text, 1).excerpt.split("\n")
+    assert len(lines) == 60
+    assert "test_text[b - c]" in lines[0]
+    assert "E       AssertionError: assert 'b - c' == 'a'" in lines
+    assert lines[-1] == "test_calc.py:15: AssertionError"  # captured output goes first
+
+
+def test_long_lines_are_cut() -> None:
+    excerpt = read(b"\x1b[31mwide " * 200_000 + b"\nend\n", 1).excerpt
+    assert len(excerpt) <= 20_000
+    assert excerpt.endswith("\nend")
+    many = b"".join(b"x" * 5000 + b"\n" for _ in range(30))
+    assert len(read(many, 1).excerpt) <= 20_000
+
+
+def test_empty_and_binary_output() -> None:
+    assert read(b"", 0) == Result(None, None, (), 0, "")
+    assert read(b"", 1) == Result(None, None, (), 0, "")
+    assert read(b"\xff\xfe\x00oh\n", 1).excerpt.endswith("oh")
+
+
+@pytest.mark.parametrize(
+    "piece",
+    [
+        b"\n",
+        b"\x1bP",
+        b"\x1b[",
+        b"\x1b]",
+        b"\r",
+        b"=",
+        b"= ",
+        b"_ ",
+        b"1 failed, ",
+        b"failures:\n",
+        b"failures:\n    a\n",
+        b"running 1 test\n",
+        b"--- FAIL: a (0.00s)\n",
+        b"=== RUN   a\n",
+        b"=== FAILURES ===\n_ a _\n",
+        b"FAILED a.py::b[ - \n",
+        b"FAIL a.js\n  \xe2\x97\x8f a\n",
+        b"    " * 20 + b"--- FAIL: a/" + b"b/" * 50 + b" (0.00s)\n",
+    ],
+)
+def test_hostile_text_takes_linear_time(piece: bytes) -> None:
+    text = piece * (1_000_000 // len(piece))
+    start = time.perf_counter()
+    result = read(text, 1)
+    assert time.perf_counter() - start < 5
+    assert len(result.names) <= 10
+    assert len(result.excerpt) <= 20_000

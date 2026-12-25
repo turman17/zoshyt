@@ -1,0 +1,29 @@
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+   Compiling shop v0.1.0 (/work/cg)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.88s
+     Running unittests src/lib.rs (target/debug/build/shop/69f47ab5f7730117/out/shop-69f47ab5f7730117)
+
+running 4 tests
+test tests::slow ... ignored
+test tests::adds ... ok
+test tests::panics - should panic ... ok
+test tests::prices ... FAILED
+
+failures:
+
+---- tests::prices stdout ----
+looking at prices
+
+thread 'tests::prices' (12746600) panicked at src/lib.rs:17:9:
+assertion `left == right` failed
+  left: 4
+ right: 5
+
+
+failures:
+    tests::prices
+
+test result: FAILED. 2 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `--lib`

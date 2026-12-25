@@ -4,22 +4,35 @@ The only module that knows `merman`. Import it only in the helper process of `pi
 library is large and young, and what it reads is untrusted.
 """
 
+import copy
+import io
 import json
 import math
 import re
+import unicodedata
+from contextlib import suppress
 from datetime import date
 from xml.etree import ElementTree
 
 import merman
-from PIL import ImageColor
+import resvg_py
+from PIL import Image, ImageColor
 
 LETTER = 16  # pixels: the size of the text in a diagram that does not choose another
 
 _FONTS = "Helvetica, Arial, Liberation Sans, DejaVu Sans, sans-serif"
 _RED = "#d04545"
+_SVG = "{http://www.w3.org/2000/svg}"
+_XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
+_SHAPES = {
+    f"{_SVG}{name}"
+    for name in ("rect", "path", "circle", "ellipse", "polygon", "polyline", "line", "image")
+}
+_MARGIN = 8  # pixels, beside text that needed more room
+_MAX_ROOM = 5000  # pixels, on each side
+_MAX_MEASURED = 2_000_000  # pixels of the picture that shows where text is
 _TEXT_CONTRAST = 4.5
 _LINE_CONTRAST = 3.3  # below 3 the library replaces the colour of lines by black or white
-_SVG = "{http://www.w3.org/2000/svg}"
 _FRONT_MATTER = re.compile(r"\A\s*---[ \t]*\r?\n.*?\n[ \t]*---[ \t]*(?:\r?\n|\Z)", re.S)
 _DIRECTIVE = re.compile(r"%%\{.*?\}%%", re.S)
 _SECTION = re.compile(r"^[ \t]*section[ \t]+(.*)", re.M)
@@ -29,6 +42,14 @@ _DATE_SIZE = 12  # pixels, below a Gantt chart
 # Without the name of a theme the library ignores the colours of a diagram. Added at the end, so
 # that no line number changes.
 _USE_BASE = '\n%%{init: {"theme": "base"}}%%'
+_OWN_BACKGROUND = re.compile(r"""(?<![\w-])background["']?\s*:\s*["']?(#?\w+)""")
+_MEASURE = merman.MermanTextMeasurementOperation
+_MEASURED = {  # the widths that boxes are made for, and the kind of answer that each needs
+    _MEASURE.MERMAID_CALCULATE_TEXT_DIMENSIONS: merman.MermanTextMeasurementResultKind.METRICS,
+    _MEASURE.TSPAN_B_BOX_WIDTH: merman.MermanTextMeasurementResultKind.LENGTH,
+    _MEASURE.RAW_B_BOX_WIDTH: merman.MermanTextMeasurementResultKind.LENGTH,
+    _MEASURE.CANVAS_MEASURE_TEXT_WIDTH: merman.MermanTextMeasurementResultKind.LENGTH,
+}
 _MAX_REASON = 120  # characters
 
 
@@ -55,6 +76,7 @@ def to_svg(source: str, colour: str, background: str) -> ElementTree.Element:
     except merman.MermanError.Binding as e:
         raise DiagramError(_reason(e, source)) from e
     _correct(root)
+    _make_room(root)
     if own is None:
         _soften(root, colour)
         # What the grid of a Gantt chart and the boxes of a sequence are drawn in.
@@ -71,7 +93,70 @@ def _render(source: str, config: dict[str, object]) -> str:
         "fixed_today": date.today().isoformat(),  # the library does not look at the clock
         "site_config": config,  # the settings of the diagram itself go before these
     }
-    return merman.Merman().render_svg(source, json.dumps(options))
+    services = merman.MermanEngineServices().with_text_measurer(_Measurer())
+    with merman.MermanEngine(None, services) as engine:
+        return engine.render_svg(source, json.dumps(options))
+
+
+class _Measurer(merman.MermanTextMeasurer):
+    """Tells the library how wide text is drawn: its own guess is too narrow for capitals."""
+
+    def measure(
+        self, request: merman.MermanTextMeasureRequest
+    ) -> merman.MermanTextMeasureResult | None:
+        kind = _MEASURED.get(request.operation)
+        if kind is None or request.font_weight not in (None, "400", "normal"):
+            return None  # the library measures it
+        size = request.font_size
+        width = _width(request.text, request.font_family or _FONTS) * size
+        return merman.MermanTextMeasureResult(
+            result_kind=kind,
+            width=width,
+            height=size * 1.1,
+            length=width,
+            line_count=1,
+            bbox_left=None,
+            bbox_right=None,
+            raw_width=None,
+        )
+
+
+_widths: dict[tuple[str, str], float] = {}  # of a letter in a font, for a font size of 1
+
+
+def _width(text: str, font: str) -> float:
+    new = sorted({letter for letter in text if (font, letter) not in _widths})
+    for start in range(0, len(new), 100):
+        _measure_letters(new[start : start + 100], font)
+    return sum(_widths[font, letter] for letter in text)
+
+
+def _measure_letters(letters: list[str], font: str) -> None:
+    """Draw each letter many times between two bars, and see how far apart these are."""
+    size, count, line = 16, 20, 40
+    drawn = []
+    for letter in letters:
+        if unicodedata.east_asian_width(letter) in "WF" or not letter.isprintable():
+            _widths[font, letter] = 1.0 if letter.isprintable() else 0.0
+        else:
+            drawn.append(letter)
+    width, height = 3 * size * count, line * (len(drawn) + 1)
+    root = ElementTree.Element(f"{_SVG}svg", {"width": str(width), "height": str(height)})
+    for row, letter in enumerate(["", *drawn]):
+        place = {"x": str(size), "y": str(row * line + 28), "font-size": str(size)}
+        place |= {"font-family": font, _XML_SPACE: "preserve"}
+        ElementTree.SubElement(root, f"{_SVG}text", place).text = f"|{letter * count}|"
+    ink = _ink(root)
+    rows = [ink.crop((0, y, width, y + line)).getbbox() for y in range(0, height, line)]
+    wide = [box[2] - box[0] if box else 0 for box in rows]
+    for letter, both in zip(drawn, wide[1:], strict=True):
+        _widths[font, letter] = max(0, both - wide[0]) / count / size
+
+
+def _ink(root: ElementTree.Element) -> Image.Image:
+    """Return how opaque each pixel of an SVG is."""
+    png = resvg_py.svg_to_bytes(svg_string=ElementTree.tostring(root, encoding="unicode"))
+    return Image.open(io.BytesIO(png)).convert("RGBA").getchannel("A")
 
 
 def _variables(colour: str, background: str) -> dict[str, object]:
@@ -129,13 +214,16 @@ def _is_light(colour: str) -> bool:
 
 def _gantt(source: str) -> dict[str, int]:
     """Return sizes that make a Gantt chart as readable as the other kinds."""
-    longest = max((len(name.strip()) for name in _SECTION.findall(source)), default=0)
+    names = _SECTION.findall(source)
+    size = 14
+    left = max([75, *(20 + math.ceil(_width(name.strip(), _FONTS) * size) for name in names)])
     return {
-        "fontSize": 14,
-        "sectionFontSize": 14,
+        "fontSize": size,
+        "sectionFontSize": size,
         "barHeight": 26,
         "barGap": 6,
-        "leftPadding": min(300, max(75, 20 + 8 * longest)),
+        "leftPadding": left,
+        "useWidth": 800 + max(0, left - 300),  # leaves room for the bars
     }
 
 
@@ -166,6 +254,9 @@ def _own_background(source: str) -> str | None:
         found = _ROOT_COLOUR.search(_probe(source, "base"))
     except merman.MermanError.Binding:
         return None  # drawing the diagram itself will say why
+    for name in _OWN_BACKGROUND.findall(settings.partition("themeVariables")[2])[-1:]:
+        with suppress(ValueError):  # not a colour
+            return "#" + bytes(ImageColor.getrgb(name)[:3]).hex()
     try:
         return "#333333" if found and _is_light(found[1]) else "#ffffff"
     except ValueError:
@@ -184,6 +275,38 @@ def _correct(root: ElementTree.Element) -> None:
         if parent.tag == f"{_SVG}svg" and parent is not root:
             style = parent.get("style", "")
             parent.set("style", style.replace("overflow:hidden", "overflow:visible"))
+
+
+def _make_room(root: ElementTree.Element) -> None:
+    """Widen the diagram where text goes over its left or right edge, as in Gantt charts."""
+    left, top, width, height = map(float, root.get("viewBox", "0 0 1 1").split())
+    texts = copy.deepcopy(root)
+    longest = 0
+    for element in texts.iter():
+        if element.tag in _SHAPES:
+            element.set("style", "display:none")
+        elif element.tag == f"{_SVG}text":
+            longest = max(longest, len("".join(element.itertext())))
+    around = min(longest * LETTER, _MAX_ROOM)
+    area = (width + 2 * around) * height
+    scale = min(1.0, math.sqrt(_MAX_MEASURED / max(1.0, area)))
+    texts.set("viewBox", f"{left - around} {top} {width + 2 * around} {height}")
+    texts.set("width", str(max(1, round((width + 2 * around) * scale))))
+    texts.set("height", str(max(1, round(height * scale))))
+    box = _ink(texts).getbbox()
+    if box is None:
+        return
+    before = around - box[0] / scale
+    after = box[2] / scale - around - width
+    if before <= 0 and after <= 0:
+        return
+    # The line for today is not on the chart, only its place beyond the edge.
+    for parent in root.iter():
+        for line in parent.findall(f"{_SVG}line[@class='today']"):
+            if not left <= float(line.get("x1", "0")) <= left + width:
+                parent.remove(line)
+    before, after = (room + _MARGIN if room > 0 else 0 for room in (before, after))
+    root.set("viewBox", f"{left - before} {top} {width + before + after} {height}")
 
 
 def _correct_dates(grid: ElementTree.Element) -> None:

@@ -470,7 +470,9 @@ def _set_size(root: ElementTree.Element, scale: float | None) -> tuple[int, int]
         root.set("viewBox", f"0 0 {width} {height}")
     if scale is None:
         scale = min(1.0, MAX_SIDE / max(width, height))
-    size = max(1, round(width * scale)), max(1, round(height * scale))
+        size = max(1, round(width * scale)), max(1, round(height * scale))
+    else:  # rounding up could go above the limit of the caller
+        size = max(1, int(width * scale)), max(1, int(height * scale))
     root.set("width", str(size[0]))
     root.set("height", str(size[1]))
     return size

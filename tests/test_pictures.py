@@ -363,8 +363,15 @@ def test_a_large_diagram_has_a_limited_number_of_pixels(drawn: Pictures, directi
     chain = "\n".join(f"n{i} --> n{i + 1}" for i in range(100))
     made = diagram(drawn, f"flowchart {direction}\n{chain}", 20)
     assert 0 < made.scale < 2
-    assert made.width * made.height <= 4_010_000
+    assert made.width * made.height <= 4_000_000
     assert max(made.width, made.height) <= 10_000
+
+
+def test_rounding_does_not_go_above_the_limit(drawn: Pictures) -> None:
+    source = (Path(__file__).parent / "diagrams" / "flowchart.mmd").read_text()
+    for height in range(30, 36):
+        made = diagram(drawn, source, height)
+        assert 3_980_000 < made.width * made.height <= 4_000_000
 
 
 def test_colours_tell_diagrams_apart(drawn: Pictures) -> None:

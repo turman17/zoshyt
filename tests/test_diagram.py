@@ -134,28 +134,34 @@ def test_all_words_are_there(name: str) -> None:
 
 @pytest.mark.parametrize("name", WORDS)
 def test_words_are_inside_their_boxes(name: str) -> None:
-    root = to_svg(source(name), *DARK)
+    assert_inside_boxes(to_svg(source(name), *DARK), BOXES[name])
+
+
+def assert_inside_boxes(root: ElementTree.Element, count: int) -> None:
     inside, letters = paint(root, shapes=True), paint(root, shapes=False)
     seen: Counter[int] = Counter()
     for box, text in zip(inside.get_flattened_data(), letters.get_flattened_data(), strict=True):
         if text[3] == 255 and text[0] % 8 == 0:
             assert box[3] == 255 and box[0] == text[0], f"text of box {text[0] // 8} is outside"
             seen[text[0] // 8] += 1
-    assert set(seen) == set(range(1, BOXES[name] + 1))
+    assert set(seen) == set(range(1, count + 1))
 
 
 @pytest.mark.parametrize("name", WORDS)
 def test_no_text_is_cut_off_at_the_edge(name: str) -> None:
-    root = to_svg(source(name), *DARK)
+    assert_not_cut_off(to_svg(source(name), *DARK))
+
+
+def assert_not_cut_off(root: ElementTree.Element) -> None:
     left, top, width, height = map(float, root.get("viewBox", "").split())
     for element in root.iter():
         if element.tag in SHAPES:
             element.set("style", "display:none")
-    root.set("viewBox", f"{left - 50} {top - 50} {width + 100} {height + 100}")
+    root.set("viewBox", f"{left - 900} {top - 50} {width + 1800} {height + 100}")
     ink = draw(root).getchannel("A").getbbox()
     assert ink is not None
-    assert ink[0] >= 100 and ink[1] >= 100
-    assert ink[2] <= (width + 50) * 2 + 1 and ink[3] <= (height + 50) * 2 + 1
+    assert ink[0] >= 1800 and ink[1] >= 100
+    assert ink[2] <= (width + 900) * 2 + 1 and ink[3] <= (height + 50) * 2 + 1
 
 
 @pytest.mark.parametrize("colours", [DARK, LIGHT, FAINT], ids=["dark", "light", "faint"])
@@ -180,6 +186,65 @@ def test_text_stands_out_from_its_box(name: str, colours: tuple[str, str]) -> No
     for number, pixels in text.items():
         ratio = contrast(pixels.most_common(1)[0][0], box[number].most_common(1)[0][0])
         assert ratio > (3 if colours == FAINT else 4.5), number // 8
+
+
+LONG = "Дуже довга назва, яка має багато слів і нікуди не вміщується"
+CAPITALS, WIDE = "COMMAND MANAGER GATEWAY", "WMWMWMWM"
+TASKS = "".join(f" {WIDE}WM{'M' * (i % 3)} :2026-12-10, {10 + i}d\n" for i in range(8))
+
+
+@pytest.mark.parametrize(
+    ("text", "count"),
+    [
+        (f"sequenceDiagram\nparticipant A as {WIDE * 6}\nA->>A: there", 2),
+        (
+            f"sequenceDiagram\nparticipant A as {CAPITALS}\nparticipant B as {WIDE * 3}\n"
+            f"A->>B: x\nNote over A: {CAPITALS}\nNote right of B: {WIDE * 3}",
+            6,
+        ),
+        (f"sequenceDiagram\nA->>B: x\nNote right of B: {LONG}\nNote left of A: {LONG}", 6),
+        (f"flowchart LR\nA[{CAPITALS}] --> B({WIDE * 3}) --> C{{{WIDE}}} --> D(({WIDE}))", 4),
+        (f"classDiagram\nclass {WIDE} {{\n+{WIDE * 2}() int\n}}", 1),
+        (f"stateDiagram-v2\nA: {WIDE * 3}\nB: {CAPITALS}", 2),
+        (f'erDiagram\n{WIDE} {{\nstring {WIDE * 2} PK "{CAPITALS}"\n}}', 1),
+        (f"mindmap\n root(({WIDE}))\n  {WIDE * 3}\n  {CAPITALS}\n  ){CAPITALS}(", 4),
+        (
+            f"gantt\ndateFormat YYYY-MM-DD\nsection S\nz :2026-12-01, 60d\n{TASKS}",
+            6,
+        ),  # the other texts are beside their bars
+    ],
+    ids=["one name", "sequence", "notes", "flowchart", "class", "state", "er", "mindmap", "gantt"],
+)
+def test_wide_letters_stay_inside(text: str, count: int) -> None:
+    assert_inside_boxes(to_svg(text, *DARK), count)
+    assert_not_cut_off(to_svg(text, *DARK))
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"title {LONG} {LONG}\nsection S\nx :2026-12-10, 20d",
+        f"section S\n{LONG} {LONG} :2026-12-10, 1d\nx :2026-12-01, 20d",
+        f"section {LONG} {LONG} {LONG}\nx :2026-12-10, 20d",
+    ],
+    ids=["title", "task", "section"],
+)
+def test_a_gantt_chart_has_room_for_long_text(text: str) -> None:
+    assert_not_cut_off(to_svg(f"gantt\ndateFormat YYYY-MM-DD\n{text}", *DARK))
+
+
+def test_bars_of_a_gantt_chart_do_not_cover_a_long_section() -> None:
+    root = to_svg(f"gantt\ndateFormat YYYY-MM-DD\nsection {LONG}\nx :2026-12-10, 20d", *DARK)
+    bar = 0.0
+    for shape in root.iter(f"{SVG}rect"):
+        if "task" in shape.get("class", "").split():
+            bar = float(shape.get("x", "0"))
+    for element in root.iter():
+        titled = "sectionTitle" in element.get("class", "")
+        if element.tag in SHAPES or (element.tag == f"{SVG}text" and not titled):
+            element.set("style", "display:none")
+    ink = draw(root).getchannel("A").getbbox()
+    assert ink is not None and ink[2] / 2 < bar
 
 
 def test_labels_do_not_cut_off_their_words() -> None:
@@ -234,6 +299,28 @@ def test_an_own_theme_has_its_background(
     assert image.getpixel((0, 0)) == (*ImageColor.getrgb(background), 255)
     shown = {pixel for _, pixel in image.getcolors(1 << 20) or []}
     assert colour is None or (*ImageColor.getrgb(colour), 255) in shown
+
+
+BLACK = "theme: base\n  themeVariables:\n    background: '#000000'\n    textColor: '#888888'"
+
+
+@pytest.mark.parametrize(
+    ("settings", "background"),
+    [
+        (f"---\nconfig:\n  {BLACK}\n---\n", "#000000"),
+        (
+            '%%{init: {"theme": "base", "themeVariables": {"primaryColor": "#ffaaaa",'
+            ' "background": "#abc"}}}%%\n',
+            "#aabbcc",
+        ),
+        ("%%{init: {'themeVariables': {'background': 'navy'}}}%%\n", "#000080"),
+        # A setting with a similar name.
+        ('%%{init: {"themeVariables": {"edgeLabelBackground": "#000000"}}}%%\n', "#ffffff"),
+    ],
+)
+def test_an_own_background_is_kept(settings: str, background: str) -> None:
+    image = draw(to_svg(settings + "flowchart TD\nA --> B", *DARK))
+    assert image.getpixel((0, 0)) == (*ImageColor.getrgb(background), 255)
 
 
 @pytest.mark.parametrize(

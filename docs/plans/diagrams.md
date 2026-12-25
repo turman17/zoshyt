@@ -10,8 +10,8 @@
 
 ## Tasks
 - [x] A1 (M) `diagram.py` and `Pictures.diagram`; `merman==0.13.1`; one test diagram of each kind, broken, too large, Ukrainian, Chinese, own colours, own theme, settings at the top (`---`)  group: A  owns: `diagram.py`, `pictures.py`, `pyproject.toml`, `uv.lock`, `tests/test_diagram.py`, `tests/test_pictures.py`, `tests/diagrams/`  verify: `uv run pytest tests/test_diagram.py tests/test_pictures.py`
-- [ ] B1 (M) Diagrams in the feed: fences in notes and documents, `.mmd` and `.mermaid` files, code and reason when it fails, `z`; the background colour reaches both views  group: B  owns: `files.py`, `viewer/{texts,cards,watch,pane,app,render,layout}.py` and their tests  verify: `uv run pytest tests/test_{files,texts,cards,watch,app,render,layout}.py`
-- [ ] B2 (M) Diagrams in Markdown cells of a notebook, with `z`  needs: B1  group: B  owns: as B1  verify: those tests, and a comparison of random steps with `main` for notebooks and feeds without diagrams
+- [x] B1 (M) Diagrams in the feed: fences in notes and documents, `.mmd` and `.mermaid` files, code and reason when it fails, `z`; the background colour reaches both views  group: B  owns: `files.py`, `viewer/{texts,cards,watch,pane,app,render,layout}.py` and their tests  verify: `uv run pytest tests/test_{files,texts,cards,watch,app,render,layout}.py`
+- [x] B2 (M) Diagrams in Markdown cells of a notebook, with `z`  needs: B1  group: B  owns: as B1  verify: those tests, and a comparison of random steps with `main` for notebooks and feeds without diagrams
 - [ ] C1 (S) End-to-end test of the installed program, help texts, README with the checked kinds and the snippet, AGENTS.md map  needs: A1, B2  owns: `cli.py`, `tests/test_{cli,e2e}.py`, `README.md`, `AGENTS.md`  verify: `scripts/verify.sh`
 - [ ] D1 (M) Cross-review by Codex, fixes, and a check in Herdr: each kind, dark and light, narrow and wide, scroll, resize, `z`, a broken one, a notebook  needs: C1  verify: `scripts/verify.sh`
 

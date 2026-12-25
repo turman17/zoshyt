@@ -23,6 +23,7 @@ from rich.segment import Segment
 
 from zoshyt import explain, kernel, selection, store
 from zoshyt.explain import ExplainError
+from zoshyt.pictures import Picture, PictureError
 from zoshyt.store import NotebookError
 from zoshyt.viewer import app
 from zoshyt.viewer.app import Click, Keys, View, draw
@@ -1983,6 +1984,165 @@ def test_an_opened_output_stays_open_when_explanations_arrive(
 
 # The real loop in a pseudo-terminal
 
+# Formulas
+
+
+class FakePictures:
+    """Has only the formulas that a test puts there."""
+
+    def __init__(self) -> None:
+        self.there: dict[str, Picture | PictureError] = {}
+        self.asked: set[str] = set()
+        self.new = self.closed = False
+
+    def add(self, source: str, rows: int) -> bytes:
+        png = _png(100, rows * CELL.height)
+        self.there[source] = Picture(png, 100, rows * CELL.height)
+        self.new = True
+        return png
+
+    def formula(self, source: str, *_: object) -> Picture | PictureError | None:
+        self.asked.add(source)
+        return self.there.get(source)
+
+    def poll(self) -> bool:
+        new, self.new = self.new, False
+        return new
+
+    def close(self) -> None:
+        self.closed = True
+
+
+@pytest.fixture
+def formulas(monkeypatch: pytest.MonkeyPatch) -> FakePictures:
+    fake = FakePictures()
+    monkeypatch.setattr(app, "Pictures", lambda: fake)
+    return fake
+
+
+def _words(name: str, source: str) -> NotebookNode:
+    cell = new_markdown_cell(source)
+    cell.id = name
+    return cell
+
+
+def test_a_formula_appears_once_it_is_drawn(path: Path, formulas: FakePictures) -> None:
+    _save(path, _words("m", "Before\n\n$$x$$\n\nafter $a^2$"), _code("c"))
+    view = _open(path)
+    assert [line.rstrip()[4:] for line in _text(view)[:5]] == [
+        "Before",
+        "",
+        "drawing…",
+        "",
+        "after a²",
+    ]
+    assert view.plots() == []
+    view.changed = False
+    view.poll()
+    assert not view.changed
+    png = formulas.add("x", 3)
+    view.poll()
+    assert view.changed
+    assert view.plots() == [(png, 4, Slice(2, 10, 3, 0, 100, 60))]
+    assert "after a²" in _text(view)[6]
+    assert png in view.pngs()
+    _press(view, "z")
+    assert not view.opened
+    view.close()
+    assert formulas.closed
+
+
+def test_only_formulas_near_the_view_are_drawn(path: Path, formulas: FakePictures) -> None:
+    far = [_code(f"c{i}", 9) for i in range(4)]
+    _save(path, _words("a", "$$x$$"), *far, _words("b", "$$y$$"))
+    view = _open(path)
+    assert formulas.asked == {"x"}
+    _press(view, "G")
+    assert formulas.asked == {"x", "y"}
+    formulas.add("x", 4)
+    formulas.add("y", 2)
+    view.poll()
+    assert [size.rows for *_, size in view.plots()] == [2]
+    assert len(view.pngs()) == 1
+    assert "cell 6/6" in _text(view)[-1]
+    _press(view, "g")
+    assert [size.rows for *_, size in view.plots()] == [4]
+
+
+def test_a_notebook_without_formulas_asks_for_nothing(path: Path, formulas: FakePictures) -> None:
+    _save(path, _words("m", "costs $5"), new_code_cell("$$x$$"), _words("n", "so $x^2$"))
+    _open(path)
+    assert formulas.asked == set()
+
+
+def test_the_source_is_shown_without_image_support(path: Path, formulas: FakePictures) -> None:
+    _save(path, _words("m", "$$\\frac{a}{b}$$"))
+    view = _open(path, cell=None)
+    assert "\\frac{a}{b}" in _text(view)[0]
+    assert formulas.asked == set()
+
+
+def test_formulas_above_the_view_do_not_move_it(path: Path, formulas: FakePictures) -> None:
+    text = "\n\n".join(["$$x$$", *(f"line {i}" for i in range(20)), "$$y$$", "end"])
+    _save(path, _words("m", text), _code("c", 30))
+    view = _open(path)
+    _press(view, *["down"] * 36)
+    top = _text(view)[0]
+    assert "line" in top
+    formulas.add("x", 5)
+    formulas.add("y", 4)
+    view.poll()
+    assert _text(view)[0] == top
+    view.resize(50, 11, CELL)
+    assert _text(view)[0].rstrip() == top.rstrip()
+
+
+def test_a_short_notebook_stays_at_its_top_when_formulas_arrive(
+    path: Path, formulas: FakePictures
+) -> None:
+    _save(path, _words("a", "first\n\n$$x$$"), _code("c"))
+    view = _open(path)
+    _press(view, "j")
+    formulas.add("x", 6)
+    view.poll()
+    assert "first" in _text(view)[0]
+    assert view.selected == "c"
+    formulas.add("x", 6)
+    _press(view, "G")
+    assert "c_2" in _text(view)[-2]
+
+
+def test_explanations_do_not_move_a_view_whose_selected_cell_was_pushed_out(
+    path: Path, formulas: FakePictures
+) -> None:
+    cells = [_words("a", "first\n\n$$x$$\n\n$$y$$"), _code("c"), _code("d")]
+    _save(path, *cells)
+    view = _open(path)
+    _press(view, "j", "c")
+    formulas.add("x", 6)
+    formulas.add("y", 6)
+    view.poll()
+    assert "first" in _text(view)[0]
+    store.set_abouts(path, {"d": (cells[2].source, "It does something.")})
+    view.poll()
+    assert "first" in _text(view)[0]
+    assert view.selected == "c"
+
+
+def test_a_run_and_a_formula_that_arrive_together_keep_the_place(
+    path: Path, formulas: FakePictures
+) -> None:
+    text = "\n\n".join(["$$x$$", *(f"line {i}" for i in range(20))])
+    _save(path, _words("m", text), _printed("p", "one"))
+    view = _open(path)
+    _press(view, *["down"] * 12)
+    top = _text(view)[0]
+    formulas.add("x", 6)
+    _save(path, _words("m", text), _printed("p", _numbered(20)))
+    view.poll()
+    assert _text(view)[0] == top
+
+
 _START = """
 import fcntl, sys, termios
 from pathlib import Path
@@ -2267,6 +2427,41 @@ def test_a_crash_restores_the_terminal_and_shows_the_error(
     _assert_not_published(ten)
     assert pane.output.index(b"\x1b[?1049l") < pane.output.index(b"boom")
     pane.assert_restored()
+
+
+_HELPER = """
+import zoshyt.pictures
+close = zoshyt.pictures.Pictures.close
+def end(pictures):
+    print(f"helper {pictures.helper_pid}.", flush=True)
+    close(pictures)
+zoshyt.pictures.Pictures.close = end
+"""
+
+
+@pytest.mark.parametrize("stop", [b"q", b"\x03"])
+def test_the_helper_draws_in_the_text_colour_and_ends_with_the_pane(
+    path: Path, start: Callable[..., Pane], stop: bytes
+) -> None:
+    _save(path, _words("m", "$$x^2$$"))
+    pane = start(path, _HELPER)
+    pane.wait_for(b"\x1b]10;?")
+    pane.wait_for(b"a=p")
+    pane.send(stop)
+    pane.wait_exit()
+    pid = int(pane.output.partition(b"helper ")[2].partition(b".")[0])
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+    pane.assert_restored()
+
+
+def test_no_helper_is_started_without_a_formula(path: Path, start: Callable[..., Pane]) -> None:
+    _save(path, _words("m", "so $x^2$, for $5"))
+    pane = start(path, _HELPER)
+    pane.wait_for("so x²".encode())
+    pane.send(b"q")
+    assert pane.wait_exit() == 0
+    assert b"helper None." in pane.output
 
 
 def test_opening_does_not_load_the_kernel_client() -> None:

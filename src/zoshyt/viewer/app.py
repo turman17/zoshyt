@@ -29,12 +29,14 @@ from typing import NamedTuple
 from nbformat import NotebookNode
 
 from zoshyt import explain, store
+from zoshyt.pictures import Pictures
 from zoshyt.selection import Publisher
 from zoshyt.text import plain
 from zoshyt.viewer.kitty import Images, detect_background, detect_cell_size, detect_text_colour
 from zoshyt.viewer.layout import CellSize
 from zoshyt.viewer.pane import Pane, Sheet
 from zoshyt.viewer.render import Page, Renderer, join_streams
+from zoshyt.viewer.texts import Formulas, Spot
 
 _POLL_SECONDS = 0.25
 # How long the rest of an escape sequence may take to arrive.
@@ -242,6 +244,7 @@ class View(Pane):
     _ITEM = "cell"
     _HINTS = "z open  c code  j/k cell  q quit  r run  ⏎ fold  i interrupt  ↑↓ scroll  g/G ends"
     _NOTHING = "no plot or shortened output in view"
+    needs_text_colour = True  # for formulas, which can also arrive later
 
     def __init__(self, path: Path, *, ai: bool = True) -> None:
         super().__init__(path.name)
@@ -261,7 +264,9 @@ class View(Pane):
         self._problem = ""  # why no more is asked for; stays until code is shown or hidden
         self._stamp: tuple[int, int, int] | None = None
         self._nb: NotebookNode | None = None
-        self._renderer = Renderer()
+        self._formulas = Formulas(Pictures())  # which starts no helper until one is drawn
+        self._near: set[str] = set()  # the cells whose formulas are drawn
+        self._renderer = Renderer(self._formulas)
 
     def close(self) -> None:
         """Abandon the runs and stop counting as open; the process must end after this."""
@@ -269,6 +274,7 @@ class View(Pane):
             self._request.cancel()
         if self._publisher:
             self._publisher.close()  # before waiting: ending the rest can take a while
+        self._formulas.close()
         if self._request:
             self._request.wait()
         self._runner.close()
@@ -292,9 +298,24 @@ class View(Pane):
                 self._runs.remove(report.cell_id)
                 self._message, self._ended = "", report
             self.changed = True
+        if self._formulas.poll():
+            self._refresh()  # before the file is read: what is new there may be followed
         self._end_request()  # before the file is read, which then has the new explanations
         self._reload()
+        self._load_near()
         self._explain()
+
+    def resize(self, columns: int, lines: int, cell: CellSize | None) -> None:
+        super().resize(columns, lines, cell)
+        self._load_near()
+
+    def press(self, key: str) -> None:
+        super().press(key)
+        self._load_near()
+
+    def click(self, row: int, column: int) -> None:
+        super().click(row, column)
+        self._load_near()
 
     def _reload(self) -> None:
         """Take in a changed file; on an error keep the last good notebook."""
@@ -327,13 +348,15 @@ class View(Pane):
         }
         follow = not first and self._at_bottom()
         if self._nb is not None and _content(nb) == _content(self._nb):
-            # Only explanations arrived. A notebook that fits is at its bottom too, but must not
-            # jump there when it grows, unless the user went there.
+            # Only explanations arrived.
             chosen = self._selected
-            follow = follow and (self._max_scroll() > 0 or self._went_to_end)
-            self._take(nb, follow=follow and chosen == len(self._ids) - 1)
+            first_seen, last_seen = self._seen() if self._ids else (0, 0)
+            self._take(nb, follow=self._stays_at_end())
             if not self.opened and self._selected != chosen:
-                self._select(chosen)  # the texts above pushed it out of view
+                if first_seen <= chosen <= last_seen:
+                    self._select(chosen)  # the texts above pushed it out of view
+                else:
+                    self._selected = chosen  # a formula had done that before
         else:
             self._take(nb, follow=follow)
         self.changed = True
@@ -370,9 +393,49 @@ class View(Pane):
             for cell in self._nb.cells
             if cell.cell_type == "code" and (cell.id in self._toggled) != self._hidden
         }
+        self._note_top()
         return self._renderer.render(
-            self._nb, self._columns, self._pane_rows, self.cell, folded, shade=self.shade
+            self._nb,
+            self._columns,
+            self._pane_rows,
+            self.cell,
+            folded,
+            shade=self.shade,
+            text_colour=self.text_colour,
+            near=self._near,
         )
+
+    def _stays_at_end(self) -> bool:
+        """Whether to stay at the end when the same cells get other heights.
+
+        A notebook that fits is at its bottom too, but must not jump there when it grows, unless
+        the user went there.
+        """
+        at_end = self._at_bottom() and self._selected == len(self._ids) - 1
+        return at_end and (self._max_scroll() > 0 or self._went_to_end)
+
+    def _refresh(self) -> None:
+        """Lay out the same cells with other formulas, keeping the place and the selection."""
+        if self._nb is None:
+            return
+        chosen = self._selected
+        self._take(self._nb, follow=self._stays_at_end())
+        self._selected = chosen  # also if it is out of view now
+        self.changed = True
+
+    def _load_near(self) -> None:
+        """Get the formulas that came near the view, and let go of others."""
+        with_formulas = self._formulas.cells
+        near = self._in_reach() & with_formulas if with_formulas else set()
+        if near != self._near:
+            self._near = near
+            self._refresh()
+
+    def _spot_in(self, item_id: str, row: int) -> Spot | None:
+        return self._formulas.spot_in(item_id, row)
+
+    def _row_in(self, item_id: str, spot: Spot) -> int | None:
+        return self._formulas.row_in(item_id, spot)
 
     def _take(self, nb: NotebookNode, *, follow: bool) -> None:
         self._nb = nb
@@ -690,7 +753,7 @@ def _loop(
     background, more = detect_background(in_fd, out_fd)
     typed += more
     view.shade = _shade(background) if background else None
-    if view.needs_text_colour:
+    if view.needs_text_colour and cell:  # without images, nothing is drawn in it
         colour, more = detect_text_colour(in_fd, out_fd)
         typed += more
         view.text_colour = _text_colour(colour, background)

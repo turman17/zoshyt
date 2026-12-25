@@ -17,7 +17,8 @@ from zoshyt import store
 from zoshyt.table import Table
 from zoshyt.viewer import render
 from zoshyt.viewer.layout import CellSize, Size
-from zoshyt.viewer.render import Page, Renderer, open_full, to_ansi
+from zoshyt.viewer.render import Page, Plot, Renderer, open_full, to_ansi
+from zoshyt.viewer.texts import Laid
 
 CELL = CellSize(width=10, height=20)
 WIDTH = 44
@@ -35,6 +36,9 @@ def png(width: int, height: int) -> bytes:
     return (
         b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", pixels) + chunk(b"IEND", b"")
     )
+
+
+PNG = png(100, 40)
 
 
 def page(*cells: NotebookNode, width: int = WIDTH, cell: CellSize | None = CELL) -> Page:
@@ -226,6 +230,24 @@ def test_a_changed_explanation_replaces_the_cached_one() -> None:
 
 
 # Markdown
+
+
+class Drawn:
+    """Lays out every cell but "words" as a formula of 2 rows below a line of text."""
+
+    def lay_out(self, cells: dict[str, str], *_: object) -> dict[str, Laid]:
+        rows = [[Segment("so")], [], []]
+        laid = Laid(rows, [Plot(PNG, 1, 2, Size(5, 2))], False, False, [range(1, 3)])
+        return {name: laid for name, source in cells.items() if source != "words"}
+
+
+def test_formulas_have_their_place_in_a_markdown_cell_and_nowhere_else() -> None:
+    cells = [code("$$x$$"), new_markdown_cell("$$x$$"), new_markdown_cell("words")]
+    cells.append(new_raw_cell("$$x$$"))
+    shown = Renderer(Drawn()).render(new_notebook(cells=cells), WIDTH, 50, CELL)
+    assert body(shown) == ["$$x$$", "", "so", "", "", "", "words", "", "$$x$$"]
+    assert shown.plots == [Plot(PNG, 3, GUTTER + 2, Size(5, 2))]
+    assert shown.outputs == []
 
 
 @pytest.mark.parametrize("level", range(1, 7))

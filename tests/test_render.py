@@ -11,6 +11,7 @@ from nbformat import NotebookNode
 from nbformat.v4 import new_code_cell, new_markdown_cell, new_notebook, new_output, new_raw_cell
 from rich.cells import cell_len
 from rich.segment import Segment
+from rich.style import Style
 
 from zoshyt import store
 from zoshyt.table import Table
@@ -157,6 +158,71 @@ def test_code_that_wraps_over_several_rows_folds_to_one() -> None:
     assert first.startswith("numbers = [1, 1")
     assert first.endswith("… … 1 line")
     assert rest == ["", "out"]
+
+
+def explained(cell: NotebookNode, text: str) -> NotebookNode:
+    """The cell with an explanation, as the store saves it."""
+    store._set_about(cell, text)
+    return cell
+
+
+def folded(*cells: NotebookNode, width: int = WIDTH, shade: str | None = None) -> Page:
+    nb = new_notebook(cells=list(cells))
+    return Renderer().render(nb, width, 50, CELL, folded={c.id for c in cells}, shade=shade)
+
+
+def test_folded_code_shows_its_explanation_wrapped() -> None:
+    text = "Loads the sales of last year and\n adds them up for each month."
+    shown = folded(explained(code("a = 1\nb = 2", stream("out\n")), text))
+    assert body(shown) == [
+        "Loads the sales of last year and adds",
+        "them up for each month.",
+        "",
+        "out",
+    ]
+
+
+def test_an_explanation_also_stands_for_one_line_of_code() -> None:
+    assert body(folded(explained(code("a = 1"), "Sets a."))) == ["Sets a."]
+
+
+def test_an_explanation_is_not_shown_beside_code_or_for_other_code() -> None:
+    cell = explained(code("a = 1\nb = 2"), "Sets both.")
+    assert body(page(cell)) == ["a = 1", "b = 2"]
+    cell.source = "a = 1\nb = 3"
+    assert body(folded(cell)) == ["a = 1 … 2 lines"]
+
+
+def test_an_explanation_looks_different_from_code_notes_and_output() -> None:
+    cell = explained(code("words = 1", stream("words\n")), "words")
+    looks = [
+        style_of(shown, "words").style or Style()
+        for shown in (
+            folded(cell),
+            page(code("words = 1")),
+            page(new_markdown_cell("words")),
+            page(new_markdown_cell("*words*")),
+            page(code("x", stream("words\n"))),
+        )
+    ]
+    assert looks[0] not in looks[1:]
+    row = folded(cell, shade="#2b2b34").rows[0]
+    assert all(s.style and s.style.bgcolor for s in row[1:])  # it stands for code
+
+
+@pytest.mark.parametrize("text", ["\x1b[2J", "\x07 \n"])
+def test_an_explanation_with_nothing_to_show_leaves_the_first_line(text: str) -> None:
+    assert body(folded(explained(code("a\nb"), text))) == ["a … 2 lines"]
+
+
+def test_a_changed_explanation_replaces_the_cached_one() -> None:
+    cell = code("a\nb")
+    nb = new_notebook(cells=[cell])
+    renderer = Renderer()
+    for text in ("First.", "Second."):
+        renderer.render(nb, WIDTH, 50, CELL, {cell.id})
+        explained(cell, text)
+        assert body(renderer.render(nb, WIDTH, 50, CELL, {cell.id})) == [text]
 
 
 # Markdown
@@ -659,6 +725,7 @@ def test_only_colour_codes_survive(evil: str) -> None:
     opened = [open_full(o.content) for o in shown.outputs]
     opened.append(open_full(Table(text, [[text]], [[text]], (text,), (text,))))
     rows = [row for full in opened for row in [*full.head, *full.body]]
+    rows += folded(explained(code("x"), text)).rows
     sent = "".join(to_ansi(row) for row in [*shown.rows, *rows])
     sent.encode()  # what the viewer writes must be valid UTF-8
     left = re.sub(r"\x1b\[[0-9;]*m", "", sent)
@@ -674,14 +741,18 @@ def test_no_row_is_wider_than_the_pane(width: int) -> None:
     text = "日本 word 👩‍👩‍👧 e\u0301 \t" + "long" * 20
     source = f"# {text}\n{text}\n> > {text}\n\n1. {text}\n   - {text}\n\n```\n{text}\n```\n---\n"
     source += f"\n|{text}|b|\n|-|-|\n|{text}|{text}|\n"
-    folded = code(f"{text}\n{text}")
+    short = code(f"{text}\n{text}")
+    about = explained(code("x"), text)
     cells = [
-        folded,
+        short,
+        about,
         code(text, stream(text), display(text_html="", text_plain=text), plot(b"bad")),
         code("x", plot(png(100, 50))),
         new_markdown_cell(source),
     ]
-    shown = Renderer().render(new_notebook(cells=cells), width, 50, CELL, folded={folded.id})
+    shown = Renderer().render(
+        new_notebook(cells=cells), width, 50, CELL, folded={short.id, about.id}
+    )
     assert max(Segment.get_line_length(row) for row in shown.rows) <= max(1, width)
     assert all(p.column + p.size.columns <= max(1, width) for p in shown.plots)
 

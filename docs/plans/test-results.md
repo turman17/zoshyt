@@ -15,7 +15,7 @@
 - [x] C1 (M) `viewer/texts.py` split from `cards.py` with no change in behaviour, then formulas in Markdown cells  group: C  owns: `viewer/{texts,cards,render,app,pane}.py`, `tests/test_{texts,cards,render,app}.py`  verify: those tests, and a comparison of random steps with `main` for notebooks without formulas
 - [x] D1 (M) The run card, opening its output, and short titles for files outside the project  needs: A1, C1  owns: `viewer/cards.py`, `viewer/watch.py`, `tests/test_cards.py`, `tests/test_watch.py`  verify: `uv run pytest tests/test_cards.py tests/test_watch.py`
 - [x] E1 (M) `zoshyt test`, `show --selected` for runs, end-to-end test, README with the snippet, AGENTS.md map  needs: A1, B1, B2  owns: `cli.py`, `commands.py`, `tests/test_{cli,commands,e2e}.py`, `README.md`, `AGENTS.md`  verify: `scripts/verify.sh`
-- [ ] F1 (M) Cross-review by Codex, fixes, and a check in Herdr: red, fixed, green, a long run, a notebook with formulas  needs: D1, E1  verify: `scripts/verify.sh`
+- [x] F1 (M) Cross-review by Codex, fixes, and a check in Herdr: red, fixed, green, a long run, a notebook with formulas  needs: D1, E1  verify: `scripts/verify.sh`
 
 A, B and C run side by side in three worktrees, then D1 and E1. Paths without a folder are in `src/zoshyt/`.
 

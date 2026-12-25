@@ -229,7 +229,7 @@ def open_full(content: Table | str) -> Full:
         above, head, body, _ = _table(content, None)
         body, count = above + body, len(content.body)
     else:
-        above, head, (body, _) = [], [], _terminal_text(content, None)
+        above, head, (body, _) = [], [], terminal_text(content, None)
         count = len(body)
     width = max(map(Segment.get_line_length, [*head, *body]), default=0)
     return Full(head, body, width, len(above), count)
@@ -271,7 +271,7 @@ def _render_cell(cell_id: str, content: _Content, settings: _Settings) -> _Rende
             new, openable = _short_text(full, width)
         elif output.output_type == "error":
             trace = "\n".join(output.traceback) or f"{output.ename}: {output.evalue}"
-            new, _ = _terminal_text(trace, width)
+            new, _ = terminal_text(trace, width)
         elif "image/png" in output.data:
             plot = _plot(output.data["image/png"], settings)
             if isinstance(plot, Text):
@@ -357,7 +357,7 @@ def _short_text(text: str, width: int, *, cut: bool = False) -> tuple[list[Row],
     """Show program output, or only its first and last lines; also return if it is shortened."""
     lines = text.removesuffix("\n").split("\n")
     if len(lines) <= _TEXT_LINES:
-        return _terminal_text(text, width, cut=cut)
+        return terminal_text(text, width, cut=cut)
     decoder = AnsiDecoder()
     first, _ = _terminal_lines(lines[:_TEXT_ENDS], width, decoder, cut=cut)
     # Colours set in the lines left out still apply after them.
@@ -370,7 +370,7 @@ def _short_text(text: str, width: int, *, cut: bool = False) -> tuple[list[Row],
     return first + more_row(len(lines) - 2 * _TEXT_ENDS, "line", width) + last, True
 
 
-def _terminal_text(text: str, width: int | None, *, cut: bool = False) -> tuple[list[Row], bool]:
+def terminal_text(text: str, width: int | None, *, cut: bool = False) -> tuple[list[Row], bool]:
     """Show all of a program's output; see `_terminal_lines`."""
     if not text:
         return [], False

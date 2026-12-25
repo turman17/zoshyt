@@ -4,7 +4,7 @@
 arrives through its file, also from other panes and `zoshyt post`.
 """
 
-from bisect import bisect_right
+import sys
 from collections.abc import Collection
 from functools import partial
 from pathlib import Path
@@ -17,13 +17,16 @@ from zoshyt.files import Watcher
 from zoshyt.pictures import Pictures
 from zoshyt.selection import Publisher
 from zoshyt.viewer.app import open_pane
-from zoshyt.viewer.cards import Cards, Spot
+from zoshyt.viewer.cards import Cards, has_failed
 from zoshyt.viewer.layout import CellSize
 from zoshyt.viewer.pane import Pane, Sheet, Zoom
 from zoshyt.viewer.render import DIM, Full, Output, Page, clean, wrap
+from zoshyt.viewer.texts import Spot
 
 # How many of the newest cards get their pictures before it is known what is in view.
 _FIRST_CARDS = 3
+# Where a failed run is opened: at the end of its output, however long that turns out to be.
+_LAST_ROW = sys.maxsize
 _EMPTY = (
     "Nothing here yet.",
     "Images and Markdown files appear when they are created or changed in this folder: {folder}",
@@ -51,8 +54,6 @@ class FeedView(Pane):
         self._near: set[str] = set()  # the cards that have their pictures
         # The row where an opened document is, and what is there.
         self._spot: tuple[int, Spot | None] | None = None
-        # The card at the top of the view, which of its rows, and what is there.
-        self._top: tuple[tuple[str, int], Spot | None] | None = None
         self._publisher: Publisher | None = None
         self._pictures = Pictures()
         self._cards = Cards(self._root, self._pictures)
@@ -139,19 +140,6 @@ class FeedView(Pane):
             self._selected = ids.index(chosen)  # also if it is out of view now
         self.changed = True
 
-    def _in_reach(self) -> set[str]:
-        """The selected card, and those within a screen of the view."""
-        if not self._ids:
-            return set()
-        first, last = self.scroll - self._pane_rows, self.scroll + 2 * self._pane_rows
-        extents = map(self._extent, range(len(self._ids)))
-        near = {
-            card_id
-            for card_id, (start, end) in zip(self._ids, extents, strict=True)
-            if start < last and end > first
-        }
-        return near | {self._ids[self._selected]}
-
     def _lay_out(self) -> Page:
         self._note_top()
         page = self._cards.page(  # also without cards, to let go of the last ones
@@ -159,23 +147,11 @@ class FeedView(Pane):
         )
         return page if self._feed else self._empty_page()
 
-    def _note_top(self) -> None:
-        """Remember what is at the top of the view, before the page changes."""
-        if not self._ids:
-            return
-        index = bisect_right(self._page.starts, self.scroll) - 1
-        at = self._ids[index], self.scroll - self._page.starts[index]
-        if self._top is None or self._top[0] != at:
-            self._top = at, self._cards.spot_in(*at)
+    def _spot_in(self, item_id: str, row: int) -> Spot | None:
+        return self._cards.spot_in(item_id, row)
 
-    def _find_row(self, item_id: str, row: int) -> int | None:
-        if self._top is None or self._top[0] != (item_id, row) or self._top[1] is None:
-            return None
-        spot = self._top[1]
-        found = self._cards.row_in(item_id, spot)
-        if found is not None:  # used again until the reader moves, as in an opened document
-            self._top = (item_id, found), spot
-        return found
+    def _row_in(self, item_id: str, spot: Spot) -> int | None:
+        return self._cards.row_in(item_id, spot)
 
     def _empty_page(self) -> Page:
         if not self._loaded:
@@ -191,6 +167,19 @@ class FeedView(Pane):
     def _open(self, output: Output) -> None:
         self._spot = None
         super()._open(output)
+        card = next((card for card in self._feed if card.id == output.cell_id), None)
+        if self._sheet and card and card.run and has_failed(card.run):
+            self._sheet = self._at_rest(self._sheet._replace(row=_LAST_ROW))
+
+    def _close_opened(self) -> None:
+        super()._close_opened()
+        self._cards.close_output()
+
+    def _at_rest(self, sheet: Sheet) -> Sheet:
+        """Once an output is there, its end is a row like any other: the next run keeps it."""
+        if sheet.row != _LAST_ROW or self._cards.is_reading:
+            return sheet
+        return sheet._replace(row=sheet.within(self._columns, self._pane_rows).row)
 
     def _full(self, output: Output) -> Full:
         return self._cards.full(output)
@@ -210,7 +199,7 @@ class FeedView(Pane):
         full = self._cards.full(found.output)  # it may have other pictures or another width
         row = self._cards.row_of(spot) if spot else found.row
         self._spot = row, spot  # used again until the reader moves, or every resize adds an error
-        return found._replace(full=full, row=row)
+        return self._at_rest(found._replace(full=full, row=row))
 
     def _find_zoomed(self, zoom: Zoom) -> Zoom | None:
         """Keep the last picture until the new version of it is drawn."""

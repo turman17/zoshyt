@@ -16,12 +16,13 @@ from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import unquote
 
-from rich.cells import cell_len
+from rich.cells import cell_len, split_text
 from rich.segment import Segment
+from rich.style import Style
 from rich.text import Text
 
 from zoshyt import feed, files
-from zoshyt.feed import Card, Stamp
+from zoshyt.feed import Card, Run, Stamp
 from zoshyt.pictures import PictureError, Pictures
 from zoshyt.viewer.kitty import png_size
 from zoshyt.viewer.layout import CellSize, ImageSize
@@ -34,6 +35,8 @@ from zoshyt.viewer.render import (
     Row,
     cut_row,
     one_line,
+    open_full,
+    terminal_text,
 )
 from zoshyt.viewer.texts import (
     Formatted,
@@ -67,6 +70,8 @@ NO_HELPER = "cannot start the helper"
 # Below this text width, the number column costs more than it helps, as in a notebook.
 _MIN_TEXT_WIDTH = 10
 
+_PASSED, _FAILED, _INTERRUPTED = Style(color="green"), Style(color="red"), Style(color="yellow")
+
 _END = Spot(sys.maxsize, None, 0)  # below everything
 
 
@@ -99,6 +104,9 @@ class Cards:
         self._held: dict[Key, Found] = {}  # of the page
         self._opened: dict[Key, Found] = {}  # of the opened document
         self._places: tuple[Formatted, list[range]] | None = None  # of the opened document
+        self._wanted: list[_Job] = []  # the texts of the page, the most urgent first
+        self._run: str | None = None  # the card whose output is opened,
+        self._output: Formatted | None = None  # and that output, or the one before it
         self._sizes = Sizes(_measure)
         self._stamps: dict[Path, Stamp | None] = {}  # of the files looked at for the page
         self._posted: Stamp | None = None  # the list of files that the user allowed
@@ -158,8 +166,13 @@ class Cards:
         return page
 
     def full(self, output: Output) -> Full:
-        """Lay out an opened document or note, as wide as on the last page and never shortened."""
+        """Lay out an opened document or note, as wide as on the last page and never shortened.
+
+        The output of a run is laid out in the background; until then this is the one before it.
+        """
         text, card = self._texts.get(output.cell_id), self._cards.get(output.cell_id)
+        if card is not None and card.run is not None:
+            return self._full_output(card)
         if text is None or card is None:
             return Full([], [], 0, 0, 0)
         held, self._opened = {**self._held, **self._opened}, {}
@@ -168,6 +181,26 @@ class Cards:
         self._stamps |= look.stamps
         self._places = text, laid.places
         return Full([], laid.rows, text.width, 0, len(laid.rows), laid.plots)
+
+    def _full_output(self, card: Card) -> Full:
+        self._places = None
+        if self._run != card.id:
+            self._run, self._output = card.id, None
+        self._fetch()
+        text, width = self._output, self._settings.width + self._settings.gutter
+        if text is None or text.problem:
+            rows = note(f"[{text.problem}]" if text else "reading…", width)
+            return Full([], rows, width, 0, len(rows))
+        return Full([], list(text.rows), text.width, 0, len(text.rows))
+
+    @property
+    def is_reading(self) -> bool:
+        """Whether an opened output is not there yet."""
+        return self._run is not None and self._output is None
+
+    def close_output(self) -> None:
+        """Let go of the opened output, which can be large."""
+        self._run = self._output = None
 
     def spot(self, row: int) -> Spot | None:
         """What is on this row of the document that `full` returned last."""
@@ -227,12 +260,24 @@ class Cards:
                 wanted[card.id] = _Job(key, width, path=path)
         self._texts = {name: text for name, text in self._texts.items() if name in wanted}
 
-        def missing() -> list[_Job]:
-            jobs = [j for name, j in wanted.items() if not _is_current(self._texts.get(name), j)]
-            return sorted(jobs, key=lambda job: near is not None and job.key[0] not in near)
+        self._wanted = sorted(
+            wanted.values(), key=lambda job: near is not None and job.key[0] not in near
+        )
+        self._fetch()
 
-        for text in self._reader.read(missing()):
-            self._texts[text.key[0]] = text
+    def _fetch(self) -> None:
+        """Take in what is ready, and ask for what is missing, an opened output first."""
+        jobs = [job for job in self._wanted if not _is_current(self._texts.get(job.key[0]), job)]
+        opened = self._cards.get(self._run) if self._run else None
+        if opened is not None:
+            job = _Job((opened.id, "output", opened.time), 0, run=(self._root, opened))
+            if not _is_current(self._output, job):
+                jobs.insert(0, job)
+        for text in self._reader.read(jobs):
+            if text.key[1] == "output":
+                self._output = text
+            else:
+                self._texts[text.key[0]] = text
 
     # Cards
 
@@ -261,7 +306,7 @@ class Cards:
                 right = gutter + settings.width
                 if isinstance(content, bytes):
                     right = gutter + plots[0].size.columns
-                openable = laid.shortened or laid.has_image
+                openable = laid.shortened or laid.has_image or card.run is not None
                 place = range(start, len(rows)), range(gutter, right)
                 outputs = [Output(card.id, 0, *place, content, openable)]
         if text and text.width > settings.width:  # from before a resize
@@ -282,6 +327,11 @@ class Cards:
         look: Look,
     ) -> tuple[Laid, bytes | str | None]:
         """What is below the title, and what it opens as."""
+        if card.run is not None:
+            # The output is not read before it is opened. What stands for it here only has to
+            # be another text for every run of the card.
+            rows = _run_rows(card.run, settings.width)
+            return Laid(rows, [], False, False, []), repr(card.time)
         if card.file is not None and stamp is None:
             return _said("the file is missing", settings.width), None
         if card.file is not None and real is None:
@@ -357,11 +407,16 @@ def _said(text: str, width: int, *, plain: bool = False) -> Laid:
 
 
 def _title(card: Card, width: int) -> Row:
-    """The file's name, with its folder if there is room, and the time."""
+    """The file's name or the command, with the folder, and the time."""
     when = datetime.fromtimestamp(card.time)
     is_today = when.date() == datetime.now().date()
     shown = when.strftime("%H:%M" if is_today else "%Y-%m-%d %H:%M")
-    if card.file is not None:
+    if card.run is not None:
+        folder = "" if card.run.folder == "." else _short(Path(card.run.folder))
+        return _run_title(card.run.command, folder, shown, width)
+    if card.file is not None and card.file.is_absolute():  # outside the project
+        names = f"{card.file.name} · {_short(card.file.parent)}", card.file.name
+    elif card.file is not None:
         names = str(card.file), card.file.name
     elif card.count is not None:
         names = (f"{card.count:,} file{'s' if card.count > 1 else ''} changed",)
@@ -381,14 +436,104 @@ def _title_row(names: tuple[str, ...], when: str, width: int) -> Row:
     return cut_row(name, width)[0]
 
 
+@lru_cache(maxsize=1024)
+def _run_title(command: str, folder: str, when: str, width: int) -> Row:
+    """The command and its folder, cut in the middle to make room for the time."""
+    command, folder = one_line(command), one_line(folder)
+    end = f" · {when}"
+    room = width - cell_len(end)
+    if folder and room > cell_len(folder) + 3 + cell_len(command):
+        end = f" · {folder}{end}"
+    elif folder and (part := _cut_middle(folder, room // 3)):
+        end = f" · {part}{end}"
+    room = width - cell_len(end)
+    text = _cut_middle(command, room) + end if room > 0 else command
+    return cut_row(Text.styled(text, DIM), width)[0]
+
+
+def _cut_middle(text: str, width: int) -> str:
+    """Leave out the middle of a text that is too wide; nothing is left below 3 columns."""
+    if cell_len(text) <= width:
+        return text
+    if width < 3:
+        return ""
+    end = (width - 1) // 2
+    first, _ = split_text(text, width - 1 - end)
+    _, last = split_text(text, cell_len(text) - end)
+    return f"{first}…{last}"
+
+
+def _short(folder: Path) -> str:
+    """The folder as text, with `~` for the home folder."""
+    for home in _homes(os.path.expanduser("~")):
+        if folder.is_relative_to(home):
+            return str("~" / folder.relative_to(home))
+    return str(folder)
+
+
+@lru_cache(maxsize=1)
+def _homes(home: str) -> tuple[Path, ...]:
+    return Path(home), Path(os.path.realpath(home))
+
+
+def has_failed(run: Run) -> bool:
+    return run.code != 0 and not run.interrupted
+
+
+def _run_rows(run: Run, width: int) -> list[Row]:
+    """How the run ended and, if it failed, which tests and the output about the first one."""
+    if run.interrupted:
+        parts, style = ["interrupted"], _INTERRUPTED
+    elif has_failed(run):
+        code = f"exit {run.code}" if run.code != 1 else ""
+        parts, style = ["✗ failed", _counts(run), code], _FAILED
+    else:
+        parts, style = ["✓ passed", "" if run.passed is None else _tests(run.passed)], _PASSED
+    parts.append(_duration(run.seconds))
+    rows = cut_row(Text.styled(" · ".join(filter(None, parts)), style), width)
+    if not has_failed(run):
+        return rows
+    for name in run.names:
+        rows += cut_row(Text(one_line(name)), width)
+    if run.more:
+        rows += note(f"… {run.more:,} more", width)
+    excerpt, _ = terminal_text(run.excerpt, width, cut=True)
+    return [*rows, [], *excerpt] if excerpt else rows
+
+
+def _counts(run: Run) -> str:
+    """What is known about the tests of a failed run."""
+    if run.failed is None:
+        return "" if run.passed is None else f"{_tests(run.passed)} passed"
+    if run.passed is None:
+        return f"{_tests(run.failed)} failed"
+    return f"{run.failed:,} of {_tests(run.passed + run.failed)}"
+
+
+def _tests(count: int) -> str:
+    return f"{count:,} test{'' if count == 1 else 's'}"
+
+
+def _duration(seconds: float) -> str:
+    if seconds < 9.95:
+        return f"{max(0.1, seconds):.1f} s"
+    minutes, rest = divmod(round(seconds), 60)
+    if minutes < 60:
+        return f"{minutes} min {rest} s" if minutes else f"{rest} s"
+    return f"{minutes // 60:,} h {minutes % 60} min"
+
+
 # Reading
 
 
 class _Job(NamedTuple):
-    key: tuple[object, ...]  # the card's id, its stamp and the width
+    """A text to read and format: a note, a document, or the output of a run."""
+
+    key: tuple[object, ...]  # the card's id, its stamp and the width; or id, "output" and time
     width: int
     note: str | None = None
     path: Path | None = None
+    run: tuple[Path, Card] | None = None  # the project and the card
 
 
 def _is_current(text: Formatted | None, job: _Job) -> bool:
@@ -463,6 +608,8 @@ class _Reader:
 
 
 def _format(job: _Job) -> Formatted:
+    if job.run is not None:
+        return _format_output(job.key, feed.run_output(*job.run))
     source = job.note
     if source is None:
         try:
@@ -473,6 +620,15 @@ def _format(job: _Job) -> Formatted:
             return Formatted(job.key, problem=f"larger than {_MAX_DOCUMENT // 1_000_000} MB")
         source = data.decode("utf-8-sig", errors="replace")
     return format_text(job.key, source, job.width)
+
+
+def _format_output(key: tuple[object, ...], output: bytes | None) -> Formatted:
+    if output is None:
+        return Formatted(key, problem="the output is no longer kept")
+    full = open_full(output.decode(errors="replace"))
+    if not full.body:
+        return Formatted(key, problem="empty")
+    return Formatted(key, rows=tuple(full.body), width=full.width)
 
 
 def _is_document(path: Path) -> bool:

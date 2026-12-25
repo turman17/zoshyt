@@ -8,8 +8,8 @@
 - Rejected: storing the feed as a notebook (file cards, moving and trimming do not fit cells), a file-watching library (another dependency; polling is enough), and drawing in a thread (it cannot be ended).
 
 ## Tasks
-- [ ] A1 (M) Split `Pane` from `View` with no change in behaviour; an opened text can hold images  owns: `viewer/app.py`, `viewer/pane.py`, `viewer/render.py`, `viewer/layout.py`, their tests  verify: existing tests pass with only imports changed
-- [ ] B1 (M) `feed.py`: find the project, add notes and files, one card per file, trim, survive a damaged line and two panes at once  group: B  owns: `feed.py`, `tests/test_feed.py`  verify: `uv run pytest tests/test_feed.py`
+- [x] A1 (M) Split `Pane` from `View` with no change in behaviour; an opened text can hold images  owns: `viewer/app.py`, `viewer/pane.py`, `viewer/render.py`, `viewer/layout.py`, their tests  verify: existing tests pass with only imports changed
+- [x] B1 (M) `feed.py`: find the project, add notes and files, one card per file, trim, survive a damaged line and two panes at once  group: B  owns: `feed.py`, `tests/test_feed.py`  verify: `uv run pytest tests/test_feed.py`
 - [ ] B2 (M) `files.py`: find new and changed images and Markdown; ignored, hidden, half-written, more than 10 at once, outside git  group: B  needs: B1  owns: `files.py`, `tests/test_files.py`  verify: `uv run pytest tests/test_files.py`, on real git repositories
 - [ ] C1 (M) `pictures.py`: the helper process, image formats, SVG, formulas in the text colour, size and time limits; add the three libraries  group: C  owns: `pictures.py`, `tests/test_pictures.py`, `pyproject.toml`, `uv.lock`  verify: `uv run pytest tests/test_pictures.py`
 - [ ] C2 (S) `formula.py`: find formulas in Markdown, not in code or prices such as `$5 and $10`; readable text for those inside a sentence  group: C  owns: `formula.py`, `tests/test_formula.py`  verify: `uv run pytest tests/test_formula.py`

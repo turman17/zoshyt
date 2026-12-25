@@ -64,6 +64,14 @@ def test_passed(name: str, passed: int | None) -> None:
             "ERROR at setup of",
             "RuntimeError: no database",
         ),
+        (
+            "pytest-failed-line-many",
+            1,
+            30,
+            (),
+            "E   AssertionError: case 00",
+            "⋯",
+        ),
         ("pytest-collection", 0, 1, ("test_import.py",), "ERROR collecting", "'missing_module'"),
         (
             "pytest-collection-continue",
@@ -216,6 +224,74 @@ def test_runs_that_cannot_be_told_apart_are_unsure() -> None:
     assert (result.passed, result.failed) == (None, None)
 
 
+@pytest.mark.parametrize("name", ["pytest-failed-short", "pytest-failed-line-many"])
+def test_a_report_without_a_summary_does_not_hide_the_next_tool(name: str) -> None:
+    one = read(output(name), 1)
+    for second in (
+        "cargo-passed",
+        "cargo-failed-all",
+        "go-failed-v",
+        "vitest-failed",
+        "jest-failed",
+    ):
+        two = read(output(second), 1)
+        both = read(output(name) + output(second), 1)
+        assert both.passed == one.passed + two.passed
+        assert both.failed == one.failed + (two.failed or 0)
+        assert both.names == two.names
+        assert both.excerpt == one.excerpt
+    both = read(output(name) + output("cargo-passed") + output("jest-failed"), 1)
+    assert (both.passed, both.failed) == (one.passed + 6 + 2, one.failed + 2)
+
+
+def test_a_printed_end_does_not_let_the_next_tool_in() -> None:
+    """The output of a failed test has an end like that of pytest; the real one never came."""
+    printed = b"3 passed in 0.10s\n" + output("cargo-passed")
+    whole = output("pytest-failed-short").replace(b"captured d e\n", printed)
+    assert whole.count(b"3 passed in 0.10s") == 1
+    assert read(whole, 1).passed is None
+    killed = whole.partition(printed)[0] + printed
+    assert (read(killed, 1).passed, read(killed, 1).failed) == (None, None)
+
+
+def test_a_printed_end_with_the_right_number_is_unsure_when_the_report_goes_on() -> None:
+    message = b"E   RuntimeError: no database\n"
+    printed = message + b"1 failed in 0.10s\n" + output("cargo-passed")
+    result = read(output("pytest-failed-short").replace(message, printed), 1)
+    assert (result.passed, result.failed) == (None, None)
+
+
+def test_failures_of_one_line_end_before_the_next_tool() -> None:
+    first = output("pytest-failed-line-many").partition(b"E   AssertionError: case 02")[0]
+    text = first + b"2 failed, 29 passed in 0.01s\n" + output("cargo-passed")
+    result = read(text, 1)
+    assert (result.passed, result.failed) == (29 + 6, 2)
+    assert result.excerpt.endswith("/work/py/test_many.py:6: AssertionError: case 01")
+
+
+NO_TESTS = {"cargo-build", "pytest-usage", "vitest-none", "pytest-no-tests"}
+
+
+def test_all_pairs_of_outputs_give_the_sum_or_no_count() -> None:
+    texts = {path.stem: path.read_bytes() for path in sorted(OUTPUTS.glob("*.txt"))}
+    known = {}
+    for name, text in texts.items():
+        one, unfailed = read(text, 1), read(text, 0)  # a known 0 is shown only for exit code 0
+        failed = unfailed.failed if one.failed is None else one.failed
+        known[name] = {"passed": one.passed, "failed": failed}
+        if name in NO_TESTS:
+            known[name] = {"passed": one.passed or 0, "failed": failed or 0}
+    for first in texts:
+        for second in texts:
+            both = read(texts[first] + texts[second], 1)
+            for kind in ("passed", "failed"):
+                count = getattr(both, kind)
+                if count is not None:
+                    counts = known[first][kind], known[second][kind]
+                    assert None not in counts, (first, second, kind, count)
+                    assert count == sum(counts), (first, second, kind)
+
+
 def test_an_unknown_part_makes_the_sum_unknown() -> None:
     result = read(output("pytest-passed") + output("go-passed"), 0)
     assert (result.passed, result.failed) == (None, 0)
@@ -283,6 +359,48 @@ def test_long_lines_are_cut() -> None:
     assert len(read(many, 1).excerpt) <= 20_000
 
 
+def test_many_failures_of_one_line_are_cut_at_the_end() -> None:
+    lines = read(output("pytest-failed-line-many"), 1).excerpt.split("\n")
+    assert len(lines) == 60
+    assert lines[0] == "E   AssertionError: case 00"
+    assert lines[2] == "/work/py/test_many.py:6: AssertionError: case 00"
+    assert lines[3] == "E   AssertionError: case 01"
+
+
+@pytest.mark.parametrize(
+    ("before", "codes"),
+    [
+        ("\x1b[31m", "\x1b[31m"),
+        ("\x1b[1;31mx\x1b[0m", ""),
+        ("\x1b[1;31mx\x1b[m\x1b[4m", "\x1b[4m"),
+        ("\x1b[31m\x1b[1m\x1b[32m", "\x1b[1m\x1b[32m"),
+        ("\x1b[1;2;31;44mx\x1b[22;39m", "\x1b[44m"),
+        ("\x1b[38;5;208m\x1b[48;2;1;2;3m", "\x1b[38;5;208m\x1b[48;2;1;2;3m"),
+        ("\x1b[0;38;5;1m", "\x1b[38;5;1m"),
+        ("\x1b[31;0;1m", "\x1b[1m"),
+        ("\x1b[38;5m\x1b[38m\x1b[2J", ""),
+        ("\x1b[31mgone\x1b[2K", ""),  # as the pane has it
+        ("\x1b[31mover\rwritten", "\x1b[31m"),
+    ],
+)
+def test_colours_from_before_the_excerpt_are_kept(before: str, codes: str) -> None:
+    text = before + "\n" + "".join(f"line {i}\n" for i in range(22)) + "\x1b[0m\n"
+    lines = [f"line {i}" for i in range(2, 22)]
+    assert read(text.encode(), 1).excerpt == codes + "\n".join(lines)
+
+
+def test_a_cut_line_does_not_end_the_colours_of_the_next() -> None:
+    long = "x" * 5000 + "\n"
+    text = "\x1b[1m\x1b[38;2;100;100;100m\x1b[48;2;100;100;100m\n" + long * 30
+    excerpt = read(text.encode(), 1).excerpt
+    assert len(excerpt) <= 20_000
+    lines = excerpt.split("\n")
+    assert len(lines) == 20
+    assert lines[0].startswith("\x1b[1m\x1b[38;2;100;100;100m\x1b[48;2;100;100;100mxxx")
+    assert not any("\x1b" in line for line in lines[1:])
+    assert lines[0].endswith("\x1b[0m\x1b[1m\x1b[38;2;100;100;100m\x1b[48;2;100;100;100m")
+
+
 def test_empty_and_binary_output() -> None:
     assert read(b"", 0) == Result(None, None, (), 0, "")
     assert read(b"", 1) == Result(None, None, (), 0, "")
@@ -297,6 +415,9 @@ def test_empty_and_binary_output() -> None:
         b"\x1b[",
         b"\x1b]",
         b"\r",
+        b"\x1b[1;31m",
+        b"\x1b[" + b"1;" * 500 + b"m",
+        b"=== FAILURES ===\n_ a _\n1 failed in 0.10s\nrunning 1 test\n",
         b"=",
         b"= ",
         b"_ ",

@@ -1,0 +1,93 @@
+FFFFFFFFFFFFFFFFFFFFFFFFFFFFFF.                                          [100%]
+=================================== FAILURES ===================================
+E   AssertionError: case 00
+    assert 0 < 0
+/work/py/test_many.py:6: AssertionError: case 00
+E   AssertionError: case 01
+    assert 1 < 0
+/work/py/test_many.py:6: AssertionError: case 01
+E   AssertionError: case 02
+    assert 2 < 0
+/work/py/test_many.py:6: AssertionError: case 02
+E   AssertionError: case 03
+    assert 3 < 0
+/work/py/test_many.py:6: AssertionError: case 03
+E   AssertionError: case 04
+    assert 4 < 0
+/work/py/test_many.py:6: AssertionError: case 04
+E   AssertionError: case 05
+    assert 5 < 0
+/work/py/test_many.py:6: AssertionError: case 05
+E   AssertionError: case 06
+    assert 6 < 0
+/work/py/test_many.py:6: AssertionError: case 06
+E   AssertionError: case 07
+    assert 7 < 0
+/work/py/test_many.py:6: AssertionError: case 07
+E   AssertionError: case 08
+    assert 8 < 0
+/work/py/test_many.py:6: AssertionError: case 08
+E   AssertionError: case 09
+    assert 9 < 0
+/work/py/test_many.py:6: AssertionError: case 09
+E   AssertionError: case 10
+    assert 10 < 0
+/work/py/test_many.py:6: AssertionError: case 10
+E   AssertionError: case 11
+    assert 11 < 0
+/work/py/test_many.py:6: AssertionError: case 11
+E   AssertionError: case 12
+    assert 12 < 0
+/work/py/test_many.py:6: AssertionError: case 12
+E   AssertionError: case 13
+    assert 13 < 0
+/work/py/test_many.py:6: AssertionError: case 13
+E   AssertionError: case 14
+    assert 14 < 0
+/work/py/test_many.py:6: AssertionError: case 14
+E   AssertionError: case 15
+    assert 15 < 0
+/work/py/test_many.py:6: AssertionError: case 15
+E   AssertionError: case 16
+    assert 16 < 0
+/work/py/test_many.py:6: AssertionError: case 16
+E   AssertionError: case 17
+    assert 17 < 0
+/work/py/test_many.py:6: AssertionError: case 17
+E   AssertionError: case 18
+    assert 18 < 0
+/work/py/test_many.py:6: AssertionError: case 18
+E   AssertionError: case 19
+    assert 19 < 0
+/work/py/test_many.py:6: AssertionError: case 19
+E   AssertionError: case 20
+    assert 20 < 0
+/work/py/test_many.py:6: AssertionError: case 20
+E   AssertionError: case 21
+    assert 21 < 0
+/work/py/test_many.py:6: AssertionError: case 21
+E   AssertionError: case 22
+    assert 22 < 0
+/work/py/test_many.py:6: AssertionError: case 22
+E   AssertionError: case 23
+    assert 23 < 0
+/work/py/test_many.py:6: AssertionError: case 23
+E   AssertionError: case 24
+    assert 24 < 0
+/work/py/test_many.py:6: AssertionError: case 24
+E   AssertionError: case 25
+    assert 25 < 0
+/work/py/test_many.py:6: AssertionError: case 25
+E   AssertionError: case 26
+    assert 26 < 0
+/work/py/test_many.py:6: AssertionError: case 26
+E   AssertionError: case 27
+    assert 27 < 0
+/work/py/test_many.py:6: AssertionError: case 27
+E   AssertionError: case 28
+    assert 28 < 0
+/work/py/test_many.py:6: AssertionError: case 28
+E   AssertionError: case 29
+    assert 29 < 0
+/work/py/test_many.py:6: AssertionError: case 29
+30 failed, 1 passed in 0.01s

@@ -129,7 +129,8 @@ is 0 and `✗ failed` if not, so it works for tests, linters and builds alike. A
 bottom. The pane need not be open.
 
 - For pytest, cargo test, go test, vitest and jest, a failed run shows the names of up to 10 failed
-  tests and up to 60 lines about the first failure. For anything else, it shows the last 20 lines.
+  tests and up to 60 lines about the first failure. For anything else, it shows up to 60 lines:
+  the start and the end of a longer output.
 - For these five, the card also counts the tests, unless the output leaves a doubt. `go test` tells
   how many passed only with `-v`.
 - `z` opens the whole output. Of one over 1 MB, only the start and the end are kept, and the card

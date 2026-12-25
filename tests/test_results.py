@@ -153,10 +153,18 @@ def test_failed(
 
 
 @pytest.mark.parametrize("name", ["cargo-build", "pytest-usage", "vitest-none", "pytest-no-tests"])
-def test_no_tests_and_other_tools_show_the_last_lines(name: str) -> None:
+def test_no_tests_and_other_tools_show_the_output(name: str) -> None:
     result = read(output(name), 1)
     assert (result.failed, result.names) == (None, ())
-    assert result.excerpt.split("\n") == output(name).decode().strip("\n").split("\n")[-20:]
+    assert result.excerpt.split("\n") == output(name).decode().strip("\n").split("\n")
+
+
+@pytest.mark.parametrize("count", [59, 60, 61, 300])
+def test_a_long_output_of_another_tool_shows_its_start_and_its_end(count: int) -> None:
+    # A linter has its first error at the start, a build at the end.
+    lines = [f"line {n}" for n in range(count)]
+    shown = lines if count <= 60 else [*lines[:20], "⋯", *lines[-39:]]
+    assert read(("\n\n" + "\n".join(lines) + "\n\n").encode(), 1).excerpt.split("\n") == shown
 
 
 def test_go_shows_the_log_of_the_failed_case_only() -> None:
@@ -388,9 +396,22 @@ def test_many_failures_of_one_line_are_cut_at_the_end() -> None:
     ],
 )
 def test_colours_from_before_the_excerpt_are_kept(before: str, codes: str) -> None:
-    text = before + "\n" + "".join(f"line {i}\n" for i in range(22)) + "\x1b[0m\n"
-    lines = [f"line {i}" for i in range(2, 22)]
-    assert read(text.encode(), 1).excerpt == codes + "\n".join(lines)
+    text = f"{before}\n=== FAILURES ===\n___ test_a ___\nE   oh\n\x1b[0m\n"
+    assert read(text.encode(), 1).excerpt == f"{codes}___ test_a ___\nE   oh"
+    # And from the part that is left out.
+    head, tail = [f"head {i}" for i in range(20)], [f"tail {i}" for i in range(39)]
+    text = "\n".join([*head, before, "left out", *tail])
+    assert read(text.encode(), 1).excerpt.split("\n") == [*head, "⋯", codes + tail[0], *tail[1:]]
+
+
+def test_colours_of_the_start_end_where_lines_are_left_out() -> None:
+    head, tail = [f"head {i}" for i in range(20)], [f"tail {i}" for i in range(39)]
+    for left_out, codes in (("\x1b[0m", ""), ("same", "\x1b[31m")):
+        text = "\n".join(["\x1b[31m" + head[0], *head[1:], left_out, "x", *tail])
+        assert read(text.encode(), 1).excerpt.split("\n") == [
+            *["\x1b[31m" + head[0], *head[1:]],
+            *["\x1b[0m⋯", codes + tail[0], *tail[1:]],
+        ]
 
 
 @pytest.mark.parametrize(
@@ -402,9 +423,9 @@ def test_colours_from_before_the_excerpt_are_kept(before: str, codes: str) -> No
     ],
 )
 def test_colours_come_after_what_erases_the_first_line(first: str, shown: str) -> None:
-    rest = [f"line {i}" for i in range(19)]
-    text = "\n".join(["\x1b[31msetup", first, *rest])
-    assert read(text.encode(), 1).excerpt == "\n".join([shown, *rest])
+    head, rest = [f"head {i}" for i in range(20)], [f"line {i}" for i in range(38)]
+    text = "\n".join([*head, "\x1b[31msetup", "left out", first, *rest])
+    assert read(text.encode(), 1).excerpt.split("\n") == [*head, "⋯", shown, *rest]
 
 
 def test_a_cut_line_does_not_end_the_colours_of_the_next() -> None:
@@ -413,7 +434,7 @@ def test_a_cut_line_does_not_end_the_colours_of_the_next() -> None:
     excerpt = read(text.encode(), 1).excerpt
     assert len(excerpt) <= 20_000
     lines = excerpt.split("\n")
-    assert len(lines) == 20
+    assert len(lines) == 30
     assert lines[0].startswith("\x1b[1m\x1b[38;2;100;100;100m\x1b[48;2;100;100;100mxxx")
     assert not any("\x1b" in line for line in lines[1:])
     assert lines[0].endswith("\x1b[0m\x1b[1m\x1b[38;2;100;100;100m\x1b[48;2;100;100;100m")

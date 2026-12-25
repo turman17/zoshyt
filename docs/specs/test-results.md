@@ -11,7 +11,7 @@ Running
 
 The card
 - [ ] Title: the command and time. Then one line, green or red: `✓ passed · 1,348 tests · 45 s` or `✗ failed · 2 of 1,348 tests · 45 s`. The count is there if the output is from pytest, cargo test, go test, vitest or jest; several of them in one run are added up.
-- [ ] Failed: the names of the failed tests, up to 10, then the part of the output about the first failure. For other tools, the last 20 lines. Colours are kept. Passed: nothing more.
+- [ ] Failed: the names of the failed tests, up to 10, then the part of the output about the first failure. For other tools, up to 60 lines: the start and the end of a longer output. Colours are kept. Passed: nothing more.
 - [ ] `z` opens the whole output, also of a passed run. Of a very long one the start and end are kept (1 MB in all), and it says how much is missing.
 - [ ] The same command in the same folder has one card: a new run replaces it and moves it to the end, so red turns green.
 - [ ] `zoshyt show FOLDER --selected` prints the command, the result and the failures.

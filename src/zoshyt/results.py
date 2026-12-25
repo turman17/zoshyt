@@ -6,14 +6,13 @@ they are what a failed test printed. A report that has no end, or does not add u
 """
 
 import re
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from itertools import islice
 
 NAMES = 10
 LINES = 60
 CHARACTERS = 20_000
-LAST_LINES = 20
 _LOOKED_AT = 2_000  # characters of a line; this also keeps the patterns fast
 _NAME = 300
 
@@ -88,23 +87,36 @@ def read(output: bytes, code: int) -> Result:
         # Failed tests in a run that passed: something hid them, so nothing is sure.
         return Result(None, None, (), 0, "") if failed else Result(passed, failed, (), 0, "")
     names = list(dict.fromkeys(report.names))
-    chosen = report.first_failure() or _last(report.lines)
-    excerpt = ["⋯" if i is None else raw[i] for i in chosen]
-    if chosen and (start := chosen[0]) is not None:
-        colours = _Colours()
-        for line in whole[:start]:
-            colours.read(line)
-        if _ERASE not in raw[start]:
-            colours.read(whole[start].rstrip("\r").removesuffix(raw[start]))
-        gone, erase, text = raw[start].rpartition(_ERASE)
-        excerpt[0] = f"{gone}{erase}{colours}{text}"
+    chosen = report.first_failure() or _outline(report.lines)
     return Result(
         passed,
         failed or None,
         tuple(name if len(name) <= _NAME else name[: _NAME - 1] + "…" for name in names[:NAMES]),
         max(0, len(names) - NAMES),
-        _fit(excerpt),
+        _fit(_with_colours(whole, raw, chosen)),
     )
+
+
+def _with_colours(whole: list[str], raw: list[str], chosen: list[int | None]) -> list[str]:
+    """Return the chosen lines; one after others that are left out keeps the colours of those."""
+    shown: list[str] = []
+    colours = _Colours()
+    done = 0
+    for n, i in enumerate(chosen):
+        if i is None:
+            shown.append("\x1b[0m⋯" if any("\x1b" in line for line in shown) else "⋯")
+            continue
+        for line in whole[done:i]:
+            colours.read(line)
+        done = i
+        text = raw[i]
+        if n == 0 or chosen[n - 1] is None:
+            if _ERASE not in text:
+                colours.read(whole[i].rstrip("\r").removesuffix(text))
+            gone, erase, text = text.rpartition(_ERASE)
+            text = f"{gone}{erase}{colours}{text}"
+        shown.append(text)
+    return shown
 
 
 class _Colours:
@@ -487,21 +499,21 @@ def _is_title(line: str) -> bool:
     return line.startswith("_") and line.endswith("_") and " " in line and bool(line.strip("_ "))
 
 
-def _last(lines: list[str]) -> list[int | None]:
-    end = len(lines)
+def _outline(lines: list[str]) -> list[int | None]:
+    """Choose from an output without a known failure: a linter's first error is at the start."""
+    start, end = 0, len(lines)
     while end and not lines[end - 1].strip():
         end -= 1
-    start = max(0, end - LAST_LINES)
     while start < end and not lines[start].strip():
         start += 1
-    return list(range(start, end))
+    return _middle_cut(range(start, end))
 
 
-def _middle_cut(found: list[int]) -> list[int | None]:
+def _middle_cut(found: Sequence[int]) -> list[int | None]:
     """Keep the start, which names the test, and the end, which has the error. None: the cut."""
     if len(found) <= LINES:
         return [*found]
-    return found[:20] + [None] + found[-(LINES - 21) :]
+    return [*found[:20], None, *found[-(LINES - 21) :]]
 
 
 def _fit(lines: list[str]) -> str:

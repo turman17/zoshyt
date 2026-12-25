@@ -1,4 +1,5 @@
 import os
+import pty
 import subprocess
 import sys
 import types
@@ -6,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from zoshyt import cli, store
+from zoshyt import cli, feed, files, store
 
 ENV = {**os.environ, "PYTHONUTF8": "1"}
 
@@ -22,10 +23,12 @@ def path(tmp_path: Path) -> Path:
     return tmp_path / "nb.ipynb"
 
 
-def zoshyt(*args: str | Path, stdin: bytes = b"") -> subprocess.CompletedProcess[bytes]:
+def zoshyt(
+    *args: str | Path, stdin: bytes = b"", cwd: Path | None = None
+) -> subprocess.CompletedProcess[bytes]:
     code = "import sys; from zoshyt.cli import main; sys.exit(main())"
     argv = [sys.executable, "-c", code, *map(str, args)]
-    return subprocess.run(argv, input=stdin, capture_output=True, env=ENV, timeout=60)
+    return subprocess.run(argv, input=stdin, capture_output=True, env=ENV, timeout=60, cwd=cwd)
 
 
 def fake_module(monkeypatch: pytest.MonkeyPatch, name: str, **functions: object) -> None:
@@ -229,3 +232,125 @@ def test_edit_refuses_to_explain_a_markdown_cell(path: Path) -> None:
     assert result.returncode == 1
     assert result.stderr == f"zoshyt: {path}: cell 1 is markdown; --about is for code\n".encode()
     assert path.read_bytes() == before
+
+
+# post
+
+
+@pytest.fixture
+def project(tmp_path: Path) -> Path:
+    folder = tmp_path / "project"
+    (folder / ".git").mkdir(parents=True)
+    (folder / "sub").mkdir()
+    return folder
+
+
+def test_post_adds_a_note_to_the_project_and_prints_nothing(project: Path) -> None:
+    result = zoshyt("post", stdin="Try $x^2$: зошит\n".encode(), cwd=project / "sub")
+    assert (result.returncode, result.stdout, result.stderr) == (0, b"", b"")
+    assert [card.note for card in feed.load(project)] == ["Try $x^2$: зошит"]
+
+
+def test_post_adds_files_in_order_also_from_elsewhere(project: Path, tmp_path: Path) -> None:
+    inside, outside = project / "sub" / "a.png", tmp_path / "b.MD"
+    for file in (inside, outside):
+        file.write_text("x")
+    result = zoshyt("post", "a.png", "../../b.MD", cwd=project / "sub")
+    assert (result.returncode, result.stdout, result.stderr) == (0, b"", b"")
+    cards = feed.load(project)
+    assert [card.file for card in cards] == [Path("sub/a.png"), outside.resolve()]
+    assert [card.stamp for card in cards] == [files.stamp(inside), files.stamp(outside)]
+
+
+def test_post_follows_a_link_before_going_up(project: Path, tmp_path: Path) -> None:
+    (tmp_path / "far" / "deep").mkdir(parents=True)
+    (tmp_path / "far" / "a.png").write_text("x")
+    (project / "link").symlink_to(tmp_path / "far" / "deep")
+    assert zoshyt("post", "link/../a.png", cwd=project).returncode == 0
+    [card] = feed.load(project)
+    assert card.file == (tmp_path / "far" / "a.png").resolve()
+
+
+def test_posting_an_unchanged_file_again_moves_it_to_the_end(project: Path) -> None:
+    (project / "a.png").write_text("x")
+    zoshyt("post", "a.png", cwd=project)
+    zoshyt("post", stdin=b"note", cwd=project)
+    zoshyt("post", "a.png", cwd=project)
+    assert [card.file for card in feed.load(project)] == [None, Path("a.png")]
+
+
+@pytest.mark.parametrize(
+    ("name", "problem"),
+    [
+        ("none.png", "not found"),
+        ("text.txt", "not an image or a Markdown file"),
+        ("folder.png", "not a file"),
+    ],
+)
+def test_post_checks_every_file_before_adding_the_first(
+    project: Path, name: str, problem: str
+) -> None:
+    (project / "a.png").write_text("x")
+    (project / "text.txt").write_text("x")
+    (project / "folder.png").mkdir()
+    result = zoshyt("post", "a.png", name, cwd=project)
+    assert (result.returncode, result.stdout) == (1, b"")
+    assert result.stderr.decode() == f"zoshyt: {name}: {problem}\n"
+    assert feed.load(project) == []
+
+
+@pytest.mark.parametrize(
+    ("stdin", "problem"), [(b" \n", b"the note is empty"), (b"\xff", b"note on stdin is not UTF-8")]
+)
+def test_post_refuses_a_note_without_text(project: Path, stdin: bytes, problem: bytes) -> None:
+    result = zoshyt("post", stdin=stdin, cwd=project)
+    assert (result.returncode, result.stdout) == (1, b"")
+    assert problem in result.stderr
+    assert not (project / ".zoshyt").exists()
+
+
+def test_post_in_a_terminal_says_what_to_do_instead_of_waiting(
+    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(project)
+    ours, theirs = pty.openpty()
+    with open(ours, "rb", 0), open(theirs) as terminal:
+        monkeypatch.setattr(sys, "stdin", terminal)
+        assert cli.main(["post"]) == 1
+    assert "zoshyt post FILE" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("args", ["['post', 'a.png']", "['post', 'none.png']"])
+def test_post_does_not_load_jupyter(project: Path, args: str) -> None:
+    (project / "a.png").write_text("x")
+    code = (
+        f"import sys; from zoshyt.cli import main; main({args}); "
+        "print([m for m in ('nbformat', 'jupyter_core', 'jupyter_client', 'rich', 'PIL')"
+        " if m in sys.modules])"
+    )
+    argv = [sys.executable, "-c", code]
+    done = subprocess.run(argv, capture_output=True, env=ENV, cwd=project, timeout=60)
+    assert done.stdout == b"[]\n"
+
+
+# watch
+
+
+@pytest.mark.parametrize("given", [True, False])
+def test_watch_opens_the_folder(
+    project: Path, monkeypatch: pytest.MonkeyPatch, given: bool
+) -> None:
+    calls: list[Path] = []
+    fake_module(monkeypatch, "zoshyt.viewer", __path__=[])
+    fake_module(monkeypatch, "zoshyt.viewer.watch", open=lambda f: calls.append(f) or 7)
+    monkeypatch.chdir(project)
+    assert cli.main(["watch", str(project)] if given else ["watch"]) == 7
+    assert [folder.resolve() for folder in calls] == [project.resolve()]
+
+
+@pytest.mark.parametrize(("name", "problem"), [("none", "not found"), ("a.png", "not a folder")])
+def test_watch_needs_a_folder(project: Path, name: str, problem: str) -> None:
+    (project / "a.png").write_text("x")
+    result = zoshyt("watch", name, cwd=project)
+    assert (result.returncode, result.stdout) == (1, b"")
+    assert result.stderr.decode() == f"zoshyt: {name}: {problem}\n"

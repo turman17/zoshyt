@@ -10,11 +10,18 @@ Zoshyt (зошит, "notebook") is a terminal notebook pane that sits beside a c
 - `src/zoshyt/store.py`: the only module that reads or writes the `.ipynb`
 - `src/zoshyt/cli.py`: commands; imports heavy modules only when needed
 - `src/zoshyt/commands.py`: `run`, `show` and `stop`, as plain text for the agent
-- `src/zoshyt/selection.py`: which cell is selected in an open pane, for `show --selected`
+- `src/zoshyt/feed.py`: the cards of a project; the only module that touches `.zoshyt/`
+- `src/zoshyt/files.py`: finds new and changed images and Markdown files for the feed
+- `src/zoshyt/pictures.py`: images, SVG and formulas to PNG, in a helper process
+- `src/zoshyt/formula.py`: finds formulas in Markdown; readable text for those inside a sentence
+- `src/zoshyt/selection.py`: which cell or card is selected in an open pane, for `show --selected`
 - `src/zoshyt/table.py`: the table in a cell's HTML output, for the pane and `show`
 - `src/zoshyt/explain.py`: explains code cells in plain words; the only module that knows `claude`
 - `src/zoshyt/kernel.py`: start, reuse, interrupt and stop the kernel; run cells and save outputs
-- `src/zoshyt/viewer/app.py`: state of the pane, opened outputs, its loop, and running cells in the background
+- `src/zoshyt/viewer/pane.py`: what all panes share: position, selection, opened outputs, drawing
+- `src/zoshyt/viewer/app.py`: the notebook pane, the loop, and running cells in the background
+- `src/zoshyt/viewer/cards.py`: cards of the feed to styled rows and pictures
+- `src/zoshyt/viewer/watch.py`: the pane of `zoshyt watch`
 - `src/zoshyt/viewer/{render,layout,kitty}.py`: cells to styled rows, plot sizes, Kitty graphics
 - `tests/test_e2e.py`: the installed program with a real kernel in a pseudo-terminal
 

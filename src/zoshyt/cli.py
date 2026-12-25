@@ -30,11 +30,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         args = parser.parse_args(argv)
         if args.command == "add" and args.markdown and args.about is not None:
             parser.error("argument --about: not allowed with argument --markdown")
-        from zoshyt.store import NotebookError
+        from zoshyt.feed import FeedError
 
+        errors = (_CliError, FeedError, OSError)
+        if args.command != "post":  # it does without Jupyter, which `store` loads
+            from zoshyt.store import NotebookError
+
+            errors += (NotebookError,)
         try:
             return _dispatch(args)
-        except (_CliError, NotebookError, OSError) as e:
+        except errors as e:
             print(f"zoshyt: {plain(str(e))}", file=sys.stderr)
             return 1
     except KeyboardInterrupt:
@@ -57,6 +62,10 @@ def _dispatch(args: argparse.Namespace) -> int:
             return _module("zoshyt.commands").show(args.file, args.number)
         case "stop":
             return _module("zoshyt.commands").stop(args.file)
+        case "post":
+            return _post(args.files)
+        case "watch":
+            return _watch(args.folder)
         case _:
             return _module("zoshyt.viewer.app").open(args.file, ai=not args.no_ai)
 
@@ -84,6 +93,35 @@ def _edit(args: argparse.Namespace) -> int:
     return 0
 
 
+def _post(paths: list[Path]) -> int:
+    from zoshyt import feed, files
+
+    root = feed.project_root(Path.cwd())
+    if not paths:
+        if sys.stdin.isatty():
+            message = "nothing to post; use `zoshyt post FILE…`, or give a note on stdin"
+            raise _CliError(message)
+        feed.add_note(root, _read_source("the note"))
+        return 0
+    checked = []
+    for path in paths:
+        stamp = files.stamp(path)
+        if stamp is None:
+            raise _CliError(f"{path}: {'not a file' if path.exists() else 'not found'}")
+        if not files.is_shown(path):
+            raise _CliError(f"{path}: not an image or a Markdown file")
+        checked.append((path.absolute(), stamp))
+    for path, stamp in checked:
+        feed.add_file(root, path, stamp, again=True)
+    return 0
+
+
+def _watch(folder: Path) -> int:
+    if not folder.is_dir():
+        raise _CliError(f"{folder}: {'not a folder' if folder.exists() else 'not found'}")
+    return _module("zoshyt.viewer.watch").open(folder)
+
+
 def _module(name: str) -> ModuleType:
     try:
         return importlib.import_module(name)
@@ -93,12 +131,12 @@ def _module(name: str) -> ModuleType:
         raise _CliError(f"this command is not available yet ({e.name} is missing)") from e
 
 
-def _read_source() -> str:
-    """Read a cell's source from stdin, without the final newline that shells add."""
+def _read_source(what: str = "the cell source") -> str:
+    """Read a text from stdin, without the final newline that shells add."""
     try:
         return sys.stdin.buffer.read().decode("utf-8").removesuffix("\n")
     except UnicodeDecodeError as e:
-        raise _CliError("the cell source on stdin is not UTF-8 text") from e
+        raise _CliError(f"{what} on stdin is not UTF-8 text") from e
 
 
 def _cell_number(text: str) -> int:
@@ -123,9 +161,14 @@ def _parser() -> argparse.ArgumentParser:
     )
     commands = parser.add_subparsers(dest="command", required=True, metavar="command")
 
-    def command(name: str, text: str) -> argparse.ArgumentParser:
-        sub = commands.add_parser(name, help=text, description=text)
-        sub.add_argument("file", type=Path, help="notebook file (.ipynb)")
+    def bare(name: str, text: str) -> argparse.ArgumentParser:
+        return commands.add_parser(name, help=text, description=text)
+
+    def command(
+        name: str, text: str, file: str = "notebook file (.ipynb)"
+    ) -> argparse.ArgumentParser:
+        sub = bare(name, text)
+        sub.add_argument("file", type=Path, help=file)
         return sub
 
     view = command("open", "Show the notebook and follow its changes.")
@@ -149,10 +192,20 @@ def _parser() -> argparse.ArgumentParser:
     which.add_argument("number", type=_cell_number, nargs="?", help="cell number, from 1")
     which.add_argument("--all", action="store_true", help="run every cell on a fresh kernel")
 
-    show = command("show", "Print source and output; save plots as temporary PNG files.")
+    show = command(
+        "show",
+        "Print source and output; save plots as temporary PNG files.",
+        "notebook file (.ipynb), or a watched folder with --selected",
+    )
     what = show.add_mutually_exclusive_group()
     what.add_argument("number", type=_cell_number, nargs="?", help="cell number (default: all)")
-    what.add_argument("--selected", action="store_true", help="the cell selected in the pane")
+    what.add_argument("--selected", action="store_true", help="what is selected in the pane")
 
     command("stop", "Stop the notebook's kernel.")
+
+    watch = bare("watch", "Show new images, documents and notes of a project as they appear.")
+    watch.add_argument("folder", type=Path, nargs="?", default=Path(), help="default: this folder")
+
+    post = bare("post", "Show images and Markdown files, or a Markdown note from stdin, in watch.")
+    post.add_argument("files", type=Path, nargs="*", metavar="file", help="default: read a note")
     return parser

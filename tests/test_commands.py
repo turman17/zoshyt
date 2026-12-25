@@ -16,7 +16,7 @@ import pytest
 from jupyter_client.channels import ZMQSocketChannel
 from nbformat.v4 import new_output
 
-from zoshyt import commands, kernel, store
+from zoshyt import commands, feed, kernel, store
 from zoshyt.selection import Publisher
 
 ZOSHYT = str(Path(sys.executable).with_name("zoshyt"))
@@ -298,6 +298,77 @@ def test_show_selected_without_a_pane_is_a_clear_error(path: Path) -> None:
 
 def test_show_selected_of_a_missing_notebook_says_so(path: Path) -> None:
     assert zoshyt("show", path, "--selected") == (1, "", f"zoshyt: {path}: not found\n")
+
+
+@pytest.fixture
+def project(path: Path) -> Path:
+    """A project folder; it needs the notebook fixture's own runtime directory."""
+    folder = path.parent / "project"
+    (folder / ".git").mkdir(parents=True)
+    (folder / "sub").mkdir()
+    return folder
+
+
+@pytest.fixture
+def watch(project: Path) -> Iterator[Publisher]:
+    publisher = Publisher(feed.feed_path(feed.project_root(project)))
+    yield publisher
+    publisher.close()
+
+
+def test_show_selected_prints_a_note(project: Path, watch: Publisher) -> None:
+    note = feed.add_note(project, "# Idea\n\n\x1b[31mred\x1b[0m $x$\n")
+    feed.add_note(project, "other")
+    watch.set(note.id)
+    for folder in (project, project / "sub"):
+        assert zoshyt("show", folder, "--selected") == (0, "# Idea\n\nred $x$\n", "")
+
+
+def test_show_selected_prints_the_absolute_path_of_a_file(project: Path, watch: Publisher) -> None:
+    file = project / "sub" / "a  b.png"
+    watch.set(feed.add_file(project, file, (1,)).id)
+    assert zoshyt("show", project, "--selected") == (0, f"{file.resolve()}\n", "")
+    outside = project.parent / "b.png"
+    watch.set(feed.add_file(project, outside, (1,)).id)
+    assert zoshyt("show", project, "--selected") == (0, f"{outside.resolve()}\n", "")
+
+
+def test_show_selected_prints_a_count(project: Path, watch: Publisher) -> None:
+    watch.set(feed.add_count(project, 34).id)
+    assert zoshyt("show", project, "--selected") == (0, "34 files changed\n", "")
+
+
+def test_show_selected_survives_a_note_that_is_not_unicode(project: Path, watch: Publisher) -> None:
+    watch.set(feed.add_note(project, "a \ud800").id)
+    assert zoshyt("show", project, "--selected") == (0, "a \\ud800\n", "")
+
+
+def test_show_selected_without_a_watch_pane_is_a_clear_error(project: Path) -> None:
+    feed.add_note(project, "a")
+    message = f"zoshyt: {project}: no card is selected; is `zoshyt watch` open and not empty?\n"
+    assert zoshyt("show", project, "--selected") == (1, "", message)
+
+
+def test_show_selected_after_the_card_went_is_a_clear_error(
+    project: Path, watch: Publisher
+) -> None:
+    watch.set("gone")
+    message = f"zoshyt: {project}: the selected card is no longer in the feed\n"
+    assert zoshyt("show", project, "--selected") == (1, "", message)
+
+
+def test_show_selected_reports_a_feed_that_cannot_be_used(project: Path, watch: Publisher) -> None:
+    (project / ".zoshyt").write_text("not a folder")
+    watch.set("a")
+    code, out, err = zoshyt("show", project, "--selected")
+    assert (code, out) == (1, "")
+    assert err == f"zoshyt: {project.resolve()}/.zoshyt: not a folder\n"
+
+
+@pytest.mark.parametrize("number", [[], ["3"]])
+def test_show_of_a_folder_needs_selected(project: Path, number: list[str]) -> None:
+    message = f"zoshyt: {project}: a folder; only `show FOLDER --selected` works\n"
+    assert zoshyt("show", project, *number) == (1, "", message)
 
 
 STYLER = "<pandas.io.formats.style.Styler at 0x1>"

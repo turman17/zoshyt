@@ -479,6 +479,58 @@ def test_a_picture_in_a_feed_that_fitted_does_not_move_the_reader(
     assert "new0" in _text(view)[-2]
 
 
+@pytest.mark.parametrize(
+    ("below", "scroll"),
+    [("end", 2), ("- a\n- b\n- c\n- d", 3)],
+    ids=["to the end", "to the title"],
+)
+def test_a_feed_that_fitted_scrolls_to_a_new_picture_but_not_past_its_title(
+    root: Path, pictures: Pictures, show: Callable[..., FeedView], below: str, scroll: int
+) -> None:
+    source = "graph LR\n"
+    _notes(root, "a", lines=1)  # with the blank row, 3 rows
+    feed.add_note(root, f"```mermaid\n{source}```\n\n{below}")
+    view = show()
+    assert view.scroll == view._max_scroll() == 0
+    pictures.there[source] = Picture(_png(400, 1000), 400, 1000)
+    pictures.new = True
+    _settle(view)
+    assert view.scroll == scroll
+    assert view.selected == view._ids[-1]
+    _notes(root, "new")
+    _settle(view)
+    assert "new0" in _text(view)[-2]
+
+
+def test_two_pictures_that_arrive_one_by_one_do_not_hide_the_title(
+    root: Path, pictures: Pictures, show: Callable[..., FeedView]
+) -> None:
+    sources = ["graph LR\n", "graph TD\n"]
+    _notes(root, "a", lines=1)
+    feed.add_note(root, "\n\n".join(f"```mermaid\n{source}```" for source in sources))
+    view = show()
+    for source in sources:
+        pictures.there[source] = Picture(_png(200, 1000), 200, 1000)
+        pictures.new = True
+        _settle(view)
+    assert view._max_scroll() > 3
+    assert view.scroll == view._page.starts[-1] == 3
+
+
+def test_a_reader_at_an_older_card_is_not_moved_by_a_picture(
+    root: Path, pictures: Pictures, show: Callable[..., FeedView]
+) -> None:
+    _notes(root, "a", lines=1)
+    _add(root, "a.jpg", b"x")
+    view = show(lines=8)
+    _press(view, "k")
+    pictures.add("a.jpg", 600, 400)
+    _settle(view)
+    assert view._max_scroll() > 0
+    assert view.scroll == 0
+    assert view.selected == view._ids[0]
+
+
 def test_after_such_a_picture_a_reader_who_moves_is_not_followed(
     root: Path, pictures: Pictures, show: Callable[..., FeedView]
 ) -> None:

@@ -53,8 +53,8 @@ class FeedView(Pane):
         self._problem = ""  # with the feed
         self._shown_problems: list[str] = []
         self._near: set[str] = set()  # the cards that have their pictures
-        # Where the reader was left when pictures made a feed grow that had fitted until then.
-        self._left_at: int | None = None
+        # Whether pictures made a feed grow that had fitted, and the reader did not move since.
+        self._has_grown = False
         self._publisher: Publisher | None = None
         self._pictures = Pictures()
         self._cards = Cards(self._root, self._pictures)
@@ -94,7 +94,7 @@ class FeedView(Pane):
         before = self.scroll
         super().press(key)
         if self.scroll != before:
-            self._left_at = None
+            self._has_grown = False
         self._load_near()
 
     def click(self, row: int, column: int) -> None:
@@ -125,22 +125,35 @@ class FeedView(Pane):
     def _update(self, *, is_new: bool = False) -> None:
         """Show the feed as it is now, at the same place or at its end.
 
-        Pictures alone do not move a reader for whom everything fitted. A feed that `is_new` is
-        still followed after that, unless the reader has moved.
+        A feed that `is_new` is also followed after pictures made it grow; see `_show_last`.
         """
         ids = [card.id for card in self._feed]
-        was_left = self.scroll == self._left_at and self._selected >= len(self._ids) - 1
-        follow = self._at_bottom() or (was_left and is_new)
+        follow = self._at_bottom() or (is_new and self._is_growing())
         self._near = self._in_reach()
         if follow:
             self._near.update(ids[-_FIRST_CARDS:])
-        only_drawn = not is_new and self._cards.only_drawn
-        if (was_left and not is_new) or (only_drawn and follow and not self._stays_at_end()):
-            follow, self._left_at = False, self.scroll
+        only_drawn = self._cards.only_drawn and follow and not self._stays_at_end()
+        if not is_new and (self._is_growing() or only_drawn):
+            self._show_last()
         else:
-            self._left_at = None
-        self._take(ids, follow=follow, moved=_moved(self._ids, ids))
+            self._has_grown = False
+            self._take(ids, follow=follow, moved=_moved(self._ids, ids))
         self._load_near()
+
+    def _is_growing(self) -> bool:
+        """Whether the reader is still where `_show_last` went, at the last card."""
+        is_last = self._selected == len(self._ids) - 1
+        return self._has_grown and is_last and not self._went_to_end
+
+    def _show_last(self) -> None:
+        """Lay out a feed that fitted until its pictures came, and scroll down to its last card.
+
+        Not past the start of that card: the reader may be there, and has not asked for the end.
+        """
+        self._take(self._ids, follow=False)
+        self._has_grown = True
+        if self._ids and not self.opened:
+            self.scroll = max(self.scroll, min(self._max_scroll(), self._page.starts[-1]))
 
     def _load_near(self) -> None:
         """Get the pictures of the cards that came near the view, and let go of others."""
@@ -148,9 +161,10 @@ class FeedView(Pane):
         if near != self._near:
             self._near = near
             follow = self._stays_at_end()
-            if self._at_bottom() and not follow:
-                self._left_at = self.scroll
-            self._take(self._ids, follow=follow)
+            if self._is_growing() or (self._at_bottom() and not follow):
+                self._show_last()
+            else:
+                self._take(self._ids, follow=follow)
 
     def _take(self, ids: list[str], *, follow: bool, moved: Collection[str] = ()) -> None:
         chosen = self.selected

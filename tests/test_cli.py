@@ -494,6 +494,18 @@ def test_a_run_that_git_could_see_is_one_warning_and_no_card(project: Path) -> N
     assert [path.name for path in (project / ".zoshyt").iterdir()] == [".gitignore"]
 
 
+def test_a_feed_that_git_tracks_is_one_warning_and_unchanged(tmp_path: Path) -> None:
+    feed.add_note(tmp_path, "a")
+    for args in (["init", "-q"], ["add", "-f", ".zoshyt/feed.jsonl"]):
+        subprocess.run(["git", "-C", tmp_path, *args], check=True)
+    done = zoshyt("test", "sh", "-c", "echo hi; exit 5", cwd=tmp_path)
+    assert (done.returncode, done.stdout) == (5, b"hi\n")
+    assert done.stderr.startswith(b"zoshyt: no card for this run: ")
+    assert b"rm --cached" in done.stderr
+    assert done.stderr.count(b"\n") == 1
+    assert [card.note for card in feed.load(tmp_path)] == ["a"]
+
+
 # A stand-in for `results.read`: no output is known that makes it fail.
 @pytest.mark.parametrize(
     "error", [OSError(28, "No space left"), ValueError("a\nb"), RecursionError("deep")]

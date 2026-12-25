@@ -894,6 +894,117 @@ def test_a_run_is_saved_where_git_ignores_everything(root: Path, content: bytes)
     assert subprocess.run(status, check=True, capture_output=True).stdout == b""
 
 
+def git(folder: Path, *args: str) -> str:
+    argv = ["git", "-C", folder, "-c", "user.name=a", "-c", "user.email=a@b", *args]
+    return subprocess.run(argv, check=True, capture_output=True, text=True).stdout
+
+
+def track(top: Path, name: str) -> None:
+    """Put a file into the index under this name, whatever its letters on disk."""
+    blob = git(top, "hash-object", "-w", os.devnull).strip()
+    git(top, "update-index", "--add", "--cacheinfo", f"100644,{blob},{name}")
+
+
+@pytest.mark.parametrize(
+    ("project", "name"),
+    [
+        (".", ".zoshyt/feed.jsonl"),
+        (".", ".Zoshyt/FEED.jsonl"),
+        ("sub/É [a]", "sub/É [a]/.zoshyt/feed.jsonl"),
+        ("sub/É [a]", "Sub/é [a]/.zoshyt/feed.jsonl"),
+    ],
+)
+def test_no_run_is_saved_in_a_feed_that_git_tracks(root: Path, project: str, name: str) -> None:
+    git(root, "init", "-q")
+    folder = root / project
+    folder.mkdir(parents=True, exist_ok=True)
+    feed.add_note(folder, "a")
+    track(root, name)
+    git(root, "commit", "-qm", "a")  # as in a clone
+    before = feed.feed_path(folder).read_bytes()
+    with pytest.raises(FeedError, match="rm --cached") as error:
+        feed.add_run(folder, run_of(), b"secret")
+    assert outputs(folder) == []
+    assert feed.feed_path(folder).read_bytes() == before
+    feed.add_note(folder, "b")
+    # What the message says to do helps, from any folder.
+    command = str(error.value).split("`")[1]
+    subprocess.run(command, shell=True, check=True, cwd="/", capture_output=True)
+    card = feed.add_run(folder, run_of(), b"all")
+    assert feed.run_output(folder, card) == b"all"
+
+
+def test_the_environment_does_not_hide_a_tracked_feed(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    git(root, "init", "-q")
+    track(root, ".zoshyt/feed.jsonl")
+    monkeypatch.setenv("GIT_LITERAL_PATHSPECS", "1")
+    monkeypatch.setenv("GIT_INDEX_FILE", "/gone")
+    with pytest.raises(FeedError, match="rm --cached"):
+        feed.add_run(root, run_of(), b"secret")
+
+
+def test_other_tracked_files_do_not_matter(root: Path) -> None:
+    git(root, "init", "-q")
+    for name in (".zoshyt/.gitignore", ".zoshyt/a.md", "other/.zoshyt/feed.jsonl", "feed.jsonl"):
+        track(root, name)
+    assert feed.add_run(root, run_of(), b"a") in feed.load(root)
+
+
+def test_a_repository_that_git_cannot_read_counts_as_tracked(root: Path) -> None:
+    git(root, "init", "-q")
+    (root / ".git" / "index").write_text("damaged")
+    with pytest.raises(FeedError, match="git"):
+        feed.add_run(root, run_of(), b"secret")
+    assert not (root / ".zoshyt").exists()
+
+
+def test_a_git_that_takes_too_long_counts_as_tracked(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    git(root, "init", "-q")
+    program = tmp_path / "bin" / "git"
+    program.parent.mkdir()
+    program.write_text("#!/bin/sh\nexec sleep 20\n")
+    program.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{program.parent}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(feed, "_GIT_SECONDS", 0.2)
+    began = time.monotonic()
+    with pytest.raises(FeedError, match="git"):
+        feed.add_run(root, run_of(), b"secret")
+    assert time.monotonic() - began < 5
+    assert not (root / ".zoshyt").exists()
+
+
+@pytest.mark.parametrize("case", ["no git", "no repository", "empty .git"])
+def test_without_git_or_a_repository_runs_are_saved(
+    root: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    if case == "no git":
+        git(root, "init", "-q")
+        track(root, ".zoshyt/feed.jsonl")
+        monkeypatch.setenv("PATH", str(tmp_path))
+    elif case == "empty .git":
+        (root / ".git").mkdir()
+    card = feed.add_run(root, run_of(), b"all")
+    assert feed.run_output(root, card) == b"all"
+
+
+def test_the_question_to_git_runs_no_program_of_the_project(root: Path, tmp_path: Path) -> None:
+    git(root, "init", "-q")
+    program = tmp_path / "program"
+    program.write_text(f"#!/bin/sh\ntouch '{tmp_path}/ran'\n")
+    program.chmod(0o755)
+    for key in ("core.fsmonitor", "core.pager", "pager.ls-files", "core.sshCommand"):
+        git(root, "config", key, str(program))
+    git(root, "ls-files", "-o")
+    assert (tmp_path / "ran").exists(), "git runs no such program, so this proves nothing"
+    (tmp_path / "ran").unlink()
+    feed.add_run(root, run_of(), b"a")
+    assert not (tmp_path / "ran").exists()
+
+
 def test_an_empty_output_is_not_a_missing_one(root: Path) -> None:
     card = feed.add_run(root, run_of(passed=None, failed=None, names=(), excerpt=""), b"")
     assert feed.run_output(root, card) == b""

@@ -79,8 +79,9 @@ An explanation says in a few plain sentences what a cell does. A cell without on
 line. Explanations are saved in the `.ipynb`.
 An AI writes them, and details such as counts can be wrong: check the code before you rely on one.
 
-Asking for them needs the `claude` command, installed and logged in; it uses Haiku. Pressing `c`
-sends the code of cells without an explanation to Anthropic, and so does a new or changed cell
+Asking for them needs the `claude` command, installed and logged in; it uses Haiku. An API key or
+another provider set for `claude` in your environment is used too. Pressing `c` sends the code of
+cells without an explanation to Anthropic, or to that provider, and so does a new or changed cell
 while the code stays hidden. The code goes as it is, including any passwords or keys written in it,
 but only the first 8,000 characters of each cell. Outputs are never sent. `zoshyt open FILE
 --no-ai` turns these requests off.
@@ -119,7 +120,7 @@ I watch `notes.ipynb` in a zoshyt pane. Use these commands and do not edit the f
   print("hello")
   EOF
   ```
-- Add text: the same with `--markdown` in place of `--run`.
+- Add text: `zoshyt add notes.ipynb --markdown`, with the text on stdin.
 - Fix cell 3: `zoshyt edit notes.ipynb 3` with the new source on stdin, then
   `zoshyt run notes.ipynb 3`.
 - Whenever you add or edit a code cell, pass `--about` with 1-3 plain sentences, without code, that

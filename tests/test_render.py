@@ -17,7 +17,8 @@ from zoshyt import store
 from zoshyt.table import Table
 from zoshyt.viewer import render
 from zoshyt.viewer.layout import CellSize, Size
-from zoshyt.viewer.render import Page, Renderer, open_full, to_ansi
+from zoshyt.viewer.render import Page, Plot, Renderer, open_full, to_ansi
+from zoshyt.viewer.texts import Laid
 
 CELL = CellSize(width=10, height=20)
 WIDTH = 44
@@ -35,6 +36,9 @@ def png(width: int, height: int) -> bytes:
     return (
         b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", pixels) + chunk(b"IEND", b"")
     )
+
+
+PNG = png(100, 40)
 
 
 def page(*cells: NotebookNode, width: int = WIDTH, cell: CellSize | None = CELL) -> Page:
@@ -226,6 +230,24 @@ def test_a_changed_explanation_replaces_the_cached_one() -> None:
 
 
 # Markdown
+
+
+class Drawn:
+    """Lays out every cell but "words" as a formula of 2 rows below a line of text."""
+
+    def lay_out(self, cells: dict[str, str], *_: object) -> dict[str, Laid]:
+        rows = [[Segment("so")], [], []]
+        laid = Laid(rows, [Plot(PNG, 1, 2, Size(5, 2))], False, False, [range(1, 3)])
+        return {name: laid for name, source in cells.items() if source != "words"}
+
+
+def test_formulas_have_their_place_in_a_markdown_cell_and_nowhere_else() -> None:
+    cells = [code("$$x$$"), new_markdown_cell("$$x$$"), new_markdown_cell("words")]
+    cells.append(new_raw_cell("$$x$$"))
+    shown = Renderer(Drawn()).render(new_notebook(cells=cells), WIDTH, 50, CELL)
+    assert body(shown) == ["$$x$$", "", "so", "", "", "", "words", "", "$$x$$"]
+    assert shown.plots == [Plot(PNG, 3, GUTTER + 2, Size(5, 2))]
+    assert shown.outputs == []
 
 
 @pytest.mark.parametrize("level", range(1, 7))
@@ -534,6 +556,32 @@ def test_carriage_return_overwrites_the_line(text: str, shown: list[str]) -> Non
     assert output(stream(text)) == shown
 
 
+@pytest.mark.parametrize(
+    ("text", "shown"),
+    [
+        ("abcdef\r\x1b[31mXY\x1b[0m\r1", [("1", None), ("Y", "color(1)"), ("cdef", None)]),
+        ("漢字ab\rx", [("x字ab", None)]),  # half of a wide character is dropped
+        ("abc\r漢", [("漢c", None)]),
+        ("ab\rlonger", [("longer", None)]),
+        ("ab\r", [("ab", None)]),
+        ("\u200d\u200d漢\ra", [("a", None)]),  # rich cannot cut this one
+        ("abc\rx\x1b[K\ry", [("y", None)]),
+    ],
+)
+def test_what_a_carriage_return_leaves_of_a_line(
+    text: str, shown: list[tuple[str, str | None]]
+) -> None:
+    ((row,), _) = render.terminal_text(text, None)
+    assert [(s.text, str(s.style) if s.style else None) for s in row] == shown
+
+
+@pytest.mark.parametrize("start", ["x" * 500_000, "漢" * 200_000, "\x1b[31mab\x1b[0m" * 40_000])
+def test_many_carriage_returns_take_linear_time(start: str) -> None:
+    began = time.perf_counter()
+    render.terminal_text(start + "\r50 %" * 5_000, None)
+    assert time.perf_counter() - began < 3  # it took 10 and more
+
+
 def test_progress_bar_split_over_stream_outputs_stays_on_one_line() -> None:
     parts = [stream(f"\r{n}%", "stderr") for n in (10, 50, 100)]
     assert output(*parts) == ["100%"]
@@ -837,3 +885,31 @@ def test_changed_output_replaces_the_cached_one() -> None:
     changed.id = cell.id
     shown = renderer.render(new_notebook(cells=[changed]), WIDTH, 50, CELL)
     assert body(shown) == ["x", "", "1", "2"]
+
+
+# A joiner that has nothing to join makes rich count the width of a text in two ways, and fail.
+JOINERS = [
+    "\u200d\u200d漢漢ab",
+    "a \ufe0f\u200d漢漢",
+    "\u0301\u200d漢漢漢",
+    "漢\u200d\ufe0f\u200d\u200d漢漢",
+]
+
+
+@pytest.mark.parametrize("text", JOINERS)
+@pytest.mark.parametrize("width", [1, 2, 3, 5])
+def test_joiners_without_anything_to_join_do_not_break_the_pane(text: str, width: int) -> None:
+    entities = text.replace("\u200d", "&#8205;")
+    for cell in (
+        code(f"a = '{text}'\n{text}", stream(f"{text}\n\x1b[31m{text}\x1b[0m{text}\n")),
+        new_markdown_cell(f"{text}\n\n# {text}\n\n- {text}\n\n`{text}`\n\n{entities}"),
+    ):
+        shown = page(cell, width=GUTTER + width)
+        assert "漢" in "".join(plain(shown)) or width == 1
+
+
+def test_emoji_made_with_joiners_stay_whole() -> None:
+    family, coder, heart = "👩\u200d👩\u200d👧", "👩🏽\u200d💻", "❤️\u200d🔥"
+    text = f"{family} {coder} {heart}"
+    assert body(page(code("x", stream(f"\x1b[31m{text}\x1b[0m\n"))))[-1] == text
+    assert body(page(new_markdown_cell(text))) == [text]

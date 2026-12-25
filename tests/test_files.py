@@ -2,6 +2,7 @@
 
 import os
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -327,6 +328,50 @@ def test_only_regular_files_count(folder: Path) -> None:
     (folder / "folder.md").mkdir()
     settle(watcher)
     assert cards(folder) == []
+
+
+# Capital letters
+
+
+@pytest.fixture
+def other(repo: Path) -> Path:
+    """The repository, spelled with other letters."""
+    path = repo.with_name("PROJECT")
+    if sys.platform != "darwin" or not path.exists():
+        pytest.skip("this disk tells the names apart")
+    return path
+
+
+def test_a_folder_typed_with_other_letters_is_the_same(repo: Path, other: Path) -> None:
+    write(repo / "Docs" / "old.md")
+    watchers = [opened(repo / "Docs"), opened(other / "docs")]
+    write(repo / "Docs" / "a.md")
+    for watcher in watchers:
+        settle(watcher)
+    assert cards(repo) == ["Docs/a.md"]
+
+
+def test_a_link_inside_the_folder_may_use_other_letters(repo: Path, other: Path) -> None:
+    write(repo / "real.md")
+    watcher = opened(repo)
+    (repo / "link.md").symlink_to(other / "REAL.md")
+    settle(watcher)
+    assert cards(repo) == ["link.md"]
+
+
+def test_a_file_that_git_names_twice_counts_once(repo: Path, other: Path) -> None:
+    for number in range(8):
+        write(repo / f"a{number}.md")
+    git(repo, "add", ".")
+    git(repo, "config", "core.ignorecase", "false")
+    for number in range(8):
+        (repo / f"a{number}.md").rename(repo / f"A{number}.md")
+    watcher = opened(repo)
+    assert len(watcher._find()) == 16, "git no longer names them twice, so this proves nothing"
+    for number in range(8):
+        write(repo / f"A{number}.md", "changed")
+    settle(watcher)
+    assert cards(repo) == [f"A{number}.md" for number in range(8)]
 
 
 # Git

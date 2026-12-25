@@ -16,6 +16,7 @@ from rich.text import Text
 from zoshyt.viewer.kitty import png_size
 from zoshyt.viewer.layout import CellSize, Slice, fit_image, visible_slice
 from zoshyt.viewer.render import Full, Output, Page, Plot, Row, Table, open_full, to_ansi
+from zoshyt.viewer.texts import Spot
 
 _WHEEL_ROWS = 3
 # How far a key moves an opened table or text sideways.
@@ -173,6 +174,8 @@ class Pane:
         self._went_to_end = False  # with G, and not up again since
         self._ids: list[str] = []
         self._page = Page([], [], [], [])
+        # The item at the top of the view, which of its rows, and what is there.
+        self._top: tuple[tuple[str, int], Spot | None] | None = None
         self._columns, self._lines, self.cell = 80, 24, None
         self.shade: str | None = None  # the background of code; set before the first resize
         self.text_colour = "#dddddd"  # also set before, if it is needed
@@ -221,8 +224,12 @@ class Pane:
     def _click_number(self) -> None:
         """Handle a click on the number of the item that is now selected."""
 
-    def _find_row(self, item_id: str, row: int) -> int | None:
-        """Where the content of this row of an item is now, if the subclass can tell."""
+    def _spot_in(self, item_id: str, row: int) -> Spot | None:
+        """What is on this row of an item on the last page, if the subclass can tell."""
+        return None
+
+    def _row_in(self, item_id: str, spot: Spot) -> int | None:
+        """The row of the item where that is now."""
         return None
 
     def _full(self, output: Output) -> Full:
@@ -346,16 +353,34 @@ class Pane:
         label = first[0].text if first else ""
         return len(label) if len(label) > 3 and label.strip() == "1" else 0
 
-    def _scroll_to(self, row: int) -> None:
-        """Scroll, and move the selection to the nearest item in view."""
-        self.scroll = min(max(0, row), self._max_scroll())
-        if not self._ids:
-            return
+    def _seen(self) -> tuple[int, int]:
+        """The first and the last item in view; there must be items."""
         starts = self._page.starts
         first = bisect_right(starts, self.scroll) - 1
         last = bisect_right(starts, self.scroll + self._pane_rows - 1) - 1
         if first < last and self._extent(first)[1] <= self.scroll:
             first += 1  # only the blank row after it is in view
+        return first, last
+
+    def _in_reach(self) -> set[str]:
+        """The selected item, and those within a screen of the view."""
+        if not self._ids:
+            return set()
+        first, last = self.scroll - self._pane_rows, self.scroll + 2 * self._pane_rows
+        extents = map(self._extent, range(len(self._ids)))
+        near = {
+            item_id
+            for item_id, (start, end) in zip(self._ids, extents, strict=True)
+            if start < last and end > first
+        }
+        return near | {self._ids[self._selected]}
+
+    def _scroll_to(self, row: int) -> None:
+        """Scroll, and move the selection to the nearest item in view."""
+        self.scroll = min(max(0, row), self._max_scroll())
+        if not self._ids:
+            return
+        first, last = self._seen()
         self._selected = min(max(self._selected, first), last)
 
     def _select(self, index: int) -> None:
@@ -443,6 +468,25 @@ class Pane:
         if start is None:
             return self.scroll
         return min(start + offset, self._extent(self._ids.index(old_ids[top]))[1] - 1)
+
+    def _note_top(self) -> None:
+        """Remember what is at the top of the view; to be called before the page changes."""
+        if not self._ids:
+            return
+        index = bisect_right(self._page.starts, self.scroll) - 1
+        at = self._ids[index], self.scroll - self._page.starts[index]
+        if self._top is None or self._top[0] != at:
+            self._top = at, self._spot_in(*at)
+
+    def _find_row(self, item_id: str, row: int) -> int | None:
+        """Where the content of this row of an item is now, if it was noted and can be found."""
+        if self._top is None or self._top[0] != (item_id, row) or self._top[1] is None:
+            return None
+        spot = self._top[1]
+        found = self._row_in(item_id, spot)
+        if found is not None:  # used again until the reader moves, or every resize adds an error
+            self._top = (item_id, found), spot
+        return found
 
     # Plots and opened outputs
 

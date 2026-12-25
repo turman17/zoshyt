@@ -1,13 +1,15 @@
 import os
 import pty
+import signal
 import subprocess
 import sys
 import types
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
-from zoshyt import cli, feed, files, store
+from zoshyt import cli, feed, files, results, runs, store
 
 ENV = {**os.environ, "PYTHONUTF8": "1"}
 
@@ -354,3 +356,257 @@ def test_watch_needs_a_folder(project: Path, name: str, problem: str) -> None:
     result = zoshyt("watch", name, cwd=project)
     assert (result.returncode, result.stdout) == (1, b"")
     assert result.stderr.decode() == f"zoshyt: {name}: {problem}\n"
+
+
+# test
+
+FAILED = Path(__file__).with_name("outputs") / "pytest-failed.txt"
+
+
+def fail_with(error: BaseException) -> Callable[..., object]:
+    def fail(*_: object) -> None:
+        raise error
+
+    return fail
+
+
+def script(path: Path, text: str) -> Path:
+    path.write_text(text)
+    path.chmod(0o755)
+    return path
+
+
+def test_a_run_makes_a_card_in_the_project_and_adds_nothing(project: Path) -> None:
+    code = 'cat "$0"; echo "to stderr" >&2; exit 5'
+    done = zoshyt("test", "sh", "-c", code, FAILED, cwd=project / "sub")
+    output = FAILED.read_bytes()
+    assert (done.returncode, done.stdout, done.stderr) == (5, output, b"to stderr\n")
+    [card] = feed.load(project)
+    run, read = card.run, results.read(output, 5)
+    assert run.command == f"sh -c '{code}' {FAILED}"
+    assert (run.folder, run.code, run.interrupted, run.missing) == ("sub", 5, False, 0)
+    assert 0 < run.seconds < 60
+    assert (run.passed, run.failed) == (read.passed, read.failed)
+    assert run.failed and run.passed
+    assert run.names == read.names != ()
+    assert run.excerpt == read.excerpt != ""
+    saved = feed.run_output(project, card)
+    assert sorted(saved.splitlines()) == sorted((output + b"to stderr\n").splitlines())
+
+
+def test_many_failed_tests_are_ten_names_and_a_number(project: Path) -> None:
+    lines = [f"FAILED test_a.py::test_{n} - assert 0" for n in range(12)]
+    text = "\n".join(["=== short test summary info ===", *lines, "12 failed in 0.10s"])
+    zoshyt("test", "sh", "-c", 'echo "$0"; exit 1', text, cwd=project)
+    [card] = feed.load(project)
+    assert (len(card.run.names), card.run.more, card.run.failed) == (10, 2, 12)
+
+
+@pytest.mark.parametrize(
+    ("args", "command"),
+    [
+        (["pytest", "--help"], ["pytest", "--help"]),
+        (["--", "pytest", "-q"], ["pytest", "-q"]),
+        (["--", "-odd"], ["-odd"]),
+        (["cargo", "test", "--", "--nocapture"], ["cargo", "test", "--", "--nocapture"]),
+        (["--", "npm", "test", "--", "-t", "a"], ["npm", "test", "--", "-t", "a"]),
+        (["zoshyt", "test", "-h"], ["zoshyt", "test", "-h"]),
+        (["pytest", "", "a b"], ["pytest", "", "a b"]),
+    ],
+)
+def test_everything_after_test_belongs_to_the_command(
+    project: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    args: list[str],
+    command: list[str],
+) -> None:
+    programs = tmp_path / "bin"
+    programs.mkdir()
+    script(programs / command[0], '#!/bin/sh\nprintf \'<%s>\' "${0##*/}" "$@"\n')
+    monkeypatch.setitem(ENV, "PATH", f"{programs}{os.pathsep}{os.environ['PATH']}")
+    done = zoshyt("test", *args, cwd=project)
+    assert (done.returncode, done.stderr) == (0, b"")
+    assert done.stdout.decode() == "".join(f"<{arg}>" for arg in command)
+
+
+@pytest.mark.parametrize("args", [[], ["--"], ["-q", "touch", "ran"]])
+def test_test_needs_a_command(project: Path, args: list[str]) -> None:
+    done = zoshyt("test", *args, cwd=project)
+    assert (done.returncode, done.stdout) == (2, b"")
+    assert done.stderr.startswith(b"usage: zoshyt")
+    assert sorted(path.name for path in project.iterdir()) == [".git", "sub"]
+
+
+@pytest.mark.parametrize("option", ["-h", "--help"])
+def test_test_has_help(project: Path, option: str) -> None:
+    done = zoshyt("test", option, cwd=project)
+    assert (done.returncode, done.stderr) == (0, b"")
+    assert done.stdout.startswith(b"usage: zoshyt test")
+
+
+@pytest.mark.parametrize(
+    ("name", "code", "message"),
+    [
+        ("pyt\x1b[31mst", 127, "pytst: command not found"),
+        ("folder", 127, "folder: command not found"),  # there is one here, but not on PATH
+        ("./gone", 127, "./gone: command not found"),
+        ("./bad", 127, "./bad: cannot be started: its interpreter is missing"),
+        ("bad", 127, "bad: cannot be started: its interpreter is missing"),
+        ("./plain", 126, "./plain: cannot be started: Permission denied"),
+        ("./folder", 126, "./folder: cannot be started: Permission denied"),
+        ("./no-line", 126, "./no-line: cannot be started: Exec format error"),
+    ],
+)
+def test_a_command_that_cannot_be_started_makes_no_card(
+    project: Path, monkeypatch: pytest.MonkeyPatch, name: str, code: int, message: str
+) -> None:
+    script(project / "bad", "#!/gone\n")
+    script(project / "no-line", "echo hi\n")
+    (project / "plain").write_text("#!/bin/sh\n")
+    (project / "folder").mkdir()
+    path = f"{os.environ['PATH']}{os.pathsep}{project}" if name == "bad" else os.environ["PATH"]
+    monkeypatch.setitem(ENV, "PATH", path)
+    done = zoshyt("test", name, "-q", cwd=project)
+    assert (done.returncode, done.stdout) == (code, b"")
+    assert done.stderr.decode() == f"zoshyt: {message}\n"
+    assert not (project / ".zoshyt").exists()
+
+
+@pytest.mark.parametrize("code", [0, 1, 5, 130])
+def test_a_feed_that_cannot_be_used_is_one_warning(project: Path, code: int) -> None:
+    (project / ".zoshyt").write_text("in the way")
+    done = zoshyt("test", "sh", "-c", f"echo hi; exit {code}", cwd=project)
+    assert (done.returncode, done.stdout) == (code, b"hi\n")
+    assert done.stderr.startswith(b"zoshyt: no card for this run: ")
+    assert b"not a folder" in done.stderr
+    assert done.stderr.count(b"\n") == 1
+
+
+def test_a_run_that_git_could_see_is_one_warning_and_no_card(project: Path) -> None:
+    (project / ".zoshyt").mkdir()
+    (project / ".zoshyt" / ".gitignore").write_text("# mine\n")
+    done = zoshyt("test", "sh", "-c", "echo hi; exit 5", cwd=project)
+    assert (done.returncode, done.stdout) == (5, b"hi\n")
+    assert done.stderr.startswith(b"zoshyt: no card for this run: ")
+    assert b".zoshyt/.gitignore" in done.stderr
+    assert done.stderr.count(b"\n") == 1
+    assert [path.name for path in (project / ".zoshyt").iterdir()] == [".gitignore"]
+
+
+def test_a_feed_that_git_tracks_is_one_warning_and_unchanged(tmp_path: Path) -> None:
+    feed.add_note(tmp_path, "a")
+    for args in (["init", "-q"], ["add", "-f", ".zoshyt/feed.jsonl"]):
+        subprocess.run(["git", "-C", tmp_path, *args], check=True)
+    done = zoshyt("test", "sh", "-c", "echo hi; exit 5", cwd=tmp_path)
+    assert (done.returncode, done.stdout) == (5, b"hi\n")
+    assert done.stderr.startswith(b"zoshyt: no card for this run: ")
+    assert b"rm --cached" in done.stderr
+    assert done.stderr.count(b"\n") == 1
+    assert [card.note for card in feed.load(tmp_path)] == ["a"]
+
+
+# A stand-in for `results.read`: no output is known that makes it fail.
+@pytest.mark.parametrize(
+    "error", [OSError(28, "No space left"), ValueError("a\nb"), RecursionError("deep")]
+)
+def test_no_problem_with_the_card_changes_the_exit_code(
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    error: Exception,
+) -> None:
+    monkeypatch.chdir(project)
+    monkeypatch.setattr(results, "read", fail_with(error))
+    assert cli.main(["test", "true"]) == 0
+    out, err = capfd.readouterr()
+    assert (out, err.count("\n")) == ("", 1)
+
+
+def test_a_folder_that_the_command_deleted_is_a_warning(project: Path) -> None:
+    done = zoshyt("test", "sh", "-c", 'rmdir "$PWD"; exit 4', cwd=project / "sub")
+    assert done.returncode == 4
+    assert done.stderr.startswith(b"zoshyt: no card for this run: ")
+    assert done.stderr.count(b"\n") == 1
+
+
+# A stand-in for `add_run`: a key at just this moment cannot be timed.
+def test_ctrl_c_while_the_card_is_saved_keeps_the_exit_code(
+    project: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(project)
+    monkeypatch.setattr(feed, "add_run", fail_with(KeyboardInterrupt()))
+    assert cli.main(["test", "sh", "-c", "exit 3"]) == 3
+    assert capfd.readouterr() == ("", "")
+
+
+def test_ctrl_c_ends_the_command_and_the_card_says_so(project: Path) -> None:
+    code = "import sys; from zoshyt.cli import main; sys.exit(main())"
+    argv = [sys.executable, "-c", code, "test", "sh", "-c", "echo ready; exec sleep 60"]
+    pipes = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
+    with subprocess.Popen(argv, env=ENV, cwd=project, start_new_session=True, **pipes) as process:
+        assert process.stdout.readline() == b"ready\n"
+        os.killpg(process.pid, signal.SIGINT)  # as a terminal does
+        assert process.wait(timeout=20) == 130
+        assert (process.stdout.read(), process.stderr.read()) == (b"", b"")
+    [card] = feed.load(project)
+    assert (card.run.interrupted, card.run.code) == (True, 130)
+
+
+def test_a_warning_that_nobody_reads_keeps_the_exit_code(project: Path) -> None:
+    (project / ".zoshyt").write_text("in the way")
+    code = "import sys; from zoshyt.cli import main; sys.exit(main())"
+    argv = [sys.executable, "-c", code, "test", "sh", "-c", "exit 5"]
+    reader, writer = os.pipe()
+    os.close(reader)
+    with open(writer, "wb") as closed:
+        done = subprocess.run(argv, env=ENV, cwd=project, stderr=closed, timeout=60)
+    assert done.returncode == 5
+
+
+def test_what_was_printed_before_the_command_stays_before_it(project: Path) -> None:
+    code = "from zoshyt.cli import main; print('before'); main(['test', 'echo', 'after'])"
+    argv = [sys.executable, "-c", code]
+    done = subprocess.run(argv, capture_output=True, env=ENV, cwd=project, timeout=60)
+    assert done.stdout == b"before\nafter\n"
+
+
+@pytest.mark.parametrize("closed", [">&-", "2>&-", ">&- 2>&-"])
+def test_test_works_with_closed_outputs(project: Path, closed: str) -> None:
+    code = "import sys; from zoshyt.cli import main; sys.exit(main())"
+    argv = ["sh", "-c", f'"$@" {closed}', "sh", sys.executable, "-c", code]
+    done = subprocess.run([*argv, "test", "sh", "-c", "exit 3"], env=ENV, cwd=project, timeout=60)
+    assert done.returncode == 3
+    assert [card.run.code for card in feed.load(project)] == [3]
+
+
+def test_counts_of_an_output_with_a_cut_middle_are_not_shown(project: Path) -> None:
+    # The first of two runs of tests is in the part that is cut: nothing tells that it was there.
+    filler = f"print('x' * 99 + chr(10), end='') or 0 for _ in range({runs.KEPT // 50})"
+    code = f"""
+list({filler})
+print('=== 7 passed in 0.10s ===')
+list({filler})
+print('=== short test summary info ===')
+print('FAILED test_b.py::test_b - assert 0')
+print('=== 1 failed, 2 passed in 0.10s ===')
+raise SystemExit(1)
+"""
+    assert zoshyt("test", sys.executable, "-c", code, cwd=project).returncode == 1
+    [card] = feed.load(project)
+    assert card.run.missing > 0
+    assert (card.run.passed, card.run.failed) == (None, None)
+    assert card.run.names == ("test_b.py::test_b",)
+
+
+def test_test_loads_neither_jupyter_nor_rich(project: Path) -> None:
+    code = (
+        "import sys; from zoshyt.cli import main; code = main()\n"
+        "print([m for m in ('nbformat', 'jupyter_core', 'jupyter_client', 'rich', 'PIL')"
+        " if m in sys.modules]); sys.exit(code)"
+    )
+    argv = [sys.executable, "-c", code, "test", "sh", "-c", "echo hi; exit 3"]
+    done = subprocess.run(argv, capture_output=True, env=ENV, cwd=project, timeout=60)
+    assert (done.returncode, done.stdout, done.stderr) == (3, b"hi\n[]\n", b"")
+    [card] = feed.load(project)
+    assert (card.run.command, card.run.folder) == ("sh -c 'echo hi; exit 3'", ".")

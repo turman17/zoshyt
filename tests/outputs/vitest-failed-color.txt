@@ -1,0 +1,53 @@
+
+[1m[30m[46m RUN [49m[39m[22m [36mv5.1.2 [39m[90m/work/vt[39m
+
+[90mstdout[2m | calc.test.js[2m > [22m[2mcalc[2m > [22m[2mhas 2 failed > 3 passed
+[22m[39mhello
+
+ [31m❯[39m calc.test.js [2m([22m[2m3 tests[22m[2m | [22m[31m2 failed[39m[2m)[22m[32m 6[2mms[22m[39m
+   [31m❯[39m calc [2m(3)[22m
+[31m     [31m×[31m has 2 failed > 3 passed[39m[32m 4[2mms[22m[39m
+     [31m❯[39m deep [2m(1)[22m
+[31m       [31m×[31m throws[39m[32m 0[2mms[22m[39m
+
+[31m⎯⎯⎯⎯⎯⎯⎯[39m[1m[41m Failed Tests 2 [49m[22m[31m⎯⎯⎯⎯⎯⎯⎯[39m
+
+[41m[1m FAIL [22m[49m calc.test.js[2m > [22mcalc[2m > [22mhas 2 failed > 3 passed
+[31m[1mAssertionError[22m: expected { a: 1 } to deeply equal { a: 2 }[39m
+
+[32m- Expected[39m
+[31m+ Received[39m
+
+[2m  {[22m
+[32m-   "a": 2,[39m
+[31m+   "a": 1,[39m
+[2m  }[22m
+
+[36m [2m❯[22m calc.test.js:[2m4:80[22m[39m
+    [90m  2|[39m [34mdescribe[39m([32m'calc'[39m[33m,[39m () [33m=>[39m {
+    [90m  3|[39m   [34mit[39m([32m'adds'[39m[33m,[39m () [33m=>[39m [34mexpect[39m([34m1[39m [33m+[39m [34m2[39m)[33m.[39m[34mtoBe[39m([34m3[39m))
+    [90m  4|[39m   it('has 2 failed > 3 passed', () => { console.log('hello'); expect({…
+    [90m   |[39m                                                                                [31m^[39m
+    [90m  5|[39m   describe('deep', () => { it('throws', () => { throw new Error('no da…
+    [90m  6|[39m })
+
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/2]⎯[22m[39m
+
+[41m[1m FAIL [22m[49m calc.test.js[2m > [22mcalc[2m > [22mdeep[2m > [22mthrows
+[31m[1mError[22m: no database[39m
+[36m [2m❯[22m calc.test.js:[2m5:55[22m[39m
+    [90m  3|[39m   [34mit[39m([32m'adds'[39m[33m,[39m () [33m=>[39m [34mexpect[39m([34m1[39m [33m+[39m [34m2[39m)[33m.[39m[34mtoBe[39m([34m3[39m))
+    [90m  4|[39m   it('has 2 failed > 3 passed', () => { console.log('hello'); expect({…
+    [90m  5|[39m   describe('deep', () => { it('throws', () => { throw new Error('no da…
+    [90m   |[39m                                                       [31m^[39m
+    [90m  6|[39m })
+    [90m  7|[39m
+
+[31m[2m⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/2]⎯[22m[39m
+
+
+[2m Test Files [22m [1m[31m1 failed[39m[22m[2m | [22m[1m[32m1 passed[39m[22m[90m (2)[39m
+[2m      Tests [22m [1m[31m2 failed[39m[22m[2m | [22m[1m[32m2 passed[39m[22m[2m | [22m[33m1 skipped[39m[2m | [22m[90m1 todo[39m[90m (6)[39m
+[2m   Start at [22m 11:55:41
+[2m   Duration [22m 82ms[2m (import 39%, tests 28%, transform 18%, worker 15%, environment 1%)[22m
+

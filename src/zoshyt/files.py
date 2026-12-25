@@ -72,7 +72,7 @@ class Watcher:
 
     def __init__(self, folder: Path) -> None:
         self.problem = ""
-        self._folder = folder.resolve()
+        self._folder = feed.on_disk(folder.resolve())
         self._root = feed.project_root(self._folder)
         self._made = time.time_ns()
         self._known: dict[str, Stamp] | None = None  # None until the first look succeeds
@@ -133,11 +133,11 @@ class Watcher:
             self._waited += 1  # a branch switch may still be going on, and should be one line
             return
         self._waited = 0
-        if len(ready) > _MANY:
-            stamps = {name: changed[name] for name in ready}
-            by_path = {self._folder / name: new for name, new in stamps.items()}
-            feed.add_count(self._root, len(ready), by_path)
-            self._known.update(stamps)
+        # Git can name a file twice, after a change of capital letters on a disk that ignores them.
+        by_path = {feed.on_disk(self._folder / name): changed[name] for name in ready}
+        if len(by_path) > _MANY:
+            feed.add_count(self._root, len(by_path), by_path)
+            self._known.update((name, changed[name]) for name in ready)
             return
         for name in sorted(ready, key=lambda name: found[name].st_mtime_ns):
             path, new = self._folder / name, changed[name]
@@ -147,7 +147,10 @@ class Watcher:
 
     def _is_inside(self, name: str) -> bool:
         """Return whether the file is really in the folder, not behind a link that leads out."""
-        return Path(os.path.realpath(self._folder / name)).is_relative_to(self._folder)
+        path = Path(os.path.realpath(self._folder / name))
+        return path.is_relative_to(self._folder) or (
+            feed.on_disk(path).is_relative_to(self._folder)  # a link typed with other letters
+        )
 
     def _find(self) -> dict[str, os.stat_result]:
         """Return the files to show, named relative to the folder."""

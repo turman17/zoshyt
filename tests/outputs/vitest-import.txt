@@ -1,0 +1,22 @@
+
+ RUN  v5.1.2 /work/vt
+
+ ❯ import.test.js (0 test)
+
+⎯⎯⎯⎯⎯⎯ Failed Suites 1 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  import.test.js [ import.test.js ]
+Error: Cannot find module './missing.js' imported from /work/vt/import.test.js
+ ❯ import.test.js:1:1
+      1| import './missing.js'
+       | ^
+      2|
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/1]⎯
+
+
+ Test Files  1 failed | 1 passed (2)
+      Tests  1 passed | 1 skipped | 1 todo (3)
+   Start at  11:55:41
+   Duration  86ms (import 39%, worker 27%, transform 21%, tests 12%, environment 1%)
+

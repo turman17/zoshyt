@@ -424,3 +424,52 @@ def test_watch_shows_what_the_agent_makes(project: Path, start: Callable[..., Pa
         Path("plan.md"),
         Path("build/secret.png"),
     ]
+
+
+def test_a_failed_test_turns_green_in_the_watch_pane(
+    project: Path, start: Callable[..., Pane], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The `pytest` beside the installed program, started as an agent would.
+    monkeypatch.setenv("PATH", f"{Path(ZOSHYT).parent}{os.pathsep}{os.environ['PATH']}")
+    tests = project / "test_sum.py"
+    tests.write_text("def test_a():\n    pass\n\ndef test_sum():\n    assert 1 + 1 == 3\n")
+    pane = start(project, WATCH)
+
+    code, out, err = zoshyt("test", "pytest", "-q", cwd=project)
+    assert (code, err) == (1, "")
+    assert "1 failed, 1 passed" in out
+    shown = screen_with(pane, "✗ failed · 1 of 2 tests".encode())
+    assert re.search("\x1b\\[[0-9;]*31m✗ failed".encode(), shown)
+    assert b"assert (1 + 1) == 3" in shown
+    assert b"short test summary" not in shown  # only the part about the failure
+    [red] = feed.load(project)
+    wait_until(lambda: zoshyt("show", project, "--selected")[0] == 0, 5)
+    code, text, _ = zoshyt("show", project, "--selected")
+    assert text.startswith("pytest -q\n✗ failed · 1 of 2 tests · ")
+    assert "\n- test_sum.py::test_sum\n--- output\n" in text
+    saved = Path(text.rpartition("[whole output: ")[2].rstrip("]\n"))
+    assert saved.read_text() == out
+
+    pane.send(b"z")
+    assert b"1 failed, 1 passed" in screen_with(pane, b"short test summary")
+    pane.send(b"q")
+    screen_with(pane, "✗ failed".encode())
+
+    tests.write_text(tests.read_text().replace("== 3", "== 2  # fixed"))
+    code, out, err = zoshyt("test", "pytest", "-q", cwd=project)
+    assert (code, err) == (0, "")
+    shown = screen_with(pane, "✓ passed · 2 tests".encode())
+    assert re.search("\x1b\\[[0-9;]*32m✓ passed".encode(), shown)
+    assert "✗".encode() not in shown and b"assert" not in shown
+    [green] = feed.load(project)
+    assert green.id == red.id
+    assert not saved.exists()
+    text = zoshyt("show", project, "--selected")[1]
+    assert text.startswith("pytest -q\n✓ passed · 2 tests · ")
+    assert text.count("\n") == 3
+
+    code, out, err = zoshyt("test", "no-such-command", cwd=project)
+    assert (code, out, err) == (127, "", "zoshyt: no-such-command: command not found\n")
+    assert feed.load(project) == [green]
+    pane.send(b"q")
+    assert_clean_exit(pane, 0)

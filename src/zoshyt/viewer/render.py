@@ -9,12 +9,12 @@ import io
 import re
 from collections.abc import Callable, Collection, Iterable, Sequence
 from functools import lru_cache
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 from markdown_it.token import Token
 from nbformat import NotebookNode
 from rich.ansi import AnsiDecoder
-from rich.cells import cell_len, set_cell_size
+from rich.cells import cell_len, set_cell_size, split_graphemes
 from rich.color import ColorSystem
 from rich.console import Console, ConsoleOptions, RenderResult
 from rich.markdown import CodeBlock, Heading, Markdown, MarkdownElement
@@ -28,6 +28,9 @@ from zoshyt import store
 from zoshyt.table import Table, parse_table
 from zoshyt.viewer.kitty import png_size
 from zoshyt.viewer.layout import CellSize, Size, fit_image
+
+if TYPE_CHECKING:
+    from zoshyt.viewer.texts import Formulas, Laid  # which needs this module
 
 Row = list[Segment]
 
@@ -70,6 +73,7 @@ _NUMBER = re.compile(
     r"[-+−(]?[$€£₴]?[-+−]?\d[\d,_ ]*(?:\.\d*)?(?:[eE][-+]?\d+)?[%)]?|[Nn]a[Nn]|NaT|None|<NA>|[-–—]"
 )
 _SURROGATE = re.compile(r"[\ud800-\udfff]")
+_JOINER = "\u200d"
 _ERASE_LINE = re.compile(r"^.*\x1b\[2K", re.MULTILINE)
 _ERASE_TO_END = re.compile(r"\x1b\[0?K")
 
@@ -143,6 +147,7 @@ class _Content(NamedTuple):
     source: str
     outputs: list[NotebookNode]
     about: str | None  # the explanation, if it is shown in place of the code
+    laid: "Laid | None"  # the source with its formulas, if it is Markdown that has any
 
 
 class _Rendered(NamedTuple):
@@ -158,7 +163,9 @@ class _Rendered(NamedTuple):
 class Renderer:
     """Renders notebooks, reusing the cells that did not change since the previous call."""
 
-    def __init__(self) -> None:
+    def __init__(self, formulas: "Formulas | None" = None) -> None:
+        """Without `formulas`, those in Markdown cells are shown as they are written."""
+        self._formulas = formulas
         self._cells: dict[str, _Rendered] = {}
 
     def render(
@@ -170,24 +177,32 @@ class Renderer:
         folded: Collection[str] = (),
         *,
         shade: str | None = None,
+        text_colour: str = "#dddddd",
+        near: Collection[str] | None = None,
     ) -> Page:
         """Lay out the notebook for a pane `width` columns wide, cell numbers included.
 
         `cell` is None if the terminal cannot show images. `folded` has the ids of the cells
         whose code is shown as its explanation, or as one line if it has none. `shade` is the
-        background colour of code, if any.
+        background colour of code, if any. Formulas have the `text_colour`, and only those in
+        the cells whose ids are in `near` are drawn, or all without it.
         """
         width = max(1, width)
         gutter = max(3, len(str(len(nb.cells)))) + 1
         if width < gutter + _MIN_TEXT_WIDTH:
             gutter = 0
+        laid = {}
+        if self._formulas:
+            texts = {node.id: node.source for node in nb.cells if node.cell_type == "markdown"}
+            laid = self._formulas.lay_out(texts, width - gutter, pane_rows, cell, text_colour, near)
         page = Page([], [], [], [])
         cells = {}
         for number, node in enumerate(nb.cells, 1):
             settings = _Settings(gutter, width - gutter, pane_rows, cell, node.id in folded, shade)
             hidden = settings.folded and node.cell_type == "code"
             about = store.about(node) if hidden else None
-            content = _Content(node.cell_type, node.source, node.get("outputs", []), about)
+            outputs = node.get("outputs", [])
+            content = _Content(node.cell_type, node.source, outputs, about, laid.get(node.id))
             done = self._cells.get(node.id)
             if done is None or done.settings != settings or done.content != content:
                 done = _render_cell(node.id, content, settings)
@@ -215,7 +230,7 @@ def open_full(content: Table | str) -> Full:
         above, head, body, _ = _table(content, None)
         body, count = above + body, len(content.body)
     else:
-        above, head, (body, _) = [], [], _terminal_text(content, None)
+        above, head, (body, _) = [], [], terminal_text(content, None)
         count = len(body)
     width = max(map(Segment.get_line_length, [*head, *body]), default=0)
     return Full(head, body, width, len(above), count)
@@ -230,9 +245,13 @@ def to_ansi(row: Row) -> str:
 
 
 def _render_cell(cell_id: str, content: _Content, settings: _Settings) -> _Rendered:
-    kind, source, outputs, about = content
+    kind, source, outputs, about, laid = content
     width = settings.width
-    if kind == "markdown":
+    plots = []
+    if laid:
+        rows = list(laid.rows)
+        plots += [plot._replace(column=settings.gutter + plot.column) for plot in laid.plots]
+    elif kind == "markdown":
         rows = markdown_rows(source, width)
     elif kind == "code":
         rows = _about(about or "", width) or _code(source, width, settings.folded)
@@ -241,7 +260,6 @@ def _render_cell(cell_id: str, content: _Content, settings: _Settings) -> _Rende
     else:
         rows = wrap(Text(clean(source)), width)
     rows = rows or [[]]
-    plots = []
     shown = []
     rows.append([])
     code_rows = len(rows)
@@ -254,7 +272,7 @@ def _render_cell(cell_id: str, content: _Content, settings: _Settings) -> _Rende
             new, openable = _short_text(full, width)
         elif output.output_type == "error":
             trace = "\n".join(output.traceback) or f"{output.ename}: {output.evalue}"
-            new, _ = _terminal_text(trace, width)
+            new, _ = terminal_text(trace, width)
         elif "image/png" in output.data:
             plot = _plot(output.data["image/png"], settings)
             if isinstance(plot, Text):
@@ -333,14 +351,36 @@ def more_row(count: int, what: str, width: int) -> list[Row]:
 def clean(text: str) -> str:
     """Remove every control code except newline and tab."""
     text = _CONTROLS.sub("", text.replace("\r\n", "\n").replace("\r", "\n"))
-    return _SURROGATE.sub("\ufffd", text)
+    return _drop_joiners(_SURROGATE.sub("\ufffd", text))
+
+
+def _drop_joiners(text: str) -> str:
+    """Remove the joiners that have no character before them to join, as they have in emoji.
+
+    Rich counts the width of a text with them in two ways, and fails when it cuts one.
+    """
+    if _JOINER not in text:
+        return text
+    kept = []
+    joins = False
+    for character in text:
+        if character == _JOINER:
+            if not joins:
+                continue
+            joins = False
+        elif character.isspace():
+            joins = False
+        elif cell_len(character):
+            joins = True
+        kept.append(character)
+    return "".join(kept)
 
 
 def _short_text(text: str, width: int, *, cut: bool = False) -> tuple[list[Row], bool]:
     """Show program output, or only its first and last lines; also return if it is shortened."""
     lines = text.removesuffix("\n").split("\n")
     if len(lines) <= _TEXT_LINES:
-        return _terminal_text(text, width, cut=cut)
+        return terminal_text(text, width, cut=cut)
     decoder = AnsiDecoder()
     first, _ = _terminal_lines(lines[:_TEXT_ENDS], width, decoder, cut=cut)
     # Colours set in the lines left out still apply after them.
@@ -353,7 +393,7 @@ def _short_text(text: str, width: int, *, cut: bool = False) -> tuple[list[Row],
     return first + more_row(len(lines) - 2 * _TEXT_ENDS, "line", width) + last, True
 
 
-def _terminal_text(text: str, width: int | None, *, cut: bool = False) -> tuple[list[Row], bool]:
+def terminal_text(text: str, width: int | None, *, cut: bool = False) -> tuple[list[Row], bool]:
     """Show all of a program's output; see `_terminal_lines`."""
     if not text:
         return [], False
@@ -422,17 +462,71 @@ def _restyle(style: Style, code: str) -> Style:
 
 def _overwrite(line: str, decoder: AnsiDecoder) -> Text:
     """Decode one line; text after a carriage return replaces what was there."""
-    shown = Text()
+    # What can be seen of each part, from where in it; the last one is the leftmost.
+    seen: list[tuple[Text, int]] = []
     for part in _ERASE_LINE.sub("", line).split("\r"):
         erased = _ERASE_TO_END.search(part)
         part = _CONTROLS_BUT_SGR.sub(lambda found: found[1] or "", part)
+        if _JOINER in part:  # each piece between colours is cut on its own
+            pieces = _SGR_CODES.split(part)
+            part = "".join(p if i % 2 else _drop_joiners(p) for i, p in enumerate(pieces))
         new = decoder.decode_line(_SURROGATE.sub("\ufffd", part))
         new.expand_tabs(_TAB)
-        if not erased:
-            covered = len(set_cell_size(shown.plain, cell_len(new.plain)))
-            new.append_text(shown[covered:])
-        shown = new
+        if erased:
+            seen.clear()
+        else:
+            _cover(seen, cell_len(new.plain))
+        if new:
+            seen.append((new, 0))
+    shown = Text()
+    for text, start in reversed(seen):
+        shown.append_text(text[start:] if start else text)
     return shown
+
+
+def _cover(seen: list[tuple[Text, int]], width: int) -> None:
+    """Remove what new text of this width covers, without a look at the rest of the line."""
+    if not width:
+        return
+    size = width + 1
+    while True:
+        # Enough of the line to be wider: characters without a width can make that longer.
+        start, missing = "", size
+        for text, first in reversed(seen):
+            start += text.plain[first : first + missing]
+            missing = size - len(start)
+            if not missing:
+                break
+        covered = _covered(start, width)
+        if missing or covered is not None:
+            break
+        size *= 2
+    if covered is None:
+        seen.clear()
+        return
+    while seen and covered > 0:
+        text, first = seen.pop()
+        left = len(text) - first
+        if left > covered:
+            seen.append((text, first + covered))
+        covered -= left
+
+
+def _covered(text: str, width: int) -> int | None:
+    """Count the characters below new text of this width; None if it covers all of them.
+
+    Not with `set_cell_size`: it fails on some texts that begin with a joiner.
+    """
+    if text.isascii():  # as wide as it is long: control codes are gone
+        return width if len(text) > width else None
+    left = 0
+    for start, _, size in split_graphemes(text)[0]:
+        if left == width:
+            return start
+        if left + size > width:  # half of a wide character
+            return start + 1
+        left += size
+    return None
 
 
 def wrap(text: Text, width: int) -> list[Row]:

@@ -1,0 +1,32 @@
+..FFFEsxX                                                                [100%]
+==================================== ERRORS ====================================
+________________________ ERROR at setup of test_fixture ________________________
+test_calc.py:25: in broken
+    raise RuntimeError("no database")
+E   RuntimeError: no database
+=================================== FAILURES ===================================
+_______________________________ test_text[b - c] _______________________________
+test_calc.py:15: in test_text
+    assert text == "a"
+E   AssertionError: assert 'b - c' == 'a'
+E     
+E     - a
+E     + b - c
+----------------------------- Captured stdout call -----------------------------
+captured b - c
+________________________________ test_text[d e] ________________________________
+test_calc.py:15: in test_text
+    assert text == "a"
+E   AssertionError: assert 'd e' == 'a'
+E     
+E     - a
+E     + d e
+----------------------------- Captured stdout call -----------------------------
+captured d e
+____________________________ TestGroup.test_inside _____________________________
+test_calc.py:20: in test_inside
+    assert add(2, 2) == 5, "2 failed, 3 passed in 1.00s"
+E   AssertionError: 2 failed, 3 passed in 1.00s
+E   assert 4 == 5
+E    +  where 4 = add(2, 2)
+3 failed, 2 passed, 1 skipped, 1 xfailed, 1 xpassed, 1 error in 0.02s

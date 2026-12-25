@@ -1,0 +1,14 @@
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+   Compiling shop v0.1.0 (/work/cg_build)
+error[E0425]: cannot find value `nope` in this scope
+  --> src/lib.rs:30:10
+   |
+30 | fn x() { nope }
+   |          ^^^^ not found in this scope
+
+For more information about this error, try `rustc --explain E0425`.
+error: could not compile `shop` (lib) due to 1 previous error
+warning: build failed, waiting for other jobs to finish...
+error: could not compile `shop` (lib test) due to 1 previous error

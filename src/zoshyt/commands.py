@@ -85,14 +85,37 @@ def _show_card(folder: Path) -> int:
             if feed.real_path(root / card.file) is None:
                 message = "the path of the selected file cannot be followed"
             raise NotebookError(f"{folder}: {message}")
-        text = str(root / card.file)
-        if not text.isprintable():
-            text = json.dumps(text)  # so that the path can be recovered
+        text = _path_text(root / card.file)
+    elif card.run is not None:
+        text = _run_text(root, card, card.run)
     else:
         text = f"{card.count} files changed"
-    # A note or a file name can hold what UTF-8 cannot.
+    # A note, a file name or a command can hold what UTF-8 cannot.
     print(plain(text).encode(errors="backslashreplace").decode())
     return 0
+
+
+def _path_text(path: Path) -> str:
+    text = str(path)
+    return text if text.isprintable() else json.dumps(text)  # so that it can be recovered
+
+
+def _run_text(root: Path, card: feed.Card, run: feed.Run) -> str:
+    where = "" if run.folder == "." else f"  (in {_one_line(run.folder)})"
+    lines = [plain(run.command) + where, feed.result_line(run)]
+    if run.code != 0 and not run.interrupted:  # the same as on the card
+        lines += [f"- {_one_line(name)}" for name in run.names]
+        if run.more:
+            lines.append(f"- … {run.more:,} more")
+        if excerpt := plain(run.excerpt).strip("\n"):
+            lines += ["--- output", excerpt]
+    path = feed.output_path(root, card)
+    if path is None:
+        lines.append("[the whole output is no longer there]")
+    else:
+        left_out = f"; {run.missing:,} bytes in the middle were not kept" if run.missing else ""
+        lines.append(f"[whole output: {_path_text(path)}{left_out}]")
+    return "\n".join(lines)
 
 
 def stop(path: Path) -> int:

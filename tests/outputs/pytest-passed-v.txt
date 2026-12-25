@@ -1,0 +1,15 @@
+============================= test session starts ==============================
+platform darwin -- Python 3.12.10, pytest-9.2.0, pluggy-1.7.0 -- /work/.venv/bin/python
+rootdir: /work/py
+plugins: platformdirs-4.16.0
+collecting ... collected 7 items
+
+test_good.py::test_n[0] PASSED                                           [ 14%]
+test_good.py::test_n[1] PASSED                                           [ 28%]
+test_good.py::test_n[2] PASSED                                           [ 42%]
+test_good.py::test_n[3] PASSED                                           [ 57%]
+test_good.py::test_n[4] PASSED                                           [ 71%]
+test_good.py::test_skipped SKIPPED (later)                               [ 85%]
+test_good.py::test_xfail XFAIL                                           [100%]
+
+=================== 5 passed, 1 skipped, 1 xfailed in 0.01s ====================

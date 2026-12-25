@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 
 from zoshyt import feed, files, selection
-from zoshyt.feed import Card
+from zoshyt.feed import Card, Run
 from zoshyt.pictures import Picture, PictureError
 from zoshyt.viewer import cards as card_layout
 from zoshyt.viewer import watch
@@ -369,6 +369,140 @@ def test_an_opened_image_stays_until_its_new_version_is_drawn(
     pictures.add("a.png", 300, 300)
     view.poll()
     assert [plot[0] for plot in view.plots()] == [pictures.there["a.png"].png]
+
+
+# Runs
+
+
+def _run(root: Path, output: str, command: str = "pytest", code: int = 1) -> Card:
+    run = Run(command, ".", code, 1.0, False, None, None, (), 0, "", 0)
+    return feed.add_run(root, run, output.encode())
+
+
+def _lines(count: int, name: str = "line") -> str:
+    return "".join(f"{name} {i}\n" for i in range(count))
+
+
+def test_a_run_that_replaces_another_turns_green_at_the_end(
+    root: Path, show: Callable[..., FeedView]
+) -> None:
+    _run(root, "x")
+    _notes(root, *"abcd")
+    view = show()
+    _run(root, "x", code=0)
+    _settle(view)
+    text = _text(view)
+    assert "✓ passed" in text[-2]
+    assert "card 5/5" in text[-1]
+    assert not any("failed" in line for line in text)
+
+
+def test_a_run_that_moves_keeps_the_place_and_the_selection(
+    root: Path, show: Callable[..., FeedView]
+) -> None:
+    _notes(root, "a", "b")
+    _run(root, "x")
+    _notes(root, *"cdefgh")
+    view = show()
+    _press(view, "g", "j", "j")
+    chosen = view.selected
+    at = next(i for i, row in enumerate(_text(view)) if "b0" in row)
+    _run(root, "x", code=0)
+    _settle(view)
+    assert view.selected == chosen
+    assert "b0" in _text(view)[at]
+
+
+@pytest.mark.parametrize(("code", "first"), [(0, "line 0"), (1, "line 40")])
+def test_z_opens_the_whole_output_at_the_end_only_if_it_failed(
+    root: Path, show: Callable[..., FeedView], code: int, first: str
+) -> None:
+    long = "\x1b[31m" + "x" * 100 + "\x1b[0m\n"
+    _run(root, _lines(49) + long, code=code)
+    view = show()
+    _press(view, "z")
+    _until(view, lambda: _text(view)[0] == first)
+    assert "/50" in _text(view)[-1]
+    _press(view, "G")
+    assert _text(view)[-2] == "x" * 60
+    assert "\x1b[31m" in view.lines()[-2]
+    _press(view, "right")
+    assert view._sheet.column == 8
+    _press(view, "esc")
+    assert not view.opened
+    assert view._cards._output is None  # it can be large
+
+
+def _until(view: FeedView, done: Callable[[], bool]) -> None:
+    deadline = time.monotonic() + 20
+    while not done():
+        assert time.monotonic() < deadline, _text(view)
+        time.sleep(0.005)
+        view.poll()
+
+
+def test_an_opened_output_gives_way_to_that_of_the_next_run(
+    root: Path, show: Callable[..., FeedView]
+) -> None:
+    _run(root, _lines(50))
+    _notes(root, "a")
+    view = show()
+    _press(view, "k", "z")
+    _until(view, lambda: _text(view)[0] == "line 40")
+    _press(view, "up", "up")
+    _run(root, _lines(80, "new"), code=0)
+    _until(view, lambda: _text(view)[0] == "new 38")
+    assert "/80" in _text(view)[-1]
+    view.resize(40, 11, CELL)
+    assert _text(view)[0] == "new 38"
+    _press(view, "z")
+    assert view.selected == feed.load(root)[-1].id
+
+
+def test_an_opened_output_stays_until_the_next_one_is_read(
+    root: Path, show: Callable[..., FeedView], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _run(root, _lines(50))
+    view = show()
+    ready = threading.Event()
+    real = card_layout._format
+    monkeypatch.setattr(card_layout, "_format", lambda job: ready.wait(10) and real(job))
+    _press(view, "z")
+    assert _text(view)[0] == "reading…"
+    ready.set()
+    _until(view, lambda: _text(view)[0] == "line 40")
+    ready.clear()
+    _run(root, _lines(60, "new"))
+    view.poll()
+    assert _text(view)[0] == "line 40"
+    ready.set()
+    _until(view, lambda: _text(view)[0] == "new 40")
+
+
+def test_a_key_while_an_output_is_read_counts(
+    root: Path, show: Callable[..., FeedView], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _run(root, _lines(50))
+    view = show()
+    ready = threading.Event()
+    real = card_layout._format
+    monkeypatch.setattr(card_layout, "_format", lambda job: ready.wait(10) and real(job))
+    _press(view, "z", "g")
+    ready.set()
+    _until(view, lambda: _text(view)[0] == "line 0")
+
+
+def test_an_output_that_is_gone_or_empty_says_so(root: Path, show: Callable[..., FeedView]) -> None:
+    _run(root, "x")
+    view = show()
+    (output,) = feed.feed_path(root).parent.glob("*.out")
+    output.unlink()
+    _press(view, "z")
+    _until(view, lambda: _text(view)[0] == "[the output is no longer kept]")
+    _run(root, "")
+    _until(view, lambda: _text(view)[0] == "[empty]")
+    _run(root, "again")
+    _until(view, lambda: _text(view)[0] == "again")
 
 
 # The status line and the selection

@@ -1,0 +1,11 @@
+--- FAIL: TestTable (0.00s)
+    --- FAIL: TestTable/case_2 (0.00s)
+        calc_test.go:10: checking 2
+        calc_test.go:12: got 2, want 3
+--- FAIL: TestSub (0.00s)
+    calc_test.go:22: no difference
+FAIL
+FAIL	example.com/shop/calc	0.276s
+?   	example.com/shop/empty	[no test files]
+ok  	example.com/shop/text	0.275s
+FAIL

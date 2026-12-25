@@ -11,13 +11,14 @@ import pytest
 from rich.cells import cell_len
 
 from zoshyt import feed, files
-from zoshyt.feed import Card
+from zoshyt.feed import Card, Run
 from zoshyt.pictures import Picture, PictureError
 from zoshyt.viewer import cards as module
 from zoshyt.viewer.cards import Cards
 from zoshyt.viewer.layout import CellSize, Size
 from zoshyt.viewer.pane import Pane
 from zoshyt.viewer.render import Full, Page, to_ansi
+from zoshyt.viewer.texts import Formatted
 
 CELL = CellSize(10, 20)
 WIDTH = 64  # 60 without the number column
@@ -161,6 +162,149 @@ def test_the_selected_card_gets_a_bar(cards: Cards) -> None:
 
 def test_an_empty_feed_is_an_empty_page(cards: Cards) -> None:
     assert _page(cards) == ([], [], [], [])
+
+
+def _run(card_id: str = "r", **values: object) -> Card:
+    """A failed run of 45 s, except for the given values."""
+    known = {"command": "pytest -q", "folder": ".", "code": 1, "seconds": 45.0}
+    known |= {"interrupted": False, "passed": None, "failed": None, "names": (), "more": 0}
+    return Card(card_id, time.time(), run=Run(**(known | {"excerpt": "", "missing": 0} | values)))
+
+
+def _style(page: Page, text: str) -> str:
+    return next(str(s.style) for row in page.rows for s in row if text in s.text)
+
+
+def test_a_title_of_a_file_outside_has_its_name_first(
+    cards: Cards, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    now = f"{datetime.now():%H:%M}"
+    card = Card("f", time.time(), file=tmp_path / "home/docs/plan.md", stamp=(1, 2, 3))
+    assert _text(_page(cards, card))[0] == f"  1 plan.md · ~/docs · {now}"
+    assert _text(_page(cards, card, width=24))[0] == f"  1 plan.md · {now}"
+    card = Card("f", time.time(), file=Path("/srv/plan.md"), stamp=(1, 2, 3))
+    assert _text(_page(cards, card))[0] == f"  1 plan.md · /srv · {now}"
+
+
+# Runs
+
+
+def test_a_passed_run_is_a_title_and_one_green_line(cards: Cards) -> None:
+    page = _page(cards, _run(code=0, passed=1348))
+    now = f"{datetime.now():%H:%M}"
+    assert _text(page) == [f"  1 pytest -q · {now}", "    ✓ passed · 1,348 tests · 45 s"]
+    assert _style(page, "pytest") == "dim"
+    assert _style(page, "passed") == "green"
+    (output,) = page.outputs
+    assert output.openable
+    assert output.rows == range(1, 2)
+
+
+@pytest.mark.parametrize(
+    ("values", "line", "colour"),
+    [
+        ({"code": 0}, "✓ passed · 45 s", "green"),
+        ({"code": 0, "passed": 1}, "✓ passed · 1 test · 45 s", "green"),
+        ({"passed": 1346, "failed": 2}, "✗ failed · 2 of 1,348 tests · 45 s", "red"),
+        ({"passed": 0, "failed": 1}, "✗ failed · 1 of 1 test · 45 s", "red"),
+        ({"failed": 2}, "✗ failed · 2 tests failed · 45 s", "red"),
+        ({"failed": 1}, "✗ failed · 1 test failed · 45 s", "red"),
+        ({"passed": 7}, "✗ failed · 7 tests passed · 45 s", "red"),
+        ({}, "✗ failed · 45 s", "red"),
+        ({"code": 101}, "✗ failed · exit 101 · 45 s", "red"),
+        ({"code": 101, "failed": 2}, "✗ failed · 2 tests failed · exit 101 · 45 s", "red"),
+        ({"code": 130, "interrupted": True, "seconds": 12.0}, "interrupted · 12 s", "yellow"),
+        ({"code": 0, "interrupted": True}, "interrupted · 45 s", "yellow"),
+    ],
+)
+def test_the_line_of_a_run_says_what_is_known(
+    cards: Cards, values: dict[str, object], line: str, colour: str
+) -> None:
+    page = _page(cards, _run(**values))
+    assert _body(page) == [line]
+    assert _style(page, line) == colour
+
+
+@pytest.mark.parametrize(
+    ("seconds", "shown"),
+    [
+        (0.0, "0.1 s"),
+        (0.44, "0.4 s"),
+        (9.94, "9.9 s"),
+        (9.96, "10 s"),
+        (45.4, "45 s"),
+        (59.6, "1 min 0 s"),
+        (185, "3 min 5 s"),
+        (3725, "1 h 2 min"),
+    ],
+)
+def test_durations(cards: Cards, seconds: float, shown: str) -> None:
+    assert _body(_page(cards, _run(code=0, seconds=seconds))) == [f"✓ passed · {shown}"]
+
+
+def test_the_line_of_a_run_is_the_one_that_show_prints(
+    cards: Cards, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(feed, "result_line", lambda run: f"code {run.code}")
+    assert _body(_page(cards, _run(code=7))) == ["code 7"]
+
+
+def test_a_failed_run_shows_names_and_the_excerpt(cards: Cards) -> None:
+    names = tuple(f"tests/test_a.py::test_{i}" for i in range(10))
+    excerpt = "\x1b[31mE   assert 1 == 2\x1b[0m\n" + "x" * 100 + "\n\x1b[2J\tend\n"
+    page = _page(cards, _run(failed=15, names=names, more=5, excerpt=excerpt))
+    body = _body(page)
+    assert body[1:12] == [*names, "… 5 more"]
+    assert body[12:] == ["", "E   assert 1 == 2", "x" * 59 + "…", "        end"]
+    assert _style(page, "assert 1") == "color(1)"  # its own
+    assert _body(_page(cards, _run(excerpt="only this")))[1:] == ["", "only this"]
+
+
+def test_an_interrupted_or_passed_run_shows_no_failures(cards: Cards) -> None:
+    for values in ({"code": 0}, {"interrupted": True}):
+        assert len(_body(_page(cards, _run(names=("a",), excerpt="b", **values)))) == 1
+
+
+def test_a_long_command_is_cut_in_the_middle(cards: Cards) -> None:
+    command = "pytest " + "tests/test_x.py " * 20 + "--last"
+    title = _text(_page(cards, _run(command=command)))[0]
+    now = f"{datetime.now():%H:%M}"
+    assert title.startswith("  1 pytest tests/")
+    assert title.endswith(f"--last · {now}")
+    assert "…" in title
+    assert cell_len(title) == WIDTH
+    wide = _text(_page(cards, _run(command="漢字" * 50), width=33))[0]
+    assert cell_len(wide) <= 33
+    two = _text(_page(cards, _run(command="make\n\x1b[2Jall")))[0]
+    assert two == f"  1 make all · {now}"
+
+
+def test_a_folder_is_in_the_title_unless_it_is_the_project(
+    cards: Cards, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    now = f"{datetime.now():%H:%M}"
+    for folder, shown in (("web/app", "web/app"), (str(tmp_path / "home/x"), "~/x")):
+        page = _page(cards, _run(folder=folder))
+        assert _text(page)[0] == f"  1 pytest -q · {shown} · {now}"
+    title = _text(_page(cards, _run(command="pytest " + "a " * 99 + "end", folder="web/app")))[0]
+    assert title.startswith("  1 pytest a")
+    assert title.endswith(f"end · web/app · {now}")
+    assert cell_len(title) == WIDTH
+
+
+@pytest.mark.parametrize("width", [1, 2, 5, 13, 14, 20, 33, 80])
+def test_no_row_of_a_run_is_wider_than_the_pane(cards: Cards, width: int) -> None:
+    card = _run(
+        command="pytest 漢字 " * 9,
+        folder="some/long/folder" * 3,
+        names=("漢字" * 40,),
+        excerpt="\x1b[1m漢字 word\x1b[0m " * 30,
+        failed=3,
+    )
+    page = _page(cards, card, width=width)
+    assert all(sum(cell_len(s.text) for s in row) <= width for row in page.rows)
 
 
 # Images
@@ -678,7 +822,7 @@ def test_a_text_that_nobody_waits_for_is_dropped(
 def test_a_text_that_became_ready_too_late_is_dropped(cards: Cards) -> None:
     card = _note("gone", "g")
     cards.page([], WIDTH, 50, CELL, COLOUR)
-    cards._reader._ready.append(module._Text(("g", None, 60)))
+    cards._reader._ready.append(Formatted(("g", None, 60)))
     assert cards.poll()
     cards.page([], WIDTH, 50, CELL, COLOUR)
     assert not cards.poll()

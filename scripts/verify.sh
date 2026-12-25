@@ -33,13 +33,15 @@ tests() {
 
 part lint ruff check .
 part format ruff format --check .
+# Groups that take about the same time. The two halves of e2e are each other's opposite.
 tests kernel tests/test_kernel.py
-tests commands tests/test_commands.py
-tests e2e tests/test_e2e.py
+tests commands tests/test_{commands,results,texts}.py
+tests e2e-quit tests/test_e2e.py -k "quitting or no_ai"
+tests e2e tests/test_e2e.py -k "not (quitting or no_ai)"
 tests notebook tests/test_app.py
-tests feed tests/test_{feed,files,pictures,watch}.py
+tests feed tests/test_{feed,files,pictures,runs,watch}.py
 # Everything else, so that a new test file is never left out.
-tests rest --ignore=tests/test_{kernel,commands,e2e,app,feed,files,pictures,watch}.py
+tests rest --ignore=tests/test_{kernel,commands,results,texts,e2e,app,feed,files,pictures,runs,watch}.py
 
 fail=0
 for i in "${!pids[@]}"; do

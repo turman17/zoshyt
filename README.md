@@ -39,7 +39,8 @@ Then add cells from another pane, or let your agent do it:
 echo 'print("hello")' | zoshyt add notes.ipynb --run
 ```
 
-Formulas in text cells are drawn, as in the [watch pane](#watch-a-project).
+Formulas and [diagrams](#diagrams) in text cells are drawn, as in the
+[watch pane](#watch-a-project).
 
 ### Keys
 
@@ -52,7 +53,7 @@ Formulas in text cells are drawn, as in the [watch pane](#watch-a-project).
 | `i` | cancel your first `r` that has not begun; otherwise interrupt the running cell, also one that a command started |
 | `enter` | show the selected cell's explanation in place of its code, or the code again; asks the AI only while `c` hides the code |
 | `c` | show [explanations](#explanations) in place of all code; again to show the code. New cells follow, and `enter` still works on one cell |
-| `z` | open a plot, long table or long text over the whole pane: the first one in view of the selected cell, else of any cell |
+| `z` | open a plot, diagram, long table or long text over the whole pane: the first one in view of the selected cell, else of any cell |
 | `q` or `Ctrl+C` | quit; the kernel stays |
 
 The page shows the first 20 rows of a table, and the first and last 10 lines of a text of more than
@@ -97,15 +98,16 @@ short notes and [test results](#test-results), newest at the bottom. Scrolling, 
 zoshyt watch
 ```
 
-Images (PNG, JPEG, GIF, WebP, SVG) and Markdown files appear by themselves when they are created or
-changed while the pane is open. These do not:
+Images (PNG, JPEG, GIF, WebP, SVG), Markdown files and [diagrams](#diagrams) (`.mmd`, `.mermaid`)
+appear by themselves when they are created or changed while the pane is open. These do not:
 
 - files and folders that git ignores, and hidden ones
 - files in submodules and in other repositories inside the project
 - more than 10 files at once, such as after a branch switch: they make one line, `34 files changed`
 
-`zoshyt post` shows any image or Markdown file, also one of these, or a note. It works with the pane
-closed too. Files from outside the project are shown only if you posted them on this computer.
+`zoshyt post` shows any image, diagram or Markdown file, also one of these, or a note. It works with
+the pane closed too. Files from outside the project are shown only if you posted them on this
+computer.
 
 ```sh
 zoshyt post build/plot.png
@@ -114,6 +116,19 @@ echo 'Trying a **smaller** step: the loss jumps.' | zoshyt post
 
 A formula alone on a line, between `$$` or `$`, is drawn. Inside a sentence it becomes readable text
 such as `x²`, or stays as it is written.
+
+#### Diagrams
+
+A `mermaid` code block in a note, a Markdown file or a notebook's text cell is drawn as a picture in
+the colours of your terminal, and so is a `.mmd` or `.mermaid` file. A theme or colours that the
+diagram sets itself are kept.
+
+- These kinds of [Mermaid](https://mermaid.js.org) diagram are checked: flowchart, sequence, class,
+  state, ER, Gantt and mind map. Others may work.
+- `z` opens the text with its diagram over the whole pane. A small diagram fills it, and a long one
+  scrolls.
+- A broken diagram stays as code, with a line that says why. So does one that is too large, or any
+  in a terminal without images, but without that line.
 
 #### Test results
 
@@ -165,8 +180,8 @@ Cells are numbered from 1. Cell source is read from stdin.
 | `zoshyt show FILE [N]` | print source and output; save plots as PNG files and print their paths |
 | `zoshyt show FILE --selected` | the same for the cell selected in the open pane, the one with the bar |
 | `zoshyt stop FILE` | end the kernel |
-| `zoshyt watch [FOLDER]` | show new images, documents, notes and test results of a project; without FOLDER, of the current one |
-| `zoshyt post [FILE…]` | show images or Markdown files there; without FILE, a Markdown note from stdin |
+| `zoshyt watch [FOLDER]` | show new images, diagrams, documents, notes and test results of a project; without FOLDER, of the current one |
+| `zoshyt post [FILE…]` | show images, diagrams or Markdown files there; without FILE, a Markdown note from stdin |
 | `zoshyt test COMMAND…` | run a command, such as tests, with the same output and exit code, and show its result there |
 | `zoshyt show FOLDER --selected` | print the card selected in the watch pane: a note's text; the path of a file, as a JSON string if it has unprintable characters; or the result of a run, with its failures and the path of the whole output |
 
@@ -193,7 +208,8 @@ I watch `notes.ipynb` in a zoshyt pane. Use these commands and do not edit the f
   print("hello")
   EOF
   ```
-- Add text: `zoshyt add notes.ipynb --markdown`, with the text on stdin.
+- Add text: `zoshyt add notes.ipynb --markdown`, with the text on stdin. Where a picture explains
+  better, such as a flow or a design, put a `mermaid` code block in it.
 - Fix cell 3: `zoshyt edit notes.ipynb 3` with the new source on stdin, then
   `zoshyt run notes.ipynb 3`.
 - Whenever you add or edit a code cell, pass `--about` with 1-3 plain sentences, without code, that
@@ -208,7 +224,8 @@ And this for `zoshyt watch`:
 
 ````markdown
 ## Watch pane
-I watch this project in a zoshyt pane. New images and Markdown files appear there by themselves.
+I watch this project in a zoshyt pane. New images, Markdown files and Mermaid files
+(`.mmd`) appear there by themselves.
 - Post a short note when you try something, and when you decide: what, why, and the result. Put a
   formula where it helps, between `$$` on lines of its own:
   ```sh
@@ -218,7 +235,9 @@ I watch this project in a zoshyt pane. New images and Markdown files appear ther
   $$\hat\beta = (X^T X + \lambda I)^{-1} X^T y$$
   EOF
   ```
-- Show an image or a Markdown file that git ignores: `zoshyt post build/plot.png`.
+- Where a picture explains better than words, such as a flow, a design or a plan, put a `mermaid`
+  code block in the note.
+- Show an image, a diagram or a Markdown file that git ignores: `zoshyt post build/plot.png`.
 - Put `zoshyt test` in front of every command that runs tests, a linter or a build, such as
   `zoshyt test pytest -q`. Its output and exit code stay the same, and I see the result. With `&&`
   or a pipe: `zoshyt test bash -c '…'`.

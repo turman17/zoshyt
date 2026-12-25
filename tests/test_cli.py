@@ -285,7 +285,7 @@ def test_posting_an_unchanged_file_again_moves_it_to_the_end(project: Path) -> N
     ("name", "problem"),
     [
         ("none.png", "not found"),
-        ("text.txt", "not an image or a Markdown file"),
+        ("text.txt", "not an image, a diagram or a Markdown file"),
         ("folder.png", "not a file"),
     ],
 )

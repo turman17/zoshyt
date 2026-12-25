@@ -358,17 +358,23 @@ def wait_until(condition: Callable[[], bool], seconds: float) -> None:
         time.sleep(0.02)
 
 
-def wait_for_image(pane: Pane, colour: str) -> None:
-    """Wait until an image that is all in this colour is placed, not only sent."""
+def wait_for_image(pane: Pane, colour: str, whole: bool = True) -> None:
+    """Wait until an image in this colour is placed, not only sent.
+
+    All of the image must have it, or with `whole=False` at least a hundredth.
+    """
     upload = rb"\x1b_Ga=t,f=100,i=(\d+),m=[01],q=2;(.*?)\x1b\\((?:\x1b_Gm=[01],q=2;.*?\x1b\\)*)"
 
     def is_placed() -> bool:
         for number, first, rest in re.findall(upload, pane.output):
+            if b"a=p,i=%s," % number not in pane.output:
+                continue  # perhaps not even all of it was sent
             data = first + b"".join(re.findall(rb"\x1b_Gm=[01],q=2;(.*?)\x1b\\", rest))
             with Image.open(io.BytesIO(base64.b64decode(data))) as image:
-                colours = image.convert("RGB").getcolors()
-            if colours and [c for _, c in colours] == [ImageColor.getrgb(colour)]:
-                return b"a=p,i=%s," % number in pane.output
+                counts = image.convert("RGB").getcolors(1 << 24) or []
+                needed = image.width * image.height // (1 if whole else 100)
+            if any(c == ImageColor.getrgb(colour) and n >= needed for n, c in counts):
+                return True
         return False
 
     pane._read(is_placed, f"a {colour} image")
@@ -424,6 +430,46 @@ def test_watch_shows_what_the_agent_makes(project: Path, start: Callable[..., Pa
         Path("plan.md"),
         Path("build/secret.png"),
     ]
+
+
+def flowchart(colour: str) -> str:
+    return f"flowchart LR\n    A[Start] --> B[Stop]\n    style A fill:{colour}"
+
+
+def test_diagrams_are_drawn_in_the_watch_pane(project: Path, start: Callable[..., Pane]) -> None:
+    pane = start(project, WATCH)
+
+    note = f"The plan:\n\n```mermaid\n{flowchart('#ff8000')}\n```"
+    assert zoshyt("post", stdin=note, cwd=project) == (0, "", "")
+    wait_for_image(pane, "#ff8000", whole=False)
+    wait_for_selected(project, note)
+
+    pane.output = b""
+    file = project / "build" / "flow.mmd"
+    file.write_text(flowchart("#0080ff"))
+    assert zoshyt("post", "build/flow.mmd", cwd=project) == (0, "", "")
+    wait_for_image(pane, "#0080ff", whole=False)
+    wait_for_selected(project, str(file.resolve()))
+    assert b"flowchart" not in pane.log
+
+    pane.output = b""
+    # In a folder that git sees, so it appears by itself.
+    (project / "broken.mermaid").write_text("flowchart LR\n    A[Start --> B")
+    shown = screen_with(pane, b"line 2: ")
+    assert b"flowchart LR" in shown
+    pane.send(b"q")
+    assert_clean_exit(pane, 0)
+
+
+def test_a_diagram_is_drawn_in_a_notebook(path: Path, start: Callable[..., Pane]) -> None:
+    pane = start(path)
+    source = f"The plan:\n\n```mermaid\n{flowchart('#ff8000')}\n```"
+    assert zoshyt("add", path, "--markdown", stdin=source) == (0, "1\n", "")
+    wait_for_image(pane, "#ff8000", whole=False)
+    pane.wait_for(b"The plan")
+    assert b"flowchart" not in screen_with(pane, b"The plan")
+    pane.send(b"q")
+    assert_clean_exit(pane, 0)
 
 
 def test_a_failed_test_turns_green_in_the_watch_pane(

@@ -13,8 +13,9 @@ Zoshyt (зошит, "notebook") is a terminal notebook pane that sits beside a c
 - `src/zoshyt/feed.py`: the cards of a project; the only module that touches `.zoshyt/`
 - `src/zoshyt/runs.py`: runs the command of `zoshyt test`, passes its output on and keeps a copy
 - `src/zoshyt/results.py`: test counts, failed names and the part to show, from a command's output
-- `src/zoshyt/files.py`: finds new and changed images and Markdown files for the feed
-- `src/zoshyt/pictures.py`: images, SVG and formulas to PNG, in a helper process
+- `src/zoshyt/files.py`: finds new and changed images, diagrams and Markdown files for the feed
+- `src/zoshyt/pictures.py`: images, SVG, formulas and diagrams to PNG, in a helper process
+- `src/zoshyt/diagram.py`: Mermaid text to SVG; the only module that knows `merman`
 - `src/zoshyt/formula.py`: finds formulas in Markdown; readable text for those inside a sentence
 - `src/zoshyt/selection.py`: which cell or card is selected in an open pane, for `show --selected`
 - `src/zoshyt/table.py`: the table in a cell's HTML output, for the pane and `show`
@@ -23,7 +24,7 @@ Zoshyt (зошит, "notebook") is a terminal notebook pane that sits beside a c
 - `src/zoshyt/viewer/pane.py`: what all panes share: position, selection, opened outputs, drawing
 - `src/zoshyt/viewer/app.py`: the notebook pane, the loop, and running cells in the background
 - `src/zoshyt/viewer/cards.py`: cards of the feed to styled rows and pictures
-- `src/zoshyt/viewer/texts.py`: lays out Markdown with its pictures and formulas, for both views
+- `src/zoshyt/viewer/texts.py`: lays out Markdown with its pictures, formulas and diagrams, for both views
 - `src/zoshyt/viewer/watch.py`: the pane of `zoshyt watch`
 - `src/zoshyt/viewer/{render,layout,kitty}.py`: cells to styled rows, plot sizes, Kitty graphics
 - `tests/test_e2e.py`: the installed program with a real kernel in a pseudo-terminal
@@ -53,9 +54,6 @@ Zoshyt (зошит, "notebook") is a terminal notebook pane that sits beside a c
 - The `.ipynb` file is the source of truth: write it atomically and keep it valid for JupyterLab.
 - Run `scripts/verify.sh` before saying done.
 - Secrets live only in `.env*`; add new names to `.env.example` without values.
-
-## Gotchas
-- (add as they are discovered)
 
 ## Docs
 Specs `docs/specs/` · Plans `docs/plans/` · Decisions `docs/adr/` · Solved problems `docs/solutions/` · Agents and models `docs/agents.md`

@@ -120,7 +120,7 @@ def _post(paths: list[Path]) -> int:
         if stamp is None:
             raise _CliError(f"{path}: {'not a file' if os.path.exists(path) else 'not found'}")
         if not files.is_shown(path):
-            raise _CliError(f"{path}: not an image or a Markdown file")
+            raise _CliError(f"{path}: not an image, a diagram or a Markdown file")
         checked.append((path.absolute(), stamp, real))
     for path, stamp, real in checked:
         feed.add_file(root, path, stamp, again=True, real=real)
@@ -238,7 +238,7 @@ def _parser() -> argparse.ArgumentParser:
 
     add = command("add", "Append a cell with source from stdin and print its number.")
     kind = add.add_mutually_exclusive_group()
-    kind.add_argument("--markdown", action="store_true", help="add text instead of code")
+    kind.add_argument("--markdown", action="store_true", help="add Markdown text instead of code")
     kind.add_argument("--run", action="store_true", help="also run the new cell")
 
     # Not in the group above: an explained cell can also be run.
@@ -265,10 +265,12 @@ def _parser() -> argparse.ArgumentParser:
 
     command("stop", "Stop the notebook's kernel.")
 
-    watch = bare("watch", "Show new images, documents and notes of a project as they appear.")
+    watch = bare("watch", "Show new images, diagrams, documents and notes of a project.")
     watch.add_argument("folder", type=Path, nargs="?", default=Path(), help="default: this folder")
 
-    post = bare("post", "Show images and Markdown files, or a Markdown note from stdin, in watch.")
+    post = bare(
+        "post", "Show images, Mermaid diagrams and Markdown files, or a note from stdin, in watch."
+    )
     post.add_argument("files", type=Path, nargs="*", metavar="file", help="default: read a note")
 
     test = bare("test", "Run a command, such as tests, and show its result in watch.")

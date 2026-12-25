@@ -18,6 +18,7 @@ from zoshyt.viewer.cards import Cards
 from zoshyt.viewer.layout import CellSize, Size
 from zoshyt.viewer.pane import Pane
 from zoshyt.viewer.render import Full, Page, to_ansi
+from zoshyt.viewer.texts import Formatted
 
 CELL = CellSize(10, 20)
 WIDTH = 64  # 60 without the number column
@@ -678,7 +679,7 @@ def test_a_text_that_nobody_waits_for_is_dropped(
 def test_a_text_that_became_ready_too_late_is_dropped(cards: Cards) -> None:
     card = _note("gone", "g")
     cards.page([], WIDTH, 50, CELL, COLOUR)
-    cards._reader._ready.append(module._Text(("g", None, 60)))
+    cards._reader._ready.append(Formatted(("g", None, 60)))
     assert cards.poll()
     cards.page([], WIDTH, 50, CELL, COLOUR)
     assert not cards.poll()

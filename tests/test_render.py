@@ -670,7 +670,7 @@ def test_full_text_has_one_row_for_each_line() -> None:
 
 
 def test_opened_empty_text_has_no_rows() -> None:
-    assert open_full("") == ([], [], 0, 0, 0)
+    assert open_full("") == ([], [], 0, 0, 0, ())
 
 
 @pytest.mark.parametrize("width", [1, 5, 14, 20])

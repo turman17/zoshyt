@@ -107,10 +107,13 @@ class Page(NamedTuple):
 
 
 class Full(NamedTuple):
-    """A table or text with nothing shortened or wrapped.
+    """A table, text or document with nothing shortened.
 
     `head` is the column names and their rule. It belongs after the first `above` rows of the
     body, which are text beside the table, and is to stay in view below them.
+
+    A document can have `images`, whose rows count from the start of the body, where they are
+    blank. It has no head. Images do not move sideways, so they should fit the pane.
     """
 
     head: list[Row]
@@ -118,6 +121,7 @@ class Full(NamedTuple):
     width: int  # of the widest row
     above: int
     count: int  # rows of the table, or lines of the text
+    images: Sequence[Plot] = ()
 
 
 class _Settings(NamedTuple):

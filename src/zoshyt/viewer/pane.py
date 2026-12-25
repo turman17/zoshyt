@@ -5,6 +5,7 @@ terminal, and leaves what the items are, and where they come from, to its subcla
 """
 
 from bisect import bisect_right
+from collections.abc import Sequence
 from typing import NamedTuple
 
 from rich.cells import cell_len, split_text
@@ -126,6 +127,10 @@ class Sheet(NamedTuple):
         after = max(start, above)
         view = [*everything[start:above], *top, *everything[after : after + body]]
         return [_part(row, shown.column, columns) for row in view[:rows]]
+
+    def plots(self, columns: int, rows: int) -> list[tuple[bytes, int, Slice]]:
+        """The images in view, as `Images.frame` takes them."""
+        return _in_view(self.full.images, self.within(columns, rows).row, rows)
 
     def place(self, columns: int, rows: int) -> list[str]:
         """What is in view, for the status line."""
@@ -426,10 +431,6 @@ class Pane:
         start, end = self._extent(index)
         return [plot for plot in self._page.plots if start <= plot.row < end]
 
-    def _slice(self, plot: Plot) -> Slice | None:
-        top = plot.row - self.scroll
-        return visible_slice(png_size(plot.png), plot.size, top, self._pane_rows)
-
     def _open_first(self) -> None:
         """Open the selected item's first output in view, or the first one in view of any item.
 
@@ -520,19 +521,19 @@ class Pane:
         if self._lines < 2:
             return []  # the status line has the only row
         if self._sheet:
-            return []
+            return self._sheet.plots(self._columns, self._pane_rows)
         if self._zoom and self.cell is not None:
             png = self._zoom.png
             pixels, rows = png_size(png), self._pane_rows
             size = fit_image(pixels, self._columns, rows, self.cell, max_height=1.0)
             part = visible_slice(pixels, size, 0, rows)
             return [(png, (self._columns - size.columns) // 2, part)] if part else []
-        shown = ((plot, self._slice(plot)) for plot in self._page.plots)
-        return [(plot.png, plot.column, part) for plot, part in shown if part]
+        return _in_view(self._page.plots, self.scroll, self._pane_rows)
 
     def pngs(self) -> list[bytes]:
-        """Every plot on the page, in view or not."""
-        return [plot.png for plot in self._page.plots]
+        """Every plot on the page and in the opened output, in view or not."""
+        images = self._sheet.full.images if self._sheet else ()
+        return [plot.png for plot in (*self._page.plots, *images)]
 
     def _mark(self, rows: list[Row]) -> list[Row]:
         """Draw a bar beside the selected item; `rows` are the ones in view."""
@@ -565,6 +566,15 @@ class Pane:
             text.append(f" · {hints}")
         text.truncate(self._columns, overflow="ellipsis", pad=True)
         return [Segment(text.plain, _REVERSE)]
+
+
+def _in_view(plots: Sequence[Plot], scroll: int, rows: int) -> list[tuple[bytes, int, Slice]]:
+    """The plots in a view of this many rows, whose first row is `scroll`."""
+    parts = (
+        (plot, visible_slice(png_size(plot.png), plot.size, plot.row - scroll, rows))
+        for plot in plots
+    )
+    return [(plot.png, plot.column, part) for plot, part in parts if part]
 
 
 def _joined(parts: list[str]) -> Text:

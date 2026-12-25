@@ -19,6 +19,7 @@ import pytest
 from nbformat import NotebookNode
 from nbformat.v4 import new_code_cell, new_markdown_cell, new_notebook, new_output
 from rich.cells import cell_len
+from rich.segment import Segment
 
 from zoshyt import explain, kernel, selection, store
 from zoshyt.explain import ExplainError
@@ -26,7 +27,9 @@ from zoshyt.store import NotebookError
 from zoshyt.viewer import app
 from zoshyt.viewer.app import Click, Keys, View, draw
 from zoshyt.viewer.kitty import Images
-from zoshyt.viewer.layout import CellSize
+from zoshyt.viewer.layout import CellSize, Size, Slice
+from zoshyt.viewer.pane import Pane as BasePane
+from zoshyt.viewer.render import Full, Output, Page, Plot, Row
 
 CELL = CellSize(10, 20)
 
@@ -2286,3 +2289,128 @@ def test_code_background_stays_close_to_the_terminals(
     background: tuple[int, int, int], shade: str
 ) -> None:
     assert app._shade(background) == shade
+
+
+# Panes that show something else than a notebook
+
+
+class Feed(BasePane):
+    """Two cards: a line of text, and a document with rows of text around each picture."""
+
+    _ITEM = "card"
+
+    def __init__(self, *pngs: bytes) -> None:
+        super().__init__("feed")
+        self.pngs_in_document = pngs
+        output = Output("doc", 0, range(2, 3), range(0, 60), "# Plan", True)
+        rows = [[Segment("a note")], [], [Segment("a document")]]
+        self._show(["note", "doc"], Page(rows, [], [0, 2], [output]), follow=True)
+
+    def _full(self, output: Output) -> Full:
+        """Pictures of 4 rows, each after 6 rows of text, and 6 more rows of text."""
+        body: list[Row] = []
+        images = []
+        for number, png in enumerate(self.pngs_in_document):
+            body += [[Segment(f"text {number}.{i}")] for i in range(6)]
+            images.append(Plot(png, len(body), 3, Size(20, 4)))
+            body += [[] for _ in range(4)]
+        body += [[Segment(f"end {i}")] for i in range(6)]
+        return Full([], body, 8, 0, len(body), images)
+
+
+def _open_document(*pngs: bytes) -> Feed:
+    feed = Feed(*pngs)
+    feed.resize(60, 9, CELL)  # 8 rows and the status line
+    _press(feed, "j", "z")
+    assert feed.opened
+    return feed
+
+
+def test_a_pane_works_without_a_notebook() -> None:
+    feed = Feed()
+    feed.resize(60, 9, CELL)
+    assert _text(feed)[:3] == ["a note", "", "a document"]
+    assert "feed · card 2/2" in _text(feed)[-1]  # it followed to the end
+    _press(feed, "g", "c", "r", "i", "enter")  # keys about code do nothing
+    assert feed.selected == "note"
+    _press(feed, "z")
+    assert "end 0" in _text(feed)[0]
+    _press(feed, "esc")
+    assert feed.selected == "doc"
+
+
+def test_an_opened_document_scrolls_through_its_pictures() -> None:
+    first, second = _png(200, 80), _png(200, 160)
+    feed = _open_document(first, second)
+    # 8 rows show 6 of text and the first 2 of the picture.
+    assert feed.plots() == [(first, 3, Slice(6, 20, 2, 0, 200, 40))]
+    _press(feed, "down", "down")
+    assert feed.plots() == [(first, 3, Slice(4, 20, 4, 0, 200, 80))]
+    assert _text(feed)[3:5] == ["text 0.5", ""]
+    _press(feed, *["down"] * 6)  # its top 2 rows are gone
+    assert feed.plots() == [(first, 3, Slice(0, 20, 2, 40, 200, 40))]
+    _press(feed, "down", "down")
+    assert feed.plots() == [(second, 3, Slice(6, 20, 2, 0, 200, 80))]
+    _press(feed, "G")
+    assert feed.plots() == [(second, 3, Slice(0, 20, 2, 80, 200, 80))]
+
+
+def test_two_pictures_of_a_document_can_be_in_view() -> None:
+    first, second = _png(200, 80), _png(200, 160)
+    feed = _open_document(first, second)
+    feed.resize(60, 31, CELL)
+    assert [(png, part.row) for png, _, part in feed.plots()] == [(first, 6), (second, 16)]
+
+
+def test_pictures_of_an_opened_document_stay_in_the_terminal() -> None:
+    feed = _open_document(_png())
+    images = Images()
+    assert b"a=t" in draw(feed, images)
+    _press(feed, "down")
+    frame = draw(feed, images)
+    assert b"a=p" in frame
+    assert b"a=t" not in frame  # not sent again
+    _press(feed, "esc")
+    assert b"a=d,d=I" in draw(feed, images)  # and freed when it is closed
+
+
+def test_a_document_has_no_pictures_when_the_status_line_has_the_only_row() -> None:
+    feed = _open_document(_png())
+    feed.resize(60, 1, CELL)
+    assert feed.plots() == []
+
+
+_OTHER = """
+from rich.segment import Segment
+from zoshyt.viewer import pane, render
+class Feed(pane.Pane):
+    def __init__(self):
+        super().__init__("feed")
+        self.polls = 0
+    def poll(self):
+        self.polls = min(self.polls + 1, 3)
+        cards = range(self.polls)
+        rows = [row for n in cards for row in ([Segment(f"card {n}")], [])][:-1]
+        page = render.Page(rows, [], [2 * n for n in cards], [])
+        self._show([str(n) for n in cards], page, follow=True)
+        self.changed = True
+    def close(self):
+        print("closed", self.selected is not None, flush=True)
+app.open = lambda _: app.open_pane(Feed, "watch")
+"""
+
+
+def test_the_loop_runs_any_pane(path: Path, start: Callable[..., Pane]) -> None:
+    pane = start(path, _OTHER)
+    pane.wait_for(b"card 2")
+    pane.send(b"\x1b[<0;1;1M")  # a click on the first line
+    pane.wait_for(b"item 1/3")
+    pane.send(b"q")
+    assert pane.wait_exit() == 0
+    assert b"closed True" in pane.output
+    pane.assert_restored()
+
+
+def test_a_pane_without_a_terminal_names_its_command(capsys: pytest.CaptureFixture[str]) -> None:
+    assert app.open_pane(Feed, "watch") == 1
+    assert capsys.readouterr().err == "zoshyt: watch needs a terminal\n"

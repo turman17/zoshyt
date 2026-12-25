@@ -14,8 +14,8 @@
 - [x] C1 (M) `pictures.py`: the helper process, image formats, SVG, formulas in the text colour, size and time limits; add the three libraries  group: C  owns: `pictures.py`, `tests/test_pictures.py`, `pyproject.toml`, `uv.lock`  verify: `uv run pytest tests/test_pictures.py`
 - [x] C2 (S) `formula.py`: find formulas in Markdown, not in code or prices such as `$5 and $10`; readable text for those inside a sentence  group: C  owns: `formula.py`, `tests/test_formula.py`  verify: `uv run pytest tests/test_formula.py`
 - [x] D1 (M) `viewer/cards.py`: cards to a `Page`: titles, images, documents with images and formulas in place, shortened and in full  needs: A1, B1, C1, C2  owns: `viewer/cards.py`, `tests/test_cards.py`  verify: `uv run pytest tests/test_cards.py`
-- [ ] D2 (M) `viewer/watch.py`: `FeedView`, following new cards, keeping the place, changed and missing files, quitting while a picture is drawn  needs: B2, D1  owns: `viewer/watch.py`, `tests/test_watch.py`  verify: `uv run pytest tests/test_watch.py`
-- [ ] E1 (M) `watch`, `post` and `show --selected FOLDER`; end-to-end test; README with the snippet; AGENTS.md map  needs: D2  owns: `cli.py`, `commands.py`, `tests/test_cli.py`, `tests/test_commands.py`, `tests/test_e2e.py`, `README.md`, `AGENTS.md`  verify: `scripts/verify.sh`
+- [x] D2 (M) `viewer/watch.py`: `FeedView`, following new cards, keeping the place, changed and missing files, quitting while a picture is drawn  needs: B2, D1  owns: `viewer/watch.py`, `tests/test_watch.py`  verify: `uv run pytest tests/test_watch.py`
+- [x] E1 (M) `watch`, `post` and `show --selected FOLDER`; end-to-end test; README with the snippet; AGENTS.md map  needs: D2  owns: `cli.py`, `commands.py`, `tests/test_cli.py`, `tests/test_commands.py`, `tests/test_e2e.py`, `README.md`, `AGENTS.md`  verify: `scripts/verify.sh`
 - [ ] F1 (M) Cross-review by Codex, fixes, and a check by eye in Herdr on a real project  needs: E1  verify: `scripts/verify.sh`
 
 A1, B and C run side by side, in three worktrees. Paths without a folder are in `src/zoshyt/`.

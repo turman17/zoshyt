@@ -546,7 +546,7 @@ def test_an_opened_document_has_a_limit_for_images(
         (tmp_path / name).write_bytes(b"x")
         pictures.add(name)
     size = len(pictures.there["a.png"].png)
-    monkeypatch.setattr(module, "_MAX_OPENED", size + 10)
+    monkeypatch.setattr(module, "MAX_OPENED", size + 10)
     text = "x\n\n" * 40 + "![](a.png)\n\n![](b.png)"
     full = cards.full(_page(cards, _file(tmp_path, "a.md", text)).outputs[0])
     assert len(full.images) == 1
@@ -1064,9 +1064,9 @@ def test_images_that_are_there_already_count_for_the_limit(
         pictures.add(name)
     page = _page(cards, _note("![](a.png)\n\n![](b.png)\n\n![](a.png)"))
     assert len(cards.full(page.outputs[0]).images) == 3
-    monkeypatch.setattr(module, "_MAX_OPENED", 10)
+    monkeypatch.setattr(module, "MAX_OPENED", 10)
     assert cards.full(page.outputs[0]).images == []
-    monkeypatch.setattr(module, "_MAX_OPENED", len(pictures.there["a.png"].png))
+    monkeypatch.setattr(module, "MAX_OPENED", len(pictures.there["a.png"].png))
     assert len(cards.full(page.outputs[0]).images) == 2  # the same one twice
 
 

@@ -39,6 +39,7 @@ from zoshyt.viewer.render import (
     terminal_text,
 )
 from zoshyt.viewer.texts import (
+    MAX_OPENED,
     Formatted,
     Found,
     Frame,
@@ -63,8 +64,6 @@ _MAX_DOCUMENT = 2_000_000  # bytes
 # Longer texts are shortened to this many rows, pictures and the last line included.
 _DOCUMENT_ROWS = 30
 _NOTE_ROWS = 60
-# An opened document has all its pictures at once; after this many bytes, the rest are left out.
-_MAX_OPENED = 64_000_000
 # How long a page may wait for new texts, so that short ones appear at once.
 _WAIT_SECONDS = 0.1
 # How the reason starts if it is about every picture.
@@ -181,7 +180,7 @@ class Cards:
         if text is None or card is None:
             return Full([], [], 0, 0, 0)
         held, self._opened = {**self._held, **self._opened}, {}
-        look = Look(self._pictures, self._sizes, True, held, self._opened, _MAX_OPENED)
+        look = Look(self._pictures, self._sizes, True, held, self._opened, MAX_OPENED)
         laid = self._lay(text, card, self._settings, look, None)
         self._stamps |= look.stamps
         self._places = text, laid.places

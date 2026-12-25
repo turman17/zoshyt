@@ -170,6 +170,8 @@ class Pane:
         self._selected = 0
         self._zoom: Zoom | None = None  # the opened output is a plot,
         self._sheet: Sheet | None = None  # or a table or text; never both
+        # The row where an opened text is that can change its layout, and what is there.
+        self._spot: tuple[int, Spot | None] | None = None
         self._message = ""  # about the last key; the next key clears it
         self._went_to_end = False  # with G, and not up again since
         self._ids: list[str] = []
@@ -236,6 +238,14 @@ class Pane:
     def _full(self, output: Output) -> Full:
         """Lay out a table or text to be opened."""
         return open_full(output.content)
+
+    def _opened_spot(self, row: int) -> Spot | None:
+        """What is on this row of the text that `_full` returned last, if it can have pictures."""
+        return None
+
+    def _opened_row(self, spot: Spot) -> int:
+        """Where that is in the text that `_full` returned last."""
+        return 0
 
     def _source(self, item_id: str) -> str:
         """What makes the outputs of an item; an opened one remembers it for `_may_return`."""
@@ -534,6 +544,7 @@ class Pane:
             self._zoom = Zoom(output.cell_id, output.content, number, len(rows))
         else:
             self._selected = index
+            self._spot = None
             source = self._source(output.cell_id)
             self._sheet = Sheet(output, source, self._full(output))
 
@@ -568,6 +579,20 @@ class Pane:
                 full = self._full(output)
                 return sheet._replace(output=output, source=source, full=full, old=False)
         return sheet._replace(old=True) if self._may_return(sheet) else None
+
+    def _find_text(self, sheet: Sheet) -> Sheet | None:
+        """Do the same for a text with pictures, laid out again, at the same place in it."""
+        if self._spot is None or self._spot[0] != sheet.row:
+            last = max(0, len(sheet.full.body) - 1)
+            self._spot = sheet.row, self._opened_spot(min(max(0, sheet.row), last))
+        spot = self._spot[1]
+        found = Pane._find_opened(self, sheet)
+        if found is None or found.old:
+            return found
+        full = self._full(found.output)  # it may have other pictures or another width
+        row = self._opened_row(spot) if spot else found.row
+        self._spot = row, spot  # used again until the reader moves, or every resize adds an error
+        return found._replace(full=full, row=row)
 
     # What to draw
 

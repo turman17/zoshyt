@@ -53,8 +53,6 @@ class FeedView(Pane):
         self._problem = ""  # with the feed
         self._shown_problems: list[str] = []
         self._near: set[str] = set()  # the cards that have their pictures
-        # The row where an opened document is, and what is there.
-        self._spot: tuple[int, Spot | None] | None = None
         self._publisher: Publisher | None = None
         self._pictures = Pictures()
         self._cards = Cards(self._root, self._pictures)
@@ -172,7 +170,6 @@ class FeedView(Pane):
     # Opened cards
 
     def _open(self, output: Output) -> None:
-        self._spot = None
         super()._open(output)
         card = next((card for card in self._feed if card.id == output.cell_id), None)
         if self._sheet and card and card.run and has_failed(card.run):
@@ -191,22 +188,19 @@ class FeedView(Pane):
     def _full(self, output: Output) -> Full:
         return self._cards.full(output)
 
+    def _opened_spot(self, row: int) -> Spot | None:
+        return self._cards.spot(row)
+
+    def _opened_row(self, spot: Spot) -> int:
+        return self._cards.row_of(spot)
+
     def _may_return(self, sheet: Sheet) -> bool:
         """Keep a document open while its file is missing: it may be about to be replaced."""
         return True
 
     def _find_opened(self, sheet: Sheet) -> Sheet | None:
-        if self._spot is None or self._spot[0] != sheet.row:
-            last = max(0, len(sheet.full.body) - 1)
-            self._spot = sheet.row, self._cards.spot(min(max(0, sheet.row), last))
-        spot = self._spot[1]
-        found = super()._find_opened(sheet)
-        if found is None or found.old:
-            return found
-        full = self._cards.full(found.output)  # it may have other pictures or another width
-        row = self._cards.row_of(spot) if spot else found.row
-        self._spot = row, spot  # used again until the reader moves, or every resize adds an error
-        return self._at_rest(found._replace(full=full, row=row))
+        found = self._find_text(sheet)
+        return found if found is None or found.old else self._at_rest(found)
 
     def _find_zoomed(self, zoom: Zoom) -> Zoom | None:
         """Keep the last picture until the new version of it is drawn."""

@@ -87,8 +87,14 @@ class Plot(NamedTuple):
     size: Size
 
 
+class Document(str):
+    """The source of a Markdown cell with a diagram, which opens like the output of other cells."""
+
+
 class Output(NamedTuple):
     """A plot, table or text on the page. `open_full` lays out the last two in full.
+
+    A `Document` is laid out by `Formulas.full`.
 
     Those that the page shows whole are listed too, but not `openable`: an opened output can be
     found again while a new run has written only its first lines, or after the pane got wider.
@@ -147,7 +153,7 @@ class _Content(NamedTuple):
     source: str
     outputs: list[NotebookNode]
     about: str | None  # the explanation, if it is shown in place of the code
-    laid: "Laid | None"  # the source with its formulas, if it is Markdown that has any
+    laid: "Laid | None"  # the source with its formulas and diagrams, if it is Markdown with any
 
 
 class _Rendered(NamedTuple):
@@ -164,7 +170,7 @@ class Renderer:
     """Renders notebooks, reusing the cells that did not change since the previous call."""
 
     def __init__(self, formulas: "Formulas | None" = None) -> None:
-        """Without `formulas`, those in Markdown cells are shown as they are written."""
+        """Without `formulas`, those in Markdown cells, and diagrams, are shown as written."""
         self._formulas = formulas
         self._cells: dict[str, _Rendered] = {}
 
@@ -185,9 +191,9 @@ class Renderer:
 
         `cell` is None if the terminal cannot show images. `folded` has the ids of the cells
         whose code is shown as its explanation, or as one line if it has none. `shade` is the
-        background colour of code, if any. Formulas have the `text_colour`, on the terminal's
-        `background`, and only those in the cells whose ids are in `near` are drawn, or all
-        without it.
+        background colour of code, if any. Formulas and diagrams have the `text_colour`,
+        on the terminal's `background`, and only those in the cells whose ids are in `near` are
+        drawn, or all without it.
         """
         width = max(1, width)
         gutter = max(3, len(str(len(nb.cells)))) + 1
@@ -267,6 +273,9 @@ def _render_cell(cell_id: str, content: _Content, settings: _Settings) -> _Rende
     shown = []
     rows.append([])
     code_rows = len(rows)
+    if laid and laid.has_diagram:
+        place = range(code_rows - 1), range(settings.gutter, settings.gutter + width)
+        shown.append(Output(cell_id, 0, *place, Document(source), laid.has_image))
     for number, output in enumerate(join_streams(outputs)):
         start, right = len(rows), settings.gutter + width
         full: bytes | Table | str | None = None

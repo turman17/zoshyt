@@ -24,6 +24,7 @@ from zoshyt.pictures import Picture, PictureError, Pictures
 from zoshyt.viewer.layout import MAX_PLOT_HEIGHT, CellSize, ImageSize, Size, fit_image
 from zoshyt.viewer.render import (
     DIM,
+    Full,
     Plot,
     Row,
     clean,
@@ -43,6 +44,8 @@ _ENLARGED = 1.5
 # The size of the letters in a formula, as a part of the height of a row.
 _FORMULA_FONT = 0.9
 _MAX_SIZES = 5000
+# An opened text has all its pictures at once; after this many bytes, the rest are left out.
+MAX_OPENED = 64_000_000
 # How the reasons begin that are not about a mistake in the diagram.
 _LIMITS = ("the diagram is too ", "it takes too long", "too many images", "cannot start the helper")
 
@@ -154,6 +157,7 @@ class Laid(NamedTuple):
     shortened: bool
     has_image: bool
     places: list[range]  # the rows of each picture, or of what is shown instead
+    has_diagram: bool = False  # also one that is not drawn
 
 
 class Sizes:
@@ -244,6 +248,7 @@ def lay_out(
     plots: list[Plot] = []
     places: list[range] = []
     images = at = 0
+    has_diagram = any(isinstance(place.what, Diagram) for place in text.places)
     pane_rows = frame.pane_rows
     if limit is not None:
         pane_rows = min(pane_rows, int(_PICTURE_ROWS / MAX_PLOT_HEIGHT))
@@ -282,7 +287,7 @@ def lay_out(
         at = row + 1
     rows += text.rows[at:]
     if limit is None or len(rows) <= limit:
-        return Laid(rows, plots, False, images > 0, places)
+        return Laid(rows, plots, False, images > 0, places, has_diagram)
     cut = limit - 1
     for plot in plots:
         if plot.row < cut < plot.row + plot.size.rows:
@@ -290,7 +295,7 @@ def lay_out(
     kept = [plot for plot in plots if plot.row < cut]
     code_rows = sum(max(0, len(place.code) - 1) for place in text.places[len(places) :])
     more = more_row(len(rows) - cut + code_rows, "line", frame.width)
-    return Laid(rows[:cut] + more, kept, True, images > 0, places)
+    return Laid(rows[:cut] + more, kept, True, images > 0, places, has_diagram)
 
 
 # Pictures
@@ -407,8 +412,7 @@ def format_text(
 ) -> Formatted:
     """Format Markdown, and find its formulas, images and diagrams. The key is for the caller.
 
-    Without `images`, those are only named, and diagrams are code, as in any other Markdown of a
-    notebook.
+    Without `images`, those are only named, as in any other Markdown of a notebook.
     """
     source = _RESERVED.sub("", clean(source))
     if not source.strip():
@@ -469,7 +473,7 @@ class _Marks:
             elif token.type == "paragraph_close" and marked and marked[-1].type == "picture":
                 continue  # of the formula
             token.content = self._restore(token.content)
-            if self._images and _is_diagram(token):
+            if _is_diagram(token):
                 code = token
                 token = self._mark(len(self.found))
                 token.content, token.info = code.content, code.info
@@ -518,13 +522,13 @@ class _Cell(NamedTuple):
     """A cached Markdown cell, and what it was made from."""
 
     made_from: tuple[object, ...]
-    text: Formatted | None  # None if it has no formulas
+    text: Formatted | None  # None if it has no formulas and no diagrams
     laid: Laid | None
-    seen: dict[Key, object]  # each formula that was looked up, and what was there
+    seen: dict[Key, object]  # each picture that was looked up, and what was there
 
 
 class Formulas:
-    """Lays out the Markdown cells with formulas, reusing those that did not change."""
+    """Lays out Markdown cells with formulas or diagrams, reusing those that did not change."""
 
     def __init__(self, pictures: Pictures) -> None:
         self._pictures = pictures
@@ -532,6 +536,8 @@ class Formulas:
         self._cells: dict[str, _Cell] = {}
         # Kept here because `Pictures` forgets: asking again for ever would never end.
         self._held: dict[Key, Found] = {}
+        self._opened: dict[Key, Found] = {}  # of the opened cell
+        self._places: tuple[Formatted, list[range]] | None = None  # of the opened cell
 
     def lay_out(
         self,
@@ -543,9 +549,9 @@ class Formulas:
         near: Collection[str] | None = None,
         background: str = "#000000",
     ) -> dict[str, Laid]:
-        """Lay out those of a notebook's Markdown cells, given as id and source, with formulas.
+        """Lay out those of a notebook's Markdown cells, given as id and source, that need it.
 
-        A cell that did not change gives the same object again. Only the formulas of cells whose
+        A cell that did not change gives the same object again. Only the pictures of cells whose
         ids are in `near` are drawn, or all without it. `cell` and the colours are as in `Frame`.
         """
         frame = Frame(width, 0, pane_rows, cell, colour, background)
@@ -558,13 +564,34 @@ class Formulas:
         }
         return {name: done.laid for name, done in self._cells.items() if done.laid}
 
+    def full(self, cell_id: str, columns: int) -> Full:
+        """Lay out an opened cell for a pane of so many columns, as it was given last."""
+        done = self._cells.get(cell_id)
+        if done is None or done.text is None:
+            return Full([], [], 0, 0, 0)
+        frame = done.made_from[1]
+        frame = frame._replace(gutter=columns - frame.width)
+        held, self._opened = {**self._held, **self._opened}, {}
+        look = Look(self._pictures, self._sizes, True, held, self._opened, MAX_OPENED)
+        laid = lay_out(done.text, frame, look, opened=True)
+        self._places = done.text, laid.places
+        return Full([], laid.rows, done.text.width, 0, len(laid.rows), laid.plots)
+
+    def spot(self, row: int) -> Spot | None:
+        """What is on this row of the cell that `full` returned last."""
+        return spot_on(*self._places, row) if self._places else None
+
+    def row_of(self, spot: Spot) -> int:
+        """Where that is in the cell that `full` returned last."""
+        return row_of(*self._places, spot) if self._places else 0
+
     @property
     def cells(self) -> set[str]:
-        """The cells with a formula that is drawn, not only written as text."""
+        """The cells with a picture, not only formulas that are written as text."""
         return {name for name, done in self._cells.items() if done.text and done.text.places}
 
     def spot_in(self, cell_id: str, row: int) -> Spot | None:
-        """What was on this row of a cell at the last call of `lay_out`, if it has formulas."""
+        """What was on this row of a cell at the last call of `lay_out`, if it was laid out."""
         done = self._cells.get(cell_id)
         return spot_on(done.text, done.laid.places, row) if done and done.laid else None
 
@@ -574,7 +601,7 @@ class Formulas:
         return row_of(done.text, done.laid.places, spot) if done and done.laid else None
 
     def poll(self) -> bool:
-        """Whether a formula was drawn since the last call."""
+        """Whether a picture was drawn since the last call."""
         return self._pictures.poll()
 
     def close(self) -> None:
@@ -593,9 +620,19 @@ class Formulas:
         if done and done.made_from[0] == source and (not done.text or done.text.key == key):
             text = done.text
         else:
-            text = format_text(key, source, frame.width, images=False) if _changes(source) else None
+            text = _formatted(key, source)
         laid = lay_out(text, frame, look) if text else None
         return _Cell(made_from, text, laid, look.seen)
+
+
+def _formatted(key: tuple[str, int], source: str) -> Formatted | None:
+    """Format a cell, or return None if it has no formulas and no diagrams."""
+    has_formulas = _changes(source)
+    if not has_formulas and "mermaid" not in source.lower():
+        return None
+    text = format_text(key, source, key[1], images=False)
+    has_diagram = any(isinstance(place.what, Diagram) for place in text.places)
+    return text if has_formulas or has_diagram else None
 
 
 def _changes(source: str) -> bool:

@@ -12,11 +12,14 @@ import zlib
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
+import nbformat
 import pytest
+from nbformat.v4 import new_markdown_cell, new_notebook
 
 from zoshyt import feed, files, selection
 from zoshyt.feed import Card, Run
 from zoshyt.pictures import Picture, PictureError
+from zoshyt.pictures import Pictures as RealPictures
 from zoshyt.viewer import cards as card_layout
 from zoshyt.viewer import watch
 from zoshyt.viewer.layout import CellSize
@@ -415,6 +418,50 @@ def test_a_changed_diagram_file_stays_open(
     _settle(view)
     assert view.opened
     assert view.plots()[0][0] == pictures.there["graph TD\n"].png
+
+
+def test_a_real_diagram_in_the_feed(
+    root: Path, show: Callable[..., FeedView], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(watch, "Pictures", RealPictures)
+    _add(root, "a.mmd", "graph LR\n  a --> b\n")
+    feed.add_note(root, "```mermaid\ngraph LR\n  a --> \n```")
+    view = show(lines=30)
+    _until(view, lambda: bool(view.plots()) and "[line " in " ".join(_text(view)))
+    small = view.plots()[0][2]
+    _press(view, "k", "z")
+    assert view.plots()[0][2].columns > small.columns
+
+
+_WITHOUT = """
+import sys, time
+from pathlib import Path
+from zoshyt.viewer.app import View
+from zoshyt.viewer.layout import CellSize
+from zoshyt.viewer.watch import FeedView
+for view in (FeedView(Path(sys.argv[1])), View(Path(sys.argv[2]))):
+    view.resize(60, 30, CellSize(10, 20))
+    deadline = time.monotonic() + 20
+    while not any("the end" in line for line in view.lines()):
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+        view.poll()
+    pictures = view._pictures if isinstance(view, FeedView) else view._formulas._pictures
+    assert pictures.helper_pid is None and pictures._thread is None
+    view.close()
+assert not {"merman", "zoshyt.diagram", "PIL"} & set(sys.modules)
+"""
+
+
+def test_without_diagrams_no_helper_starts_and_nothing_new_is_loaded(root: Path) -> None:
+    text = "# About mermaid\n\n```python\nmermaid\n```\n\nthe end"
+    feed.add_note(root, text)
+    book = root / "a.ipynb"
+    nbformat.write(new_notebook(cells=[new_markdown_cell(text)]), book)
+    done = subprocess.run(
+        [sys.executable, "-c", _WITHOUT, str(root), str(book)], capture_output=True, text=True
+    )
+    assert done.returncode == 0, done.stderr
 
 
 # Runs

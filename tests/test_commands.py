@@ -486,7 +486,7 @@ def test_the_plot_hint_is_a_clean_command(path: Path, name: str, shown: str) -> 
 
 
 def test_show_prints_the_explanation_on_its_own_line_before_the_code(path: Path) -> None:
-    store.add_cell(path, "x = 1\ny = 2", about="Sets\x1b[31m two\nvalues.\x07")
+    store.add_cell(path, "x = 1\ny = 2", about="Sets\x1b[31m two\n\u202evalues.\x07")
     store.add_cell(path, "z = 3")
     shown = "[1] code\nabout: Sets two values.\nx = 1\ny = 2\n\n[2] code\nz = 3\n"
     assert zoshyt("show", path) == (0, shown, "")

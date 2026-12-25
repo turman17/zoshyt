@@ -16,7 +16,7 @@ import time
 from collections.abc import Iterator, Sequence
 from contextlib import suppress
 
-from zoshyt.text import plain
+from zoshyt.store import clean_about
 
 TIMEOUT = 60.0  # seconds for one batch; `claude` itself retries for minutes when offline
 MAX_CELLS = 10  # in one batch
@@ -26,6 +26,7 @@ MAX_TEXT = 400  # characters of one explanation
 
 _POLL = 0.05  # seconds until a cancelled request is noticed
 _MAX_REASON = 80
+_MAX_ERRORS = 4096  # bytes read of what `claude` printed to stderr
 # A small letter after the space means an abbreviation, such as "e.g. this".
 _SENTENCE_END = re.compile(r"""[.!?]["')\]”’]*(?= [^a-z])""")
 
@@ -84,8 +85,8 @@ def explain(cells: Sequence[tuple[str, str]], cancelled: threading.Event) -> dic
     return abouts
 
 
-def _run(request: bytes, cancelled: threading.Event) -> tuple[bytes, int] | None:
-    """Return what `claude` printed and its exit code, or None if cancelled."""
+def _run(request: bytes, cancelled: threading.Event) -> tuple[bytes, int, bytes] | None:
+    """Return the output of `claude`, its exit code and its errors, or None if cancelled."""
     program = shutil.which("claude")
     if program is None:
         raise ExplainError("claude is not installed")
@@ -96,6 +97,8 @@ def _run(request: bytes, cancelled: threading.Event) -> tuple[bytes, int] | None
         tempfile.TemporaryDirectory(prefix="zoshyt-", ignore_cleanup_errors=True) as folder,
         # Not a pipe: `communicate` sends no more of its input once it has timed out.
         tempfile.TemporaryFile() as stdin,
+        # Not a pipe either: a child that keeps it open would hold up the answer.
+        tempfile.TemporaryFile() as stderr,
     ):
         stdin.write(request)
         stdin.seek(0)
@@ -104,7 +107,7 @@ def _run(request: bytes, cancelled: threading.Event) -> tuple[bytes, int] | None
                 [os.path.abspath(program), *_OPTIONS],
                 stdin=stdin,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
+                stderr=stderr,
                 cwd=folder,
                 start_new_session=True,  # to end it with its children, and keep it off the terminal
             )
@@ -112,7 +115,8 @@ def _run(request: bytes, cancelled: threading.Event) -> tuple[bytes, int] | None
             raise ExplainError(f"cannot start claude: {e.strerror}") from e
         with process:
             try:
-                return _wait(process, cancelled)
+                ended = _wait(process, cancelled)
+                return ended and (*ended, os.pread(stderr.fileno(), _MAX_ERRORS, 0))
             finally:
                 # The children may outlive the program. Usually nothing is left to end.
                 with suppress(ProcessLookupError, PermissionError):
@@ -132,7 +136,7 @@ def _wait(process: subprocess.Popen[bytes], cancelled: threading.Event) -> tuple
     return None
 
 
-def _answer(output: bytes, exit_code: int) -> str:
+def _answer(output: bytes, exit_code: int, errors: bytes) -> str:
     """Return the model's text from the JSON that `claude` printed."""
     reply = _json_object(output.decode(errors="replace"))
     result = reply.get("result")
@@ -144,7 +148,8 @@ def _answer(output: bytes, exit_code: int) -> str:
         raise ExplainError("claude is not logged in")
     if status == 429 or "limit" in text.lower():
         raise ExplainError("claude usage limit reached")
-    reason = _clean(text, _MAX_REASON)
+    lines = [text, *errors.decode(errors="replace").splitlines()]
+    reason = next(filter(None, (_clean(line, _MAX_REASON) for line in lines)), "")
     raise ExplainError(f"claude failed: {reason}" if reason else "claude failed")
 
 
@@ -166,9 +171,7 @@ def _clean(text: object, limit: int = MAX_TEXT) -> str:
     """Return untrusted text as one line that is safe to print and save, or "" if it is none."""
     if not isinstance(text, str):
         return ""
-    # JSON can hold half of a surrogate pair, which cannot be saved.
-    text = plain(text).encode(errors="ignore").decode()
-    text = " ".join(text.split())
+    text = " ".join(clean_about(text).split())
     return text if len(text) <= limit else _shorten(text, limit)
 
 

@@ -337,7 +337,10 @@ class Request:
 
     def __init__(self, path: Path, cells: list[tuple[str, str]]) -> None:
         self.cells = frozenset(cells)
-        self.problem = ""  # why it failed; to be read once it is done
+        # To be read once it is done: why it failed, and the pairs that the notebook did not have
+        # when the texts were saved.
+        self.problem = ""
+        self.skipped: set[tuple[str, str]] = set()
         self._path = path
         self._cancelled = threading.Event()
         self._thread = threading.Thread(target=self._work, args=[cells], daemon=True)
@@ -363,7 +366,8 @@ class Request:
             texts = explain.explain(cells, self._cancelled)
             found = {name: (code, texts[name]) for name, code in cells if name in texts}
             if found:
-                store.set_abouts(self._path, found)
+                current = store.set_abouts(self._path, found)
+                self.skipped = {(n, code) for n, (code, _) in found.items() if n not in current}
         except Exception as e:  # a traceback would end up in the middle of the pane
             self.problem = _reason(e, self._path)
 
@@ -395,6 +399,7 @@ class View:
         self._unexplained: dict[tuple[str, str], float] = {}
         self._asked: set[tuple[str, str]] = set()  # to explain, since code was hidden
         self._request: Request | None = None  # at most one at a time, for some of these
+        self._went_to_end = False  # with G, and not up again since
         self._problem = ""  # why no more is asked for; stays until code is shown or hidden
         self._stamp: tuple[int, int, int] | None = None
         self._nb: NotebookNode | None = None
@@ -486,8 +491,9 @@ class View:
         follow = not first and self._at_bottom()
         if self._nb is not None and _content(nb) == _content(self._nb):
             # Only explanations arrived. A notebook that fits is at its bottom too, but must not
-            # jump there from the first cell when it grows.
+            # jump there when it grows, unless the user went there.
             chosen = self._selected
+            follow = follow and (self._max_scroll() > 0 or self._went_to_end)
             self._show(nb, follow=follow and chosen == len(self._ids) - 1)
             if not self.opened and self._selected != chosen:
                 self._select(chosen)  # the texts above pushed it out of view
@@ -546,6 +552,8 @@ class View:
 
     def _act(self, key: str) -> None:
         page = max(1, self._pane_rows - 1)
+        if key in ("G", "g", "k", "up", "wheelup", "pageup"):
+            self._went_to_end = key == "G"
         match key:
             case "j":
                 self._select(self._selected + 1)
@@ -735,18 +743,19 @@ class View:
             return
         if not self._request.cancelled:
             self._problem = self._request.problem
+            self._asked -= self._request.skipped
             self.changed = True
         self._request = None
 
     def _explain(self) -> None:
-        """Ask for the next explanations, if code is hidden and none are on their way."""
+        """Ask for the next explanations of hidden code, if none are on their way."""
         if not self._ai or not self._hidden or self._request or self._problem or self._note:
             return
         settled = time.monotonic() - _SETTLE_SECONDS
         cells = [
             cell
             for cell, since in self._unexplained.items()
-            if since <= settled and cell not in self._asked
+            if since <= settled and cell not in self._asked and cell[0] not in self._toggled
         ]
         if batch := next(explain.batches(cells), None):
             self._asked.update(batch)
@@ -759,7 +768,8 @@ class View:
         if self._note and self._request is None:
             return ""  # nothing is asked for until the file is good again
         running = self._request.cells if self._request else frozenset()
-        count = sum(c in running or c not in self._asked for c in self._unexplained)
+        hidden = [cell for cell in self._unexplained if cell[0] not in self._toggled]
+        count = sum(cell in running or cell not in self._asked for cell in hidden)
         return f"explaining {count} cell{'s' if count > 1 else ''}" if count else ""
 
     # Running

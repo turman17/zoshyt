@@ -463,8 +463,8 @@ def _code(source: str, width: int, folded: bool) -> list[Row]:
 
 
 def _about(text: str, width: int) -> list[Row]:
-    """Show an explanation as one paragraph; no rows if nothing is left of it."""
-    text = " ".join(_clean(text).split())
+    """Show an explanation, which the store has cleaned, as one paragraph; no rows without one."""
+    text = " ".join(text.split())
     return _wrap(Text.styled(text, _ABOUT), width) if text else []
 
 

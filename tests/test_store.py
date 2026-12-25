@@ -8,7 +8,7 @@ from pathlib import Path
 
 import nbformat
 import pytest
-from nbformat.v4 import new_output
+from nbformat.v4 import new_code_cell, new_output
 
 from zoshyt import store
 
@@ -275,6 +275,7 @@ FINGERPRINT = hashlib.sha256(b"x").hexdigest()
         {"about": 5, "source": FINGERPRINT},
         {"about": ["Text."], "source": FINGERPRINT},
         {"about": " \n", "source": FINGERPRINT},
+        {"about": "\u202e\x1b[31m\x07\ud800", "source": FINGERPRINT},
         {"about": "Text.", "source": [FINGERPRINT]},
     ],
 )
@@ -316,3 +317,67 @@ def test_set_abouts_keeps_output_and_other_metadata(path: Path) -> None:
     cell = store.load(path).cells[0]
     assert (cell.execution_count, len(cell.outputs), cell.metadata.tags) == (3, 1, ["t"])
     assert (cell.metadata.zoshyt.other, store.about(cell)) == (1, "Shows x.")
+
+
+def test_set_abouts_keeps_an_explanation_that_is_there_by_now(path: Path) -> None:
+    _, first = store.add_cell(path, "a", about="From the agent.")
+    _, second = store.add_cell(path, "b")
+    store.set_abouts(path, {first: ("a", "Generated."), second: ("b", "B.")})
+    assert [store.about(c) for c in store.load(path).cells] == ["From the agent.", "B."]
+
+
+def test_set_abouts_tells_which_cells_still_had_their_code(path: Path) -> None:
+    _, same = store.add_cell(path, "a")
+    _, explained = store.add_cell(path, "b", about="Known.")
+    _, changed = store.add_cell(path, "c")
+    abouts = {same: ("a", "A."), explained: ("b", "B."), changed: ("old", "C."), "gone": ("d", "D")}
+    assert store.set_abouts(path, abouts) == {same, explained}
+
+
+def edit_before_replacing(path: Path, monkeypatch: pytest.MonkeyPatch, times: int) -> list[str]:
+    """Let an editor that knows no lock save a new cell just before zoshyt replaces the file."""
+    added: list[str] = []
+    fsync = os.fsync
+
+    def edit(fd: int) -> None:
+        fsync(fd)
+        if len(added) < times:
+            nb = nbformat.read(path, as_version=4)
+            added.append(f"new {len(added)}")
+            nb.cells.append(new_code_cell(added[-1]))
+            nbformat.write(nb, path)
+
+    monkeypatch.setattr(os, "fsync", edit)
+    return added
+
+
+def test_set_abouts_keeps_a_change_by_another_program(
+    path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, cell_id = store.add_cell(path, "x")
+    edit_before_replacing(path, monkeypatch, 1)
+    store.set_abouts(path, {cell_id: ("x", "Shows x.")})
+    cells = store.load(path).cells
+    assert [(c.source, store.about(c)) for c in cells] == [("x", "Shows x."), ("new 0", None)]
+
+
+def test_set_abouts_gives_up_on_a_file_that_keeps_changing(
+    path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, cell_id = store.add_cell(path, "x")
+    added = edit_before_replacing(path, monkeypatch, 100)
+    with pytest.raises(store.NotebookError, match="keeps changing"):
+        store.set_abouts(path, {cell_id: ("x", "Shows x.")})
+    assert 1 < len(added) < 10
+    cells = store.load(path).cells
+    assert [c.source for c in cells] == ["x", *added]
+    assert store.about(cells[0]) is None
+    assert not list(path.parent.glob(".*.tmp"))
+
+
+def test_about_has_no_codes_and_keeps_its_lines(path: Path) -> None:
+    store.add_cell(path, "x", about="Sets\x1b[31m \u202ex.\rThen\u2066 y.\r\nEnd.")
+    text = store.about(store.load(path).cells[0])
+    assert text is not None
+    assert text.split() == ["Sets", "x.", "Then", "y.", "End."]
+    assert "\u202e" not in text and "\x1b" not in text

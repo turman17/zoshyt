@@ -8,6 +8,7 @@ Cell numbers start at 1. Cell ids stay the same when cells move.
 import fcntl
 import hashlib
 import os
+import re
 import unicodedata
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -17,6 +18,12 @@ import nbformat
 from jupyter_core.paths import jupyter_runtime_dir
 from nbformat import NotebookNode
 from nbformat.v4 import new_code_cell, new_markdown_cell, new_notebook
+
+from zoshyt.text import plain
+
+# How often explanations are tried to be saved while another program changes the file.
+_TRIES = 5
+_DIRECTIONS = re.compile(r"[\u202a-\u202e\u2066-\u2069]")  # they reorder the text around them
 
 
 class NotebookError(Exception):
@@ -61,12 +68,22 @@ def cell_at(path: str | Path, nb: NotebookNode, number: int) -> NotebookNode:
 
 
 def about(cell: NotebookNode) -> str | None:
-    """Return the explanation saved with a cell, unless it describes older code."""
+    """Return the explanation saved with a cell, cleaned, unless it describes older code."""
     ours = cell.metadata.get("zoshyt")
     if not isinstance(ours, dict) or ours.get("source") != _fingerprint(cell.source):
         return None
     text = ours.get("about")
-    return text if isinstance(text, str) and text.strip() else None
+    return (clean_about(text) or None) if isinstance(text, str) else None
+
+
+def clean_about(text: str) -> str:
+    """Return an untrusted explanation as text that is safe to show and save, "" if none is left.
+
+    Line breaks stay; whoever shows it joins the lines.
+    """
+    text = _DIRECTIONS.sub("", plain(text.replace("\r", "\n")))
+    # JSON can hold half of a surrogate pair, which cannot be saved.
+    return text.encode(errors="ignore").decode().strip()
 
 
 def add_cell(
@@ -98,21 +115,24 @@ def edit_cell(path: str | Path, number: int, source: str, *, about: str | None =
         return cell.id
 
 
-def set_abouts(path: str | Path, abouts: Mapping[str, tuple[str, str]]) -> None:
-    """Save explanations, given as {cell id: (the code it describes, text)}, in one write.
+def set_abouts(path: str | Path, abouts: Mapping[str, tuple[str, str]]) -> set[str]:
+    """Save generated explanations, given as {cell id: (the code it describes, text)}.
 
-    Skips cells that are gone or have other code by now; writes nothing if none are left.
+    Skips cells that are gone or have other code by now, and returns the ids of the others.
+    An explanation that is there by now stays. Nobody asked for this write, so it must not undo
+    one by a program that does not use our lock: if the file changes meanwhile, starts again.
     """
     with _locked(path):
-        nb = load(path)
-        found = False
-        for cell in nb.cells:
-            source, text = abouts.get(cell.id, (None, ""))
-            if cell.source == source:
-                _set_about(cell, text)
-                found = True
-        if found:
-            _write(path, nb)
+        for _ in range(_TRIES):
+            stamp = _stamp(path)
+            nb = load(path)
+            current = [c for c in nb.cells if c.id in abouts and c.source == abouts[c.id][0]]
+            missing = [cell for cell in current if about(cell) is None]
+            for cell in missing:
+                _set_about(cell, abouts[cell.id][1])
+            if not missing or _write(path, nb, stamp):
+                return {cell.id for cell in current}
+    raise NotebookError(f"{path}: keeps changing; explanations not saved")
 
 
 def set_outputs(
@@ -237,8 +257,20 @@ def _locked(path: str | Path) -> Iterator[None]:
         yield
 
 
-def _write(path: str | Path, nb: NotebookNode) -> None:
-    """Validate, then atomically replace the file. Call with the lock held."""
+def _stamp(path: str | Path) -> tuple[int, int, int] | None:
+    """Return what changes whenever the file does; None if it is missing or cannot be read."""
+    try:
+        info = Path(path).stat()
+    except OSError:
+        return None
+    return info.st_mtime_ns, info.st_size, info.st_ino
+
+
+def _write(path: str | Path, nb: NotebookNode, stamp: tuple[int, int, int] | None = None) -> bool:
+    """Validate, then atomically replace the file. Call with the lock held.
+
+    With a `stamp`, returns False and leaves the file alone if it has another one by now.
+    """
     _validate(path, nb)
     data = (nbformat.writes(nb) + "\n").encode()
     target = Path(_stored_path(path))
@@ -250,6 +282,9 @@ def _write(path: str | Path, nb: NotebookNode) -> None:
             os.fsync(f.fileno())
         if target.exists():
             temp.chmod(target.stat().st_mode & 0o777)
+        if stamp is not None and _stamp(path) != stamp:
+            return False
         temp.replace(target)
+        return True
     finally:
         temp.unlink(missing_ok=True)

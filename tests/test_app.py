@@ -1755,6 +1755,41 @@ def test_an_answer_for_code_that_changed_meanwhile_is_not_used(
     assert _abouts(path) == ["About_a"]
 
 
+def test_code_that_was_away_when_its_answer_came_is_asked_for_again(
+    path: Path, claude: FakeClaude
+) -> None:
+    _save(path, _code("a"))
+    view = _open(path, columns=100)
+    claude.may_answer.clear()
+    _press(view, "c")
+    _poll_until(view, lambda: claude.asked)
+    _save(path, new_markdown_cell("note"))
+    view.poll()
+    claude.may_answer.set()
+    _poll_for(view, 0.3)
+    assert len(claude.asked) == 1
+    _save(path, _code("a"))
+    view.poll()
+    assert "explaining 1 cell ·" in _text(view)[-1]
+    _poll_until(view, lambda: _idle(view))
+    assert _abouts(path) == ["About_a"]
+    assert len(claude.asked) == 2
+
+
+def test_a_cell_whose_code_is_shown_is_not_explained(path: Path, claude: FakeClaude) -> None:
+    _save(path, _code("a"), _code("b"))
+    view = _open(path, columns=100)
+    _press(view, "c", "enter")
+    assert "explaining 1 cell ·" in _text(view)[-1]
+    _poll_until(view, lambda: _idle(view))
+    _poll_for(view, 0.3)
+    assert claude.asked == [["b"]]
+    _press(view, "enter")
+    assert "explaining 1 cell ·" in _text(view)[-1]
+    _poll_until(view, lambda: _idle(view))
+    assert claude.asked == [["b"], ["a"]]
+
+
 def test_a_failure_is_shown_and_not_tried_again_until_c(ten: Path, claude: FakeClaude) -> None:
     claude.error = ExplainError("claude is not logged in")
     view = _open(ten, columns=100)
@@ -1865,6 +1900,27 @@ def test_a_short_notebook_does_not_jump_to_its_end(ten: Path, claude: FakeClaude
     _poll_until(view, lambda: _idle(view))
     assert "About_c0" in _text(view)[0]
     assert "cell 3/10" in _text(view)[-1]
+
+
+def test_one_cell_that_grows_out_of_the_pane_keeps_its_top(path: Path, claude: FakeClaude) -> None:
+    claude.words = 80
+    _save(path, _code("a"))
+    view = _open(path, columns=40, lines=6)
+    _press(view, "c")
+    _poll_until(view, lambda: _abouts(path)[0] and _idle(view))
+    assert "About_a" in _text(view)[0]
+
+
+@pytest.mark.parametrize(("keys", "top"), [("G", False), ("Gg", True)])
+def test_only_going_to_the_end_makes_a_short_notebook_follow(
+    path: Path, claude: FakeClaude, keys: str, top: bool
+) -> None:
+    claude.words = 80
+    _save(path, _code("a"))
+    view = _open(path, columns=40, lines=6)
+    _press(view, "c", *keys)
+    _poll_until(view, lambda: _abouts(path)[0] and _idle(view))
+    assert ("About_a" in _text(view)[0]) == top
 
 
 def test_the_selected_cell_stays_selected_and_in_view(ten: Path, claude: FakeClaude) -> None:

@@ -225,23 +225,28 @@ def test_runs_that_cannot_be_told_apart_are_unsure() -> None:
 
 
 @pytest.mark.parametrize("name", ["pytest-failed-short", "pytest-failed-line-many"])
-def test_a_report_without_a_summary_does_not_hide_the_next_tool(name: str) -> None:
-    one = read(output(name), 1)
-    for second in (
-        "cargo-passed",
-        "cargo-failed-all",
-        "go-failed-v",
-        "vitest-failed",
-        "jest-failed",
-    ):
-        two = read(output(second), 1)
+def test_no_counts_when_another_tool_follows_a_report_without_a_summary(name: str) -> None:
+    """The end of such a report may be what a failed test printed, and the real one never came."""
+    for second in ("cargo-passed", "go-failed-v", "vitest-failed", "jest-failed"):
         both = read(output(name) + output(second), 1)
-        assert both.passed == one.passed + two.passed
-        assert both.failed == one.failed + (two.failed or 0)
-        assert both.names == two.names
-        assert both.excerpt == one.excerpt
-    both = read(output(name) + output("cargo-passed") + output("jest-failed"), 1)
-    assert (both.passed, both.failed) == (one.passed + 6 + 2, one.failed + 2)
+        assert (both.passed, both.failed, both.names) == (None, None, ())
+        assert both.excerpt == read(output(name), 1).excerpt
+
+
+def test_an_inner_run_and_another_tool_in_a_report_that_was_killed_are_not_counted() -> None:
+    killed = (
+        b"F                                                                        [100%]\n"
+        b"=================================== FAILURES ===================================\n"
+        b"__________________________________ test_outer __________________________________\n"
+        b"test_outer.py:9: in test_outer\n"
+        b"    assert False\n"
+        b"E   assert False\n"
+        b"----------------------------- Captured stdout call -----------------------------\n"
+        b"...F                                                                     [100%]\n"
+        b"1 failed, 3 passed in 0.01s\n"
+    ) + output("cargo-passed")
+    result = read(killed, 1)
+    assert (result.passed, result.failed) == (None, None)
 
 
 def test_a_printed_end_does_not_let_the_next_tool_in() -> None:
@@ -265,7 +270,6 @@ def test_failures_of_one_line_end_before_the_next_tool() -> None:
     first = output("pytest-failed-line-many").partition(b"E   AssertionError: case 02")[0]
     text = first + b"2 failed, 29 passed in 0.01s\n" + output("cargo-passed")
     result = read(text, 1)
-    assert (result.passed, result.failed) == (29 + 6, 2)
     assert result.excerpt.endswith("/work/py/test_many.py:6: AssertionError: case 01")
 
 
@@ -389,6 +393,20 @@ def test_colours_from_before_the_excerpt_are_kept(before: str, codes: str) -> No
     assert read(text.encode(), 1).excerpt == codes + "\n".join(lines)
 
 
+@pytest.mark.parametrize(
+    ("first", "shown"),
+    [
+        ("\x1b[2Kfirst", "\x1b[2K\x1b[31mfirst"),
+        ("old\x1b[2Kolder\x1b[2Kfirst", "old\x1b[2Kolder\x1b[2K\x1b[31mfirst"),
+        ("old\r\x1b[2K\x1b[1mfirst", "\x1b[2K\x1b[31m\x1b[1mfirst"),
+    ],
+)
+def test_colours_come_after_what_erases_the_first_line(first: str, shown: str) -> None:
+    rest = [f"line {i}" for i in range(19)]
+    text = "\n".join(["\x1b[31msetup", first, *rest])
+    assert read(text.encode(), 1).excerpt == "\n".join([shown, *rest])
+
+
 def test_a_cut_line_does_not_end_the_colours_of_the_next() -> None:
     long = "x" * 5000 + "\n"
     text = "\x1b[1m\x1b[38;2;100;100;100m\x1b[48;2;100;100;100m\n" + long * 30
@@ -440,3 +458,10 @@ def test_hostile_text_takes_linear_time(piece: bytes) -> None:
     assert time.perf_counter() - start < 5
     assert len(result.names) <= 10
     assert len(result.excerpt) <= 20_000
+
+
+def test_lines_of_another_tool_after_a_waiting_end_take_linear_time() -> None:
+    text = b"=== FAILURES ===\n_ a _\n2 failed in 0.10s\n" + b"# example.com/pkg\n" * 55_000
+    start = time.perf_counter()
+    read(text, 1)
+    assert time.perf_counter() - start < 5

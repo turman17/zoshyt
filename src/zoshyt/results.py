@@ -57,9 +57,6 @@ _EVENT = re.compile(
 )
 _NUMBER = re.compile(r"(\d{1,9}) ([a-z]+)(?=[,;| ]|$)")
 _JS_FILE = re.compile(r" ?(?:PASS|FAIL) {1,2}(?:\./)?(\S.*\.[cm]?[jt]sx?)(?: \(.*\))?$")
-# The end of a failure of `pytest --tb=line`, which has no title: `a.py:15: AssertionError: …`
-_ONE_LINE = re.compile(r"(?!E  )\S.*?:\d+: ")
-_SECTION = re.compile(r"=+ (?:ERRORS|FAILURES) =+$")
 _COLOUR = re.compile(r"\x1b\[([0-9;]{0,64})m")
 _ERASE = "\x1b[2K"
 # What each code that ends a style ends; the colours of text and background go by 39 and 49.
@@ -99,7 +96,8 @@ def read(output: bytes, code: int) -> Result:
             colours.read(line)
         if _ERASE not in raw[start]:
             colours.read(whole[start].rstrip("\r").removesuffix(raw[start]))
-        excerpt[0] = str(colours) + excerpt[0]
+        gone, erase, text = raw[start].rpartition(_ERASE)
+        excerpt[0] = f"{gone}{erase}{colours}{text}"
     return Result(
         passed,
         failed or None,
@@ -164,8 +162,6 @@ class _Report:
         self.listed: int | None = None  # names in the summary; None before it
         self.pending: tuple[int, int] | None = None  # an end that a failed test may have printed
         self.after_pending = False  # and lines of another tool came after it
-        self.failures_at = 0  # the first section of the report
-        self.believed = False  # an end without a list of names was taken as real
         self.doubtful = False  # the last end may have been part of a message
         self.running = 0  # cargo
         self.names_at = 0
@@ -200,10 +196,6 @@ class _Report:
             else:
                 return
         tool, _, what = kind.partition("_")
-        if self.pending and tool != "pytest" and self._is_real_end(i):
-            self._add(*self.pending)
-            self.open, self.sections, self.pending = "", set(), None
-            self.after_pending, self.believed = False, True
         if self.open and tool != self.open:
             self.after_pending = self.after_pending or what != "trouble"
             return
@@ -226,22 +218,7 @@ class _Report:
         """A line of a script that shows only the end of a report: `✓ name: 44 passed in 2.50s`."""
         self._add(*_pytest_numbers(line.partition(": ")[2]))
 
-    def _is_real_end(self, end: int) -> bool:
-        """Tell if the end that waits has as many failures as the report showed before it."""
-        if not (self.sure and self.pending) or self.after_pending:
-            return False
-        shown = one_line = 0
-        for i in range(self.failures_at, end):
-            line = self.lines[i]
-            if _SECTION.match(line):
-                one_line = not _is_title(self.lines[i + 1])
-            elif _ONE_LINE.match(line) if one_line else _is_title(line):
-                shown += 1
-        return shown == self.pending[1]
-
     def _pytest(self, what: str, i: int, line: str) -> None:
-        if self.believed and what != "name" and (what != "progress" or "%" in line):
-            self.sure = False  # another run, or the rest of a report that printed that end
         if what == "progress":
             self.doubtful = False
             if self.pending and "%" in line:
@@ -263,7 +240,7 @@ class _Report:
             if self.open and (what == "start" or title in self.sections or self.pending):
                 self.sure = False  # a report in a report, or one that was killed
             if self.listed is not None or not self.open:
-                self.sections, self.listed, self.failures_at = set(), None, i
+                self.sections, self.listed = set(), None
             self.open, self.pending, self.doubtful = "pytest", None, False
             if what == "section":
                 self.sections.add(title)

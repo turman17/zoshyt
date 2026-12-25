@@ -7,7 +7,7 @@
 - Rejected: the Anthropic SDK (a new dependency and an API key), a separate cache file (explanations would not travel with the notebook), and one request per cell (slow for 35 cells).
 
 ## Tasks
-- [ ] A1 (M) `store.about` and `store.set_abouts`; `explain.py`: batches with a size limit, time limit, checking and cleaning the answer, reasons for failure; measured once with the real command  owns: `src/zoshyt/store.py`, `src/zoshyt/explain.py`, `tests/test_store.py`, `tests/test_explain.py`  verify: `uv run pytest tests/test_store.py tests/test_explain.py`
+- [x] A1 (M) `store.about` and `store.set_abouts`; `explain.py`: batches with a size limit, time limit, checking and cleaning the answer, reasons for failure; measured once with the real command  owns: `src/zoshyt/store.py`, `src/zoshyt/explain.py`, `tests/test_store.py`, `tests/test_explain.py`  verify: `uv run pytest tests/test_store.py tests/test_explain.py`
 - [ ] B1 (S) `add --about`, `edit --about`, and the explanation in `show`  group: B  needs: A1  owns: `src/zoshyt/cli.py`, `src/zoshyt/commands.py`, `tests/test_cli.py`, `tests/test_commands.py`  verify: `uv run pytest tests/test_cli.py tests/test_commands.py`
 - [ ] C1 (S) A folded cell shows its explanation, wrapped and in its own style, else its first line  group: C  needs: A1  owns: `src/zoshyt/viewer/render.py`, `tests/test_render.py`  verify: `uv run pytest tests/test_render.py`
 - [ ] C2 (M) The pane asks in the background while code is hidden: status line, changed cells, failure and retry on `c`, quitting during a request  needs: C1  owns: `src/zoshyt/viewer/app.py`, `tests/test_app.py`  verify: `uv run pytest tests/test_app.py`

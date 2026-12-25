@@ -3,6 +3,7 @@
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -117,6 +118,43 @@ def test_both_streams_to_one_file(info: Path, tmp_path: Path) -> None:
         command = ["sh", "-c", "echo out; sleep 0.1; echo err >&2"]
         subprocess.run(wrapped(info, command), stdout=log, stderr=log, timeout=30)
     assert (tmp_path / "log").read_bytes() == b"out\nerr\n"
+
+
+ALTERNATING = "import os\nfor n in range(400): os.write(1 + n % 2, b'%d\\n' % n)"
+IN_ORDER = b"".join(b"%d\n" % n for n in range(400))
+
+
+@pytest.mark.parametrize("to", ["pipe", "file", "file opened twice to append"])
+def test_one_destination_keeps_the_order(to: str, info: Path, tmp_path: Path) -> None:
+    def output(command: list[str]) -> bytes:
+        if to == "pipe":
+            options = {"stdout": subprocess.PIPE, "stderr": subprocess.STDOUT}
+            return subprocess.run(command, timeout=30, **options).stdout
+        log = tmp_path / "log"
+        log.unlink(missing_ok=True)
+        line = '"$@" >"$0" 2>&1' if to == "file" else '"$@" >>"$0" 2>>"$0"'
+        subprocess.run(["sh", "-c", line, str(log), *command], timeout=30)
+        return log.read_bytes()
+
+    assert output(python(ALTERNATING)) == IN_ORDER
+    assert output(wrapped(info, python(ALTERNATING))) == IN_ORDER
+    assert report(info)["output"].encode() == IN_ORDER
+
+
+def test_two_sockets_stay_two_destinations(info: Path) -> None:
+    """macOS gives every network socket the same number."""
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        ends = [socket.create_connection(server.getsockname()) for _ in range(2)]
+        readers = [server.accept()[0] for _ in range(2)]
+    command = wrapped(info, ["sh", "-c", "echo out; echo err >&2"])
+    subprocess.run(command, stdout=ends[0], stderr=ends[1], timeout=30)
+    for end in ends:
+        end.close()
+    found = []
+    for reader in readers:
+        with reader, reader.makefile("rb") as f:
+            found.append(f.read())
+    assert found == [b"out\n", b"err\n"]
 
 
 def test_open_files_of_the_shell_reach_the_command(info: Path) -> None:

@@ -33,10 +33,16 @@ def run(command: Sequence[str]) -> Ran:
 
     Raises OSError if the command cannot be started.
 
-    - Its output goes through two pipes, and each byte is passed on at once. So it can see that it
-      does not write to a terminal, and stdout and stderr written at the same moment can swap.
+    - Its output goes through pipes, and each byte is passed on at once. So it can see that it does
+      not write to a terminal.
+    - If our stdout and stderr are the same, as after `2>&1` or in a terminal, it gets one pipe for
+      both, and the order stays. Else it gets two, and what it writes to them at the same moment
+      can arrive in another order. After `>a 2>a`, where each would overwrite the other, all is
+      kept.
     - Ctrl+C reaches it from the terminal, as it is in our process group; we only wait for its end.
-      SIGTERM and SIGHUP are passed on to it. Signals that we ignore, it ignores too.
+      A SIGINT sent to our process alone is not passed on: it looks the same to us, and passing it
+      on could deliver Ctrl+C twice. SIGTERM and SIGHUP are passed on. Signals that we ignore, it
+      ignores too.
     - If our reader closes, as `| head` does, the pipe of the command closes too, and its next
       write fails. A slow reader slows the command down.
     - Processes that it leaves behind are waited for at most a second. What they write later is
@@ -94,6 +100,7 @@ class _Run:
         self._abandoned = False
 
     def run(self, command: Sequence[str]) -> Ran:
+        shared = _same_destination(1, 2)  # before our own pipes can take the number of a closed one
         # Signals and threads wake us through this pipe, so that none comes just before we sleep.
         wake, self._waker = os.pipe()
         os.set_blocking(self._waker, False)
@@ -106,7 +113,7 @@ class _Run:
                 if signal.getsignal(number) != signal.SIG_IGN:
                     handlers[number] = signal.signal(number, self._on_signal)
             began = time.monotonic()
-            process, streams = self._start(command)
+            process, streams = self._start(command, shared)
             for stream in streams:
                 threading.Thread(target=self._pass_on, args=[stream], daemon=True).start()
             waiter = threading.Thread(target=self._wait, args=[process], daemon=True)
@@ -159,20 +166,23 @@ class _Run:
     def _on_signal(self, number: int, frame: FrameType | None) -> None:
         self._signals.append(number)
 
-    def _start(self, command: Sequence[str]) -> tuple[subprocess.Popen[bytes], list[_Stream]]:
-        out, out_end = os.pipe()
-        err, err_end = os.pipe()
+    def _start(
+        self, command: Sequence[str], shared: bool
+    ) -> tuple[subprocess.Popen[bytes], list[_Stream]]:
+        pipes = [os.pipe() for _ in range(1 if shared else 2)]
         try:
             # The command also gets the files that a shell opened for it, as in `diff <(a) <(b)`.
-            process = subprocess.Popen(command, stdout=out_end, stderr=err_end, close_fds=False)
+            process = subprocess.Popen(
+                command, stdout=pipes[0][1], stderr=pipes[-1][1], close_fds=False
+            )
         except BaseException:
-            os.close(out)
-            os.close(err)
+            for source, _ in pipes:
+                os.close(source)
             raise
         finally:
-            os.close(out_end)
-            os.close(err_end)
-        return process, [_Stream(out, 1), _Stream(err, 2)]
+            for _, end in pipes:
+                os.close(end)
+        return process, [_Stream(source, n) for n, (source, _) in enumerate(pipes, 1)]
 
     def _drain(self, wake: int, streams: list[_Stream], stopped: bool) -> None:
         """Wait until all is passed on. After a signal, give up on a reader that takes nothing."""
@@ -250,6 +260,16 @@ class _Run:
                 self._moved = time.monotonic()
             except BlockingIOError:
                 select.select([], [target], [])
+
+
+def _same_destination(one: int, other: int) -> bool:
+    """Return whether both lead to the same file, pipe or terminal; False if that is not known."""
+    try:
+        a, b = os.fstat(one), os.fstat(other)
+    except OSError:  # closed
+        return False
+    # On macOS all network sockets have the number 0.
+    return a.st_ino != 0 and (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
 
 
 def _waiting(source: int) -> int:

@@ -30,7 +30,9 @@ if TYPE_CHECKING:
     from PIL.Image import Image
 
 TIMEOUT = 10.0  # seconds for one picture
-MAX_SIDE = 2000  # pixels of a finished picture; the terminal holds it with 4 bytes per pixel
+MAX_SIDE = (
+    2000  # pixels of a picture, without padding; the terminal holds it with 4 bytes per pixel
+)
 MAX_FORMULA = 4000  # characters
 _MAX_FILE = 50_000_000
 _MAX_SVG = 10_000_000
@@ -64,7 +66,7 @@ class PictureError:
 
 type Result = Picture | PictureError
 # What to draw and its arguments, for the helper; then what only tells two requests apart.
-type _Request = tuple[tuple[str | int, ...], Hashable]
+type _Request = tuple[tuple[str | int | tuple[int, int] | None, ...], Hashable]
 
 
 class Pictures:
@@ -96,14 +98,18 @@ class Pictures:
         """Return the image or SVG in a file; a new `stamp` means that the file has changed."""
         return self._ask((("image", os.path.abspath(path)), stamp))
 
-    def formula(self, source: str, colour: str, height: int) -> Result | None:
+    def formula(
+        self, source: str, colour: str, height: int, cell: tuple[int, int] | None = None
+    ) -> Result | None:
         """Return a LaTeX formula in a colour such as `#dddddd`, on a transparent background.
 
         `height` is the font size in pixels: a matrix or a fraction is higher than that.
+        With `cell`, the width and height of a terminal cell in pixels, it is padded to whole
+        cells, so that the terminal does not stretch it: at the right, and evenly above and below.
         """
         if len(source) > MAX_FORMULA:
             return PictureError("the formula is too long")
-        return self._ask((("formula", source, colour, height), None))
+        return self._ask((("formula", source, colour, height, cell), None))
 
     def poll(self) -> bool:
         """Return whether a picture has become ready since the last call."""
@@ -464,7 +470,7 @@ def _sensible(length: float) -> float | None:
     return length if math.isfinite(length) and 1e-6 < length < 1e15 else None
 
 
-def _formula(source: str, colour: str, height: int) -> Picture:
+def _formula(source: str, colour: str, height: int, cell: tuple[int, int] | None) -> Picture:
     import ziamath
 
     try:
@@ -479,7 +485,22 @@ def _formula(source: str, colour: str, height: int) -> Picture:
     # Glyph 0 of a font is the box for a missing character.
     if any(element.get("id", "").endswith("_0") for element in root.iter()):
         raise _Refused("the formula has characters that cannot be drawn")
-    return _svg(root, system_fonts=False)
+    picture = _svg(root, system_fonts=False)
+    return _pad(picture, *cell) if cell else picture
+
+
+def _pad(picture: Picture, cell_width: int, cell_height: int) -> Picture:
+    """Add transparent pixels up to whole cells: at the right, and evenly above and below."""
+    from PIL import Image
+
+    width = math.ceil(picture.width / cell_width) * cell_width
+    height = math.ceil(picture.height / cell_height) * cell_height
+    padded = Image.new("RGBA", (width, height))
+    drawn = Image.open(io.BytesIO(picture.png)).convert("RGBA")
+    padded.paste(drawn, (0, (height - picture.height) // 2))
+    png = io.BytesIO()
+    padded.save(png, "PNG")
+    return Picture(png.getvalue(), width, height)
 
 
 if __name__ == "__main__":

@@ -1,59 +1,23 @@
-import importlib.util
 import os
-import re
 import struct
-import sys
 import time
-import types
 import zlib
 from collections.abc import Iterator
-from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
 from rich.cells import cell_len
 
-# Until the real modules are merged, these have the same names and types.
-if importlib.util.find_spec("zoshyt.pictures") is None:
-
-    @dataclass(frozen=True)
-    class _Picture:
-        png: bytes
-        width: int
-        height: int
-
-    @dataclass(frozen=True)
-    class _PictureError:
-        reason: str
-
-    fake = types.ModuleType("zoshyt.pictures")
-    fake.Picture, fake.PictureError, fake.Pictures = _Picture, _PictureError, object
-    sys.modules["zoshyt.pictures"] = fake
-
-if importlib.util.find_spec("zoshyt.formula") is None:
-
-    @dataclass(frozen=True)
-    class _Formula:
-        source: str
-
-    def _split(markdown: str) -> list[str | _Formula]:
-        parts = re.split(r"\$\$(.+?)\$\$", markdown, flags=re.DOTALL)
-        return [_Formula(part) if i % 2 else part for i, part in enumerate(parts) if part]
-
-    fake = types.ModuleType("zoshyt.formula")
-    fake.Formula, fake.split = _Formula, _split
-    sys.modules["zoshyt.formula"] = fake
-
 from zoshyt import files
 from zoshyt.feed import Card
+from zoshyt.pictures import Picture, PictureError
 from zoshyt.viewer import cards as module
 from zoshyt.viewer.cards import Cards
 from zoshyt.viewer.layout import CellSize, Size
 from zoshyt.viewer.pane import Pane
 from zoshyt.viewer.render import Full, Page, to_ansi
 
-Picture, PictureError = module.Picture, module.PictureError
 CELL = CellSize(10, 20)
 WIDTH = 64  # 60 without the number column
 COLOUR = "#dddddd"
@@ -75,7 +39,7 @@ class Pictures:
     def __init__(self) -> None:
         self.there: dict[str, Picture | PictureError] = {}
         self.asked: list[str] = []
-        self.formulas: list[tuple[str, str, int]] = []
+        self.formulas: list[tuple[object, ...]] = []
         self.new = False
 
     def add(self, name: str, width: int = 400, height: int = 200) -> bytes:
@@ -87,8 +51,10 @@ class Pictures:
         self.asked.append(Path(path).name)
         return self.there.get(Path(path).name)
 
-    def formula(self, source: str, colour: str, height: int) -> Picture | PictureError | None:
-        self.formulas.append((source, colour, height))
+    def formula(
+        self, source: str, colour: str, height: int, cell: tuple[int, int] | None = None
+    ) -> Picture | PictureError | None:
+        self.formulas.append((source, colour, height, cell))
         return self.there.get(source)
 
     def poll(self) -> bool:
@@ -482,7 +448,7 @@ def test_a_formula_has_its_own_size_in_the_text_colour(cards: Cards, pictures: P
     page = _page(cards, _note("Before\n\n$$x^2$$\n\nafter"))
     assert _body(page) == ["Before", "", "", "", "", "after"]
     assert page.plots == [(png, 3, 4, Size(11, 2))]
-    assert pictures.formulas[0] == ("x^2", COLOUR, 18)
+    assert pictures.formulas[0] == ("x^2", COLOUR, 18, (10, 20))
     assert not page.outputs[0].openable  # nothing more to see
 
 
@@ -505,11 +471,42 @@ def test_a_reference_works_across_a_formula(cards: Cards, pictures: Pictures) ->
     assert _body(page)[0] == "site (https://x.org)"
 
 
-def test_a_formula_in_a_list_does_not_end_the_list(cards: Cards, pictures: Pictures) -> None:
-    pictures.add("x", 100, 20)
-    page = _page(cards, _note("1. one\n\n   $$x$$\n\n2. two"))
-    assert [row.strip() for row in _body(page)] == ["1 one", "", "2 two"]
-    assert page.plots[0].column == 7
+def test_a_formula_padded_to_whole_cells_is_shown_at_exactly_those(
+    cards: Cards, pictures: Pictures
+) -> None:
+    pictures.add("x", 70, 60)
+    assert _page(cards, _note("$$x$$")).plots[0].size == Size(7, 3)
+
+
+# The place in an opened document
+
+
+def test_a_place_in_a_document_is_found_again_at_another_width(
+    cards: Cards, pictures: Pictures, tmp_path: Path
+) -> None:
+    (tmp_path / "a.jpg").write_bytes(b"x")
+    words = " ".join(f"word{i}" for i in range(300))
+    card = _file(tmp_path, "a.md", f"# Title\n\n![x](a.jpg)\n\n{words}\n\nEnd")
+    full = cards.full(_page(cards, card).outputs[0])
+    row = next(i for i, line in enumerate(_text(full)) if "word150 " in line)
+    word = _text(full)[row].split()[0]
+    spot = cards.spot(row)
+    pictures.add("a.jpg")  # 12 rows more above it
+    for width in (WIDTH, 30, 100):
+        page = _page(cards, card, width=width)
+        full = cards.full(page.outputs[0])
+        assert word in _text(full)[cards.row_of(spot)]
+
+
+def test_every_row_of_a_document_is_found_again(
+    cards: Cards, pictures: Pictures, tmp_path: Path
+) -> None:
+    (tmp_path / "a.png").write_bytes(b"x")
+    pictures.add("a.png")
+    text = "One\n\n![x](a.png)\n\n- two\n- ---\n\n$$x$$\n\n$$y$$\n\nthree\n\n![](a.png)"
+    full = cards.full(_page(cards, _file(tmp_path, "a.md", text)).outputs[0])
+    for row in range(len(full.body)):
+        assert cards.row_of(cards.spot(row)) == row
 
 
 # Safety and speed

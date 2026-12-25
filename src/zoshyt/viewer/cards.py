@@ -8,6 +8,7 @@ import os
 import re
 import stat
 import threading
+from bisect import bisect_left, bisect_right
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from datetime import datetime
@@ -60,6 +61,8 @@ _MAX_OPENED = 64_000_000
 # How long a page may wait for new texts, so that short ones appear at once.
 _WAIT_SECONDS = 0.1
 _MAX_SIZES = 5000
+# How the reason starts if it is about every picture.
+NO_HELPER = "cannot start the helper"
 # Below this text width, the number column costs more than it helps, as in a notebook.
 _MIN_TEXT_WIDTH = 10
 
@@ -70,7 +73,7 @@ _RESERVED = re.compile("[\ufdd0\ufdd1]")
 _ADDRESS = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:|//")
 _SOURCE = Style(color="cyan")
 
-# What `Pictures` is asked for: "image", path and stamp, or "formula", source, colour and height.
+# What `Pictures` is asked for: "image", path and stamp, or "formula" and its arguments.
 type _Key = tuple[object, ...]
 
 
@@ -97,7 +100,16 @@ class _Text:
     rows: tuple[Row, ...] = ()
     places: tuple[_Place, ...] = ()
     width: int = 0  # of the widest row
+    letters: tuple[int, ...] = ()  # how many come before each row
     problem: str = ""
+
+
+class Spot(NamedTuple):
+    """A place in an opened text, which can be found again at another width."""
+
+    letters: int  # before it
+    picture: int | None  # its number, if this is a place in a picture
+    offset: int  # rows from the picture's first row, or from the first row after the letters
 
 
 class _Settings(NamedTuple):
@@ -115,6 +127,7 @@ class _Laid(NamedTuple):
     plots: list[Plot]
     shortened: bool
     has_image: bool
+    places: list[range]  # the rows of each picture, or of what is shown instead
 
 
 class _Done(NamedTuple):
@@ -142,6 +155,7 @@ class Cards:
         # Kept here because `Pictures` forgets: asking again for ever would never end.
         self._held: dict[_Key, Picture | PictureError] = {}  # of the page
         self._opened: dict[_Key, Picture | PictureError] = {}  # of the opened document
+        self._places: tuple[_Text, list[range]] | None = None  # of the opened document
         self._sizes: dict[object, ImageSize | None] = {}  # of images that are not there now
         self._stamps: dict[Path, Stamp | None] = {}  # of the files looked at for the page
 
@@ -200,14 +214,54 @@ class Cards:
             return Full([], [], 0, 0, 0)
         held, self._opened = {**self._held, **self._opened}, {}
         look = _Look(self, True, held, self._opened, _MAX_OPENED)
-        rows, plots, *_ = self._lay(text, card, self._settings, look, None)
+        laid = self._lay(text, card, self._settings, look, None)
         self._stamps |= look.stamps
-        return Full([], rows, text.width, 0, len(rows), plots)
+        self._places = text, laid.places
+        return Full([], laid.rows, text.width, 0, len(laid.rows), laid.plots)
+
+    def spot(self, row: int) -> Spot | None:
+        """What is on this row of the document that `full` returned last."""
+        if self._places is None or not self._places[0].rows:
+            return None
+        text, places = self._places
+        number = bisect_right(places, row, key=lambda place: place.start) - 1
+        if number >= 0:
+            if row in places[number]:
+                before = text.letters[text.places[number].row]
+                return Spot(before, number, row - places[number].start)
+            row = text.places[number].row + 1 + row - places[number].stop
+        row = min(max(0, row), len(text.rows) - 1)
+        letters = text.letters[row]
+        return Spot(letters, None, row - bisect_left(text.letters, letters))
+
+    def row_of(self, spot: Spot) -> int:
+        """Where that is in the document that `full` returned last."""
+        if self._places is None or not self._places[0].rows:
+            return 0
+        text, places = self._places
+        if spot.picture is not None and spot.picture < len(places):
+            place = places[spot.picture]
+            return place.start + min(spot.offset, len(place) - 1)
+        # The row with the letter that came next, or a blank row before it.
+        last = max(0, bisect_right(text.letters, spot.letters) - 1)
+        row = min(bisect_left(text.letters, spot.letters) + spot.offset, last)
+        number = bisect_right(text.places, row, key=lambda place: place.row) - 1
+        if number < 0:
+            return row
+        if text.places[number].row == row:
+            return places[number].start
+        return places[number].stop + row - text.places[number].row - 1
 
     def poll(self) -> bool:
         """Whether the page or the opened document may look different if made again."""
         drawn, read = self._pictures.poll(), self._reader.poll()
         return drawn or read or any(files.stamp(p) != old for p, old in self._stamps.items())
+
+    @property
+    def problem(self) -> str:
+        """Why no pictures can be drawn at all; empty if they can."""
+        errors = (e.reason for e in self._held.values() if isinstance(e, PictureError))
+        return next((reason for reason in errors if reason.startswith(NO_HELPER)), "")
 
     def close(self) -> None:
         """Read no more texts. The pictures are for the caller to close."""
@@ -271,6 +325,8 @@ class Cards:
                 openable = laid.shortened or laid.has_image
                 place = range(start, len(rows)), range(gutter, right)
                 outputs = [Output(card.id, 0, *place, content, openable)]
+        if text and text.width > settings.width:  # from before a resize
+            rows = [Segment.adjust_line_length(row, settings.width, pad=False) for row in rows]
         if settings.gutter:
             blank = Segment(" " * settings.gutter)
             rows = [[blank, *row] for row in rows]
@@ -301,8 +357,8 @@ class Cards:
         shown = _image(look, key, settings, settings.pane_rows, "", settings.width)
         if isinstance(shown, Plot):
             rows: list[Row] = [[] for _ in range(shown.size.rows)]
-            return _Laid(rows, [shown], False, True), shown.png
-        return _Laid(shown, [], False, False), None
+            return _Laid(rows, [shown], False, True, []), shown.png
+        return _Laid(shown, [], False, False, []), None
 
     def _lay(
         self, text: _Text, card: Card, settings: _Settings, look: "_Look", limit: int | None
@@ -310,6 +366,7 @@ class Cards:
         """Put the pictures of a text in place. With a limit, leave out the rows after it."""
         rows: list[Row] = []
         plots: list[Plot] = []
+        places: list[range] = []
         images = at = 0
         pane_rows = settings.pane_rows
         if limit is not None:
@@ -329,18 +386,19 @@ class Cards:
                 images += isinstance(what, _Image)
                 plots.append(shown._replace(row=len(rows), column=column))
                 shown = [[] for _ in range(shown.size.rows)]
+            places.append(range(len(rows), len(rows) + len(shown)))
             rows += _beside(left, column, shown)
             at = row + 1
         rows += text.rows[at:]
         if limit is None or len(rows) <= limit:
-            return _Laid(rows, plots, False, images > 0)
+            return _Laid(rows, plots, False, images > 0, places)
         cut = limit - 1
         for plot in plots:
             if plot.row < cut < plot.row + plot.size.rows:
                 cut = plot.row
         kept = [plot for plot in plots if plot.row < cut]
         more = more_row(len(rows) - cut, "line", settings.width)
-        return _Laid(rows[:cut] + more, kept, True, images > 0)
+        return _Laid(rows[:cut] + more, kept, True, images > 0, places)
 
     def _image_in(
         self,
@@ -455,7 +513,7 @@ def _formula(
     if settings.cell is None:
         return source
     height = max(1, round(settings.cell.height * _FORMULA_FONT))
-    key = ("formula", formula.source, settings.colour, height)
+    key = ("formula", formula.source, settings.colour, height, tuple(settings.cell))
     found = look.at(key)
     if isinstance(found, PictureError):
         return source
@@ -497,7 +555,7 @@ def _note(text: str, width: int) -> list[Row]:
 
 
 def _said(text: str, width: int, *, plain: bool = False) -> _Laid:
-    return _Laid(_note(text if plain else f"[{text}]", width), [], False, False)
+    return _Laid(_note(text if plain else f"[{text}]", width), [], False, False, [])
 
 
 def _beside(left: Row, column: int, rows: list[Row]) -> list[Row]:
@@ -629,14 +687,13 @@ def _format(job: _Job) -> _Text:
     pieces, found = [], []
     for piece in split(source):
         if isinstance(piece, Formula):
-            # Indented like the formula, which may belong to a list.
-            line = pieces[-1].rpartition("\n")[2] if pieces else ""
-            pieces.append(f"\n\n{'' if line.strip() else line}\ufdd0{len(found)}\ufdd1\n\n")
+            pieces.append(f"\n\n\ufdd0{len(found)}\ufdd1\n\n")
             found.append(piece)
         else:
             pieces.append(piece)
     marks = _Marks(found)
-    rows, places = [], []
+    rows, places, letters = [], [], []
+    count = 0
     for row in markdown_rows("".join(pieces), job.width, marks.set, source):
         if (at := picture_at(row)) is not None:
             left = row[: at[0]]
@@ -645,8 +702,10 @@ def _format(job: _Job) -> _Text:
         elif not rows and not "".join(segment.text for segment in row).strip():
             continue  # rich begins a list with a blank row
         rows.append(row)
+        letters.append(count)
+        count += sum(map(str.isalnum, "".join(segment.text for segment in row)))
     width = max(map(Segment.get_line_length, rows), default=0)
-    return _Text(job.key, source, tuple(rows), tuple(places), width)
+    return _Text(job.key, source, tuple(rows), tuple(places), width, tuple(letters))
 
 
 class _Marks:

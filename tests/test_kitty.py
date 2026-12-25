@@ -11,7 +11,13 @@ from collections.abc import Iterator
 
 import pytest
 
-from zoshyt.viewer.kitty import Images, detect_background, detect_cell_size, png_size
+from zoshyt.viewer.kitty import (
+    Images,
+    detect_background,
+    detect_cell_size,
+    detect_text_colour,
+    png_size,
+)
 from zoshyt.viewer.layout import CellSize, ImageSize, Slice
 
 FULL = Slice(row=2, columns=80, rows=20, y=0, width=800, height=400)
@@ -279,3 +285,11 @@ def test_detects_the_background_colour(
 def test_a_silent_terminal_has_no_known_background(terminal: tuple[int, int]) -> None:
     _, inner = terminal
     assert detect_background(inner, inner, timeout=0.1) == (None, b"")
+
+
+def test_detects_the_text_colour_and_not_a_late_background(terminal: tuple[int, int]) -> None:
+    outer, inner = terminal
+    late, reply = b"\x1b]11;rgb:0000/0000/0000\x1b\\", b"\x1b]10;rgb:d0d0/e0e0/f0f0\x07"
+    os.write(outer, late + reply + b"\x1b[?62c")
+    assert detect_text_colour(inner, inner, timeout=5) == ((0xD0, 0xE0, 0xF0), late)
+    assert b"\x1b]10;?" in os.read(outer, 1024)

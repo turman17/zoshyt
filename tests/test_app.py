@@ -2414,3 +2414,18 @@ def test_the_loop_runs_any_pane(path: Path, start: Callable[..., Pane]) -> None:
 def test_a_pane_without_a_terminal_names_its_command(capsys: pytest.CaptureFixture[str]) -> None:
     assert app.open_pane(Feed, "watch") == 1
     assert capsys.readouterr().err == "zoshyt: watch needs a terminal\n"
+
+
+@pytest.mark.parametrize(
+    ("colour", "background", "used"),
+    [
+        ((1, 2, 255), (0, 0, 0), "#0102ff"),
+        (None, (20, 20, 20), "#dddddd"),
+        (None, (250, 250, 240), "#222222"),
+        (None, None, "#dddddd"),
+    ],
+)
+def test_the_text_colour_can_always_be_read(
+    colour: tuple[int, int, int] | None, background: tuple[int, int, int] | None, used: str
+) -> None:
+    assert app._text_colour(colour, background) == used

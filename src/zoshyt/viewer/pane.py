@@ -5,7 +5,7 @@ terminal, and leaves what the items are, and where they come from, to its subcla
 """
 
 from bisect import bisect_right
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from typing import NamedTuple
 
 from rich.cells import cell_len, split_text
@@ -160,6 +160,7 @@ class Pane:
     _ITEM = "item"
     _HINTS = "z open  j/k item  q quit  ↑↓ scroll  g/G ends"
     _NOTHING = "nothing to open in view"
+    needs_text_colour = False  # whether to ask the terminal for `text_colour`, which takes time
 
     def __init__(self, title: str) -> None:
         self.changed = True
@@ -174,6 +175,7 @@ class Pane:
         self._page = Page([], [], [], [])
         self._columns, self._lines, self.cell = 80, 24, None
         self.shade: str | None = None  # the background of code; set before the first resize
+        self.text_colour = "#dddddd"  # also set before, if it is needed
 
     @property
     def _pane_rows(self) -> int:
@@ -364,11 +366,16 @@ class Pane:
 
     # Layout
 
-    def _show(self, ids: list[str], page: Page, *, follow: bool) -> None:
+    def _show(
+        self, ids: list[str], page: Page, *, follow: bool, moved: Collection[str] = ()
+    ) -> None:
         """Take a new page, then go to the bottom or keep the same content in place.
 
         While an output is open, its item stays selected, and the page behind it does not follow
         and may be scrolled past its end: closing puts that right.
+
+        Items in `moved` have another place among the others now. The view goes along with one only
+        if nothing else is in view.
         """
         opened = self.opened
         follow = follow and not opened
@@ -382,7 +389,7 @@ class Pane:
             self._selected = self._ids.index(chosen)
         else:
             self._selected = min(self._selected, max(0, len(self._ids) - 1))
-        place = self._max_scroll() if follow else self._same_place(old, old_ids)
+        place = self._max_scroll() if follow else self._same_place(old, old_ids, moved)
         if not opened:
             self._scroll_to(place)
             return
@@ -392,12 +399,16 @@ class Pane:
         if not self.opened:
             self._close_opened()
 
-    def _same_place(self, old: Page, old_ids: list[str]) -> int:
+    def _same_place(self, old: Page, old_ids: list[str], moved: Collection[str]) -> int:
         """Return the scroll position that keeps the content of page `old` where it was."""
         if not old_ids:
             return 0
         new_starts = dict(zip(self._ids, self._page.starts, strict=True))
         top = bisect_right(old.starts, self.scroll) - 1
+        if moved:
+            end = bisect_right(old.starts, self.scroll + self._pane_rows - 1)
+            if any(i in new_starts and i not in moved for i in old_ids[top:end]):
+                new_starts = {i: row for i, row in new_starts.items() if i not in moved}
         offset = self.scroll - old.starts[top]
         start = new_starts.get(old_ids[top])
         # The first row in view stays if its item is the same down to that row.

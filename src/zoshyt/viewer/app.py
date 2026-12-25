@@ -31,7 +31,7 @@ from nbformat import NotebookNode
 from zoshyt import explain, store
 from zoshyt.selection import Publisher
 from zoshyt.text import plain
-from zoshyt.viewer.kitty import Images, detect_background, detect_cell_size
+from zoshyt.viewer.kitty import Images, detect_background, detect_cell_size, detect_text_colour
 from zoshyt.viewer.layout import CellSize
 from zoshyt.viewer.pane import Pane, Sheet
 from zoshyt.viewer.render import Page, Renderer, join_streams
@@ -690,6 +690,10 @@ def _loop(
     background, more = detect_background(in_fd, out_fd)
     typed += more
     view.shade = _shade(background) if background else None
+    if view.needs_text_colour:
+        colour, more = detect_text_colour(in_fd, out_fd)
+        typed += more
+        view.text_colour = _text_colour(colour, background)
     _fit_terminal(view, out_fd, cell)
     next_poll = 0.0
     while True:
@@ -737,6 +741,16 @@ def _shade(background: tuple[int, int, int]) -> str:
     """A colour a little lighter than a dark background, or a little darker than a light one."""
     towards = 255 if sum(background) < 3 * 128 else 0
     return "#" + "".join(f"{round(c + (towards - c) * _SHADE):02x}" for c in background)
+
+
+def _text_colour(
+    colour: tuple[int, int, int] | None, background: tuple[int, int, int] | None
+) -> str:
+    """The terminal's text colour, or one that can be read on its background."""
+    if colour is None:
+        is_light = background is not None and sum(background) >= 3 * 128
+        return "#222222" if is_light else "#dddddd"
+    return "#" + "".join(f"{part:02x}" for part in colour)
 
 
 def _fit_terminal(view: Pane, out_fd: int, cell: CellSize | None) -> None:

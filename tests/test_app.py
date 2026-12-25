@@ -2624,3 +2624,35 @@ def test_the_text_colour_can_always_be_read(
     colour: tuple[int, int, int] | None, background: tuple[int, int, int] | None, used: str
 ) -> None:
     assert app._text_colour(colour, background) == used
+
+
+@pytest.mark.parametrize(
+    ("background", "colour", "used"),
+    [
+        ((1, 2, 255), "#dddddd", "#0102ff"),
+        (None, "#dddddd", "#000000"),
+        (None, "#222222", "#ffffff"),
+    ],
+)
+def test_an_unknown_background_is_unlike_the_text(
+    background: tuple[int, int, int] | None, colour: str, used: str
+) -> None:
+    assert app._background(background, colour) == used
+
+
+def test_the_background_reaches_the_formulas(path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _save(path, _words("m", "$$x^2$$"))
+    seen = []
+    real = app.Formulas.lay_out
+
+    def lay_out(*args: object) -> object:
+        seen.append(args[-1])
+        return real(*args)
+
+    monkeypatch.setattr(app.Formulas, "lay_out", lay_out)
+    view = app.View(path)
+    view.background = "#123456"
+    view.resize(60, 20, None)
+    view.poll()
+    view.close()
+    assert set(seen) == {"#123456"}

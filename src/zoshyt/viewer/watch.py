@@ -29,7 +29,8 @@ _FIRST_CARDS = 3
 _LAST_ROW = sys.maxsize
 _EMPTY = (
     "Nothing here yet.",
-    "Images and Markdown files appear when they are created or changed in this folder: {folder}",
+    "Images, diagrams and Markdown files appear when they are created or changed in this folder: "
+    "{folder}",
     "The agent, or you, can add notes and files with `zoshyt post`.",
 )
 
@@ -143,7 +144,13 @@ class FeedView(Pane):
     def _lay_out(self) -> Page:
         self._note_top()
         page = self._cards.page(  # also without cards, to let go of the last ones
-            self._feed, self._columns, self._pane_rows, self.cell, self.text_colour, self._near
+            self._feed,
+            self._columns,
+            self._pane_rows,
+            self.cell,
+            self.text_colour,
+            self._near,
+            background=self.background,
         )
         return page if self._feed else self._empty_page()
 

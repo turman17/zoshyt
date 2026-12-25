@@ -17,11 +17,11 @@ from rich.ansi import AnsiDecoder
 from rich.cells import cell_len, set_cell_size, split_graphemes
 from rich.color import ColorSystem
 from rich.console import Console, ConsoleOptions, RenderResult
-from rich.markdown import CodeBlock, Heading, Markdown, MarkdownElement
+from rich.markdown import CodeBlock, Heading, Markdown, MarkdownContext, MarkdownElement
 from rich.segment import Segment
 from rich.style import Style
 from rich.syntax import Syntax
-from rich.text import Text
+from rich.text import Text, TextType
 from rich.theme import Theme
 
 from zoshyt import store
@@ -178,14 +178,16 @@ class Renderer:
         *,
         shade: str | None = None,
         text_colour: str = "#dddddd",
+        background: str = "#000000",
         near: Collection[str] | None = None,
     ) -> Page:
         """Lay out the notebook for a pane `width` columns wide, cell numbers included.
 
         `cell` is None if the terminal cannot show images. `folded` has the ids of the cells
         whose code is shown as its explanation, or as one line if it has none. `shade` is the
-        background colour of code, if any. Formulas have the `text_colour`, and only those in
-        the cells whose ids are in `near` are drawn, or all without it.
+        background colour of code, if any. Formulas have the `text_colour`, on the terminal's
+        `background`, and only those in the cells whose ids are in `near` are drawn, or all
+        without it.
         """
         width = max(1, width)
         gutter = max(3, len(str(len(nb.cells)))) + 1
@@ -194,7 +196,9 @@ class Renderer:
         laid = {}
         if self._formulas:
             texts = {node.id: node.source for node in nb.cells if node.cell_type == "markdown"}
-            laid = self._formulas.lay_out(texts, width - gutter, pane_rows, cell, text_colour, near)
+            laid = self._formulas.lay_out(
+                texts, width - gutter, pane_rows, cell, text_colour, near, background
+            )
         page = Page([], [], [], [])
         cells = {}
         for number, node in enumerate(nb.cells, 1):
@@ -709,17 +713,39 @@ class _CodeBlock(CodeBlock):
 
 
 class _PicturePlace(MarkdownElement):
-    """A row that tells where a picture belongs; the parser never makes one."""
+    """Rows that tell where a picture belongs; the parser never makes one.
+
+    It is one row, or the code of a diagram, for when that cannot be drawn.
+    """
 
     @classmethod
     def create(cls, markdown: Markdown, token: Token) -> "_PicturePlace":
-        return cls(token.meta["picture"])
+        code = _CodeBlock.create(markdown, token) if token.content else None
+        return cls(token.meta["picture"], code)
 
-    def __init__(self, number: int) -> None:
-        self._number = number
+    def __init__(self, number: int, code: CodeBlock | None) -> None:
+        self._mark = Style(meta={"picture": number})
+        self._code = code
+
+    def on_enter(self, context: MarkdownContext) -> None:
+        if self._code:
+            self._code.on_enter(context)
+
+    def on_text(self, context: MarkdownContext, text: TextType) -> None:
+        if self._code:
+            self._code.on_text(context, text)
+
+    def on_leave(self, context: MarkdownContext) -> None:
+        if self._code:
+            self._code.on_leave(context)
 
     def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
-        yield Segment("·", Style(meta={"picture": self._number}))
+        if self._code:
+            yield from Segment.apply_style(
+                console.render(self._code, options), post_style=self._mark
+            )
+            return
+        yield Segment("·", self._mark)
         yield Segment.line()
 
 
@@ -748,8 +774,9 @@ def markdown_rows(
 ) -> list[Row]:
     """Format Markdown. `change` may replace what the parser found.
 
-    A token of the type "picture" becomes a row with a segment that `picture_at` finds. `plain`
-    is what to show if formatting fails, if that is not the source.
+    A token of the type "picture" becomes a row with a segment that `picture_at` finds, or all
+    the rows of its content as code. `plain` is what to show if formatting fails, if that is not
+    the source.
     """
     source = clean(source)
     # Without `hyperlinks=False`, addresses would be hidden in terminal link codes.

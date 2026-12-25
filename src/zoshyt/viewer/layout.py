@@ -46,19 +46,20 @@ def fit_image(
     pane_rows: int,
     cell: CellSize,
     *,
-    max_height: float = MAX_PLOT_HEIGHT,
+    max_height: float | None = MAX_PLOT_HEIGHT,
     enlarge_to: int | None = None,
 ) -> Size:
     """Fill the column width; if that is taller than `max_height` of the pane, narrow the plot.
 
     With `enlarge_to`, an image is not enlarged beyond that many columns; one that is wider by
-    itself keeps its own size, if there is room. Proportions are kept to the nearest whole cell.
+    itself keeps its own size, if there is room. Without a `max_height`, it can be higher than the
+    pane. Proportions are kept to the nearest whole cell.
     """
     if enlarge_to is not None:
         own = round(image.width / cell.width)
         column_width = min(column_width, max(1, own, enlarge_to))
-    max_rows = max(1, int(pane_rows * max_height))
     rows = round(column_width * cell.width * image.height / image.width / cell.height)
+    max_rows = rows if max_height is None else max(1, int(pane_rows * max_height))
     if rows <= max_rows:
         return Size(column_width, max(1, rows))
     columns = round(max_rows * cell.height * image.width / image.height / cell.width)

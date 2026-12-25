@@ -1,4 +1,4 @@
-"""Finds images and documents that are created or changed in a folder, and adds them to the feed.
+"""Finds images and texts that are created or changed in a folder, and adds them to the feed.
 
 A background thread looks about once a second. Git says which files there are, so ignored ones
 are skipped; outside git the folder is walked. The repository is untrusted: git runs nothing
@@ -22,7 +22,10 @@ PAUSE = 1.0  # seconds between two looks
 _MANY = 10  # more files than this at once are one line
 _GIT_SECONDS = 30  # until git is given up; the next look tries again
 _PATIENCE = 5  # looks to wait for the rest of many files
-_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".md", ".markdown"}
+_SUFFIXES = {
+    *(".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"),
+    *(".md", ".markdown", ".mmd", ".mermaid"),
+}
 _TOOL_FOLDERS = {"node_modules", "venv", "__pycache__"}  # hidden ones are skipped anyway
 
 _GIT = [

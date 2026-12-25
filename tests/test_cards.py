@@ -4,6 +4,7 @@ import threading
 import time
 import zlib
 from collections.abc import Iterator
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -35,13 +36,21 @@ def _png(width: int, height: int) -> bytes:
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", pixels)
 
 
+@dataclass(frozen=True)
+class Drawn(Picture):
+    """A diagram, with this many pixels for each pixel of its own size."""
+
+    scale: float = 1.0
+
+
 class Pictures:
-    """Has only the pictures that a test puts there, by file name or by formula."""
+    """Has only the pictures that a test puts there, by file name or by source."""
 
     def __init__(self) -> None:
         self.there: dict[str, Picture | PictureError] = {}
         self.asked: list[str] = []
         self.formulas: list[tuple[object, ...]] = []
+        self.diagrams: list[tuple[object, ...]] = []
         self.new = False
 
     def add(self, name: str, width: int = 400, height: int = 200) -> bytes:
@@ -57,6 +66,19 @@ class Pictures:
         self, source: str, colour: str, height: int, cell: tuple[int, int] | None = None
     ) -> Picture | PictureError | None:
         self.formulas.append((source, colour, height, cell))
+        return self.there.get(source)
+
+    def draw(self, source: str, width: int, height: int, scale: float = 1.0) -> bytes:
+        """Add a diagram of this own size."""
+        pixels = round(width * scale), round(height * scale)
+        self.there[source] = Drawn(_png(*pixels), *pixels, scale)
+        self.new = True
+        return self.there[source].png
+
+    def diagram(
+        self, source: str, colour: str, background: str, height: int
+    ) -> Picture | PictureError | None:
+        self.diagrams.append((source, colour, background, height))
         return self.there.get(source)
 
     def poll(self) -> bool:
@@ -630,6 +652,198 @@ def test_a_formula_padded_to_whole_cells_is_shown_at_exactly_those(
     assert _page(cards, _note("$$x$$")).plots[0].size == Size(7, 3)
 
 
+# Diagrams
+
+FLOW = "graph LR\n  a --> b\n"
+FENCE = f"```mermaid\n{FLOW}```"
+
+
+def _looks(page: Page) -> list[str]:
+    return [to_ansi(row[1:]) for row in page.rows[1:]]
+
+
+def _as_code(cards: Cards, source: str, **settings: object) -> list[str]:
+    """How the text looks if its diagrams are code in some other language."""
+    other = source.replace("mermaid", "mermaids")
+    return _looks(_page(cards, _note(other, "other"), **settings))
+
+
+def test_a_diagram_is_drawn_in_its_place_at_its_own_size(cards: Cards, pictures: Pictures) -> None:
+    png = pictures.draw(FLOW, 200, 60, scale=2)
+    page = _page(cards, _note(f"Before\n\n{FENCE}\n\nafter"))
+    assert _body(page) == ["Before", "", "", "", "", "", "after"]
+    assert page.plots == [(png, 3, 4, Size(20, 3))]
+    assert pictures.diagrams[0] == (FLOW, COLOUR, "#000000", 18)
+    assert page.outputs[0].openable
+    assert "mermaid" in page.outputs[0].content
+
+
+def test_a_diagram_is_never_larger_than_its_room(cards: Cards, pictures: Pictures) -> None:
+    pictures.draw(FLOW, 1200, 200, scale=2)
+    assert _page(cards, _note(FENCE)).plots[0].size == Size(60, 5)
+    long = "graph TD\n"
+    pictures.draw(long, 200, 2000)
+    fence = f"```mermaid\n{long}```"
+    # 60 % of the pane, but no more than fits in a shortened text.
+    assert _page(cards, _note(fence, "b"), rows=20).plots[0].size.rows == 12
+    assert _page(cards, _note(fence, "c"), rows=90).plots[0].size.rows == 15
+
+
+@pytest.mark.parametrize("info", ["mermaid", "Mermaid", " MERMAID title=x"])
+def test_the_first_word_after_the_backticks_makes_a_diagram(
+    cards: Cards, pictures: Pictures, info: str
+) -> None:
+    pictures.draw(FLOW, 200, 60)
+    assert _page(cards, _note(f"```{info}\n{FLOW}```")).plots
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        f"```\n{FLOW}```",
+        f"```python\n{FLOW}```",
+        f"```text mermaid\n{FLOW}```",
+        f"```mermaids\n{FLOW}```",
+        f"````\n{FENCE}\n````",
+        "    graph LR",
+        "`mermaid`",
+        "```mermaid\n\n```",
+    ],
+)
+def test_other_code_stays_code(cards: Cards, pictures: Pictures, source: str) -> None:
+    pictures.draw(FLOW, 200, 60)
+    page = _page(cards, _note(f"a\n\n{source}\n\nb"))
+    assert pictures.diagrams == page.plots == []
+    assert not page.outputs[0].openable
+
+
+def test_a_diagram_in_a_list_and_a_quote(cards: Cards, pictures: Pictures) -> None:
+    pictures.draw(FLOW, 100, 40)
+    listed = _page(cards, _note("- one\n\n  ```mermaid\n  graph LR\n    a --> b\n  ```\n- two"))
+    assert [row.strip() for row in _body(listed) if row.strip()] == ["• one", "• two"]
+    assert [plot.column for plot in listed.plots] == [7]
+    quoted = _page(cards, _note("> one\n>\n> " + FENCE.replace("\n", "\n> "), "q"))
+    assert _body(quoted)[-2:] == ["▌", "▌"]
+    assert [plot.column for plot in quoted.plots] == [6]
+
+
+TEXTS = [
+    FENCE,
+    f"\n\n{FENCE}\n\n{FENCE}\n",
+    f"# A\n\n{FENCE}\nafter",
+    "- ```mermaid\n  graph LR\n    a --> b\n  ```\n- two",
+    "1. one\n   ```mermaid\n   graph LR\n\n   a --> b\n   ```",
+    "> one\n> ```mermaid\n> graph LR\n> a --> b\n> ```\n>\n> two",
+    "- > ```mermaid\n  > graph LR\n  > a --> b\n  > ```",
+    "```mermaid\n\n\n" + "a long line " * 20 + "\n\n\n```",
+    "```mermaid\n$$x$$\n```",
+    "```mermaid\nnever closed",
+    f"$$x$$\n\n{FENCE}",
+]
+
+
+@pytest.mark.parametrize("source", TEXTS)
+@pytest.mark.parametrize("width", [WIDTH, 24])
+def test_without_images_a_diagram_is_code_as_before(
+    cards: Cards, pictures: Pictures, source: str, width: int
+) -> None:
+    page = _page(cards, _note(source), cell=None, width=width)
+    assert _looks(page) == _as_code(cards, source, cell=None, width=width)
+    assert pictures.diagrams == []
+
+
+@pytest.mark.parametrize("source", TEXTS)
+def test_a_diagram_that_takes_too_long_is_only_code(
+    cards: Cards, pictures: Pictures, source: str
+) -> None:
+    card = _note(source)
+    _page(cards, card)
+    for asked, *_ in list(pictures.diagrams):
+        pictures.there[asked] = PictureError("it takes too long to draw")
+    assert _looks(_page(cards, card)) == _as_code(cards, source)
+
+
+@pytest.mark.parametrize(
+    "reason", ["the diagram is too long", "the diagram is too large", "cannot start the helper: x"]
+)
+def test_a_limit_is_no_fault_of_the_diagram(cards: Cards, pictures: Pictures, reason: str) -> None:
+    pictures.there[FLOW] = PictureError(reason)
+    assert _looks(_page(cards, _note(FENCE))) == _as_code(cards, FENCE)
+
+
+def test_a_broken_diagram_is_code_with_a_dim_line_that_says_why(
+    cards: Cards, pictures: Pictures
+) -> None:
+    pictures.there[FLOW] = PictureError("line 2: this is too odd")
+    page = _page(cards, _note(f"{FENCE}\n\nafter"))
+    assert _looks(page)[:2] == _as_code(cards, FENCE)
+    assert _body(page)[2:] == ["[line 2: this is too odd]", "", "after"]
+    assert _style(page, "line 2") == "dim"
+    assert not page.outputs[0].openable
+    quoted = _page(cards, _note("> " + FENCE.replace("\n", "\n> "), "q"))
+    assert _body(quoted)[-1] == "▌ [line 2: this is too odd]"
+    listed = _page(cards, _note("- ```mermaid\n  graph LR\n    a --> b\n  ```", "l"))
+    assert _body(listed)[-1] == "   [line 2: this is too odd]"
+
+
+def test_a_diagram_holds_its_place_when_its_size_is_known(cards: Cards, pictures: Pictures) -> None:
+    assert _body(_page(cards, _note(FENCE))) == ["drawing…"]
+    pictures.draw(FLOW, 200, 60, scale=2)
+    assert cards.poll()
+    near = _page(cards, _note(FENCE))
+    far = _page(cards, _note(FENCE), near=set())
+    assert _body(far) == ["drawing…", "", ""]
+    assert len(near.rows) == len(far.rows)
+
+
+def test_a_diagram_far_away_is_not_asked_for(cards: Cards, pictures: Pictures) -> None:
+    _page(cards, _note(FENCE), near=set())
+    assert pictures.diagrams == []
+
+
+def test_an_opened_diagram_fills_the_pane_or_scrolls(cards: Cards, pictures: Pictures) -> None:
+    def opened(width: int, height: int) -> Size:
+        source = f"graph LR\n  a --> b{width}x{height}\n"
+        pictures.draw(source, width, height, scale=2)
+        page = _page(cards, _note(f"```mermaid\n{source}```", source))
+        (plot,) = cards.full(page.outputs[0]).images
+        assert plot.column == 0
+        return plot.size
+
+    assert opened(100, 50) == Size(64, 16)  # as wide as the pane, with the number column
+    assert opened(100, 200) == Size(50, 50)  # as high as the pane
+    assert opened(300, 3000) == Size(30, 150)  # its own size
+    assert opened(1280, 6000) == Size(64, 150)  # as wide as the pane, not less
+
+
+def test_code_left_out_of_a_shortened_text_counts(cards: Cards, tmp_path: Path) -> None:
+    lines = "\n".join(f"- line {i}" for i in range(40))
+    source = f"{lines}\n\n{FENCE}\n\n{FENCE}"
+    page = _page(cards, _file(tmp_path, "a.md", source), cell=None)
+    # 40 lines, and twice a blank row and two of code; 29 rows are shown.
+    assert _body(page)[-1] == "… 17 more lines · z opens"
+
+
+@pytest.mark.parametrize("name", ["a.mmd", "a.mermaid", "A.MMD"])
+def test_a_diagram_file_is_one_diagram(
+    cards: Cards, pictures: Pictures, tmp_path: Path, name: str
+) -> None:
+    source = f"%% ```` \n\n{FLOW}"
+    png = pictures.draw(source, 200, 60)
+    card = _file(tmp_path, name, source)
+    page = _page(cards, card)
+    assert page.plots == [(png, 1, 4, Size(20, 3))]
+    assert page.outputs[0].openable
+    assert _body(_page(cards, card, cell=None)) == ["  %% ````", "", "  graph LR", "    a --> b"]
+    changed = _file(tmp_path, name, FLOW)
+    png = pictures.draw(FLOW, 100, 60)
+    assert [plot.png for plot in _page(cards, changed).plots] == [png]
+
+
+def test_an_empty_diagram_file_says_so(cards: Cards, tmp_path: Path) -> None:
+    assert _body(_page(cards, _file(tmp_path, "a.mmd", " \n"))) == ["[empty]"]
+
+
 # The place in an opened document
 
 
@@ -656,6 +870,9 @@ def test_every_row_of_a_document_is_found_again(
     (tmp_path / "a.png").write_bytes(b"x")
     pictures.add("a.png")
     text = "One\n\n![x](a.png)\n\n- two\n- ---\n\n$$x$$\n\n$$y$$\n\nthree\n\n![](a.png)"
+    text += f"\n\n{FENCE}\n\nfour\n\n```mermaid\nbroken\nhere\n```\n\nfive"
+    pictures.draw(FLOW, 200, 60)
+    pictures.there["broken\nhere\n"] = PictureError("line 1: no")
     full = cards.full(_page(cards, _file(tmp_path, "a.md", text)).outputs[0])
     for row in range(len(full.body)):
         assert cards.row_of(cards.spot(row)) == row

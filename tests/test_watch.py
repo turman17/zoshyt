@@ -10,6 +10,7 @@ import threading
 import time
 import zlib
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -37,12 +38,20 @@ def _png(width: int, height: int) -> bytes:
     )
 
 
+@dataclass(frozen=True)
+class Drawn(Picture):
+    """A diagram, with this many pixels for each pixel of its own size."""
+
+    scale: float = 1.0
+
+
 class Pictures:
     """Has only the pictures that a test puts there, by file name or by formula."""
 
     def __init__(self) -> None:
         self.there: dict[str, Picture | PictureError] = {}
         self.asked: set[str] = set()
+        self.backgrounds: set[str] = set()
         self.new = False
 
     def add(self, name: str, width: int = 400, height: int = 200) -> None:
@@ -54,6 +63,12 @@ class Pictures:
         return self.there.get(path.name)
 
     def formula(self, source: str, *_: object) -> Picture | PictureError | None:
+        return self.there.get(source)
+
+    def diagram(
+        self, source: str, colour: str, background: str, height: int
+    ) -> Picture | PictureError | None:
+        self.backgrounds.add(background)
         return self.there.get(source)
 
     def poll(self) -> bool:
@@ -139,7 +154,7 @@ def _add(root: Path, name: str, content: str | bytes) -> None:
 def test_an_empty_feed_says_what_will_appear(root: Path, show: Callable[..., FeedView]) -> None:
     view = show()
     text = " ".join(_text(view))
-    assert "Images and Markdown files appear" in text
+    assert "Images, diagrams and Markdown files appear" in text
     assert "`zoshyt post`" in text
     assert "project · card 0/0 · z open" in _text(view)[-1]
     _press(view, "j", "G", "z", "up", "x")
@@ -369,6 +384,45 @@ def test_an_opened_image_stays_until_its_new_version_is_drawn(
     pictures.add("a.png", 300, 300)
     view.poll()
     assert [plot[0] for plot in view.plots()] == [pictures.there["a.png"].png]
+
+
+# Diagrams
+
+
+def test_a_diagram_that_arrives_keeps_the_place_and_opens(
+    root: Path, pictures: Pictures, show: Callable[..., FeedView]
+) -> None:
+    source = "graph LR\n  a --> b\n"
+    _add(root, "plan.md", f"start\n\n```mermaid\n{source}```\n\nbetween\n\nend")
+    _notes(root, *"abcdef")
+    view = show()
+    _press(view, "g", *["down"] * 5)
+    assert "between" in _text(view)[0]
+    pictures.there[source] = Drawn(_png(400, 240), 400, 240, 2.0)  # 20 columns and 6 rows
+    pictures.new = True
+    _settle(view)
+    assert "between" in _text(view)[0]
+    _press(view, "g")
+    assert [part.columns for _, _, part in view.plots()] == [20]
+    _press(view, "z")
+    assert view.opened
+    assert view.plots()[0][2].columns > 20
+    assert pictures.backgrounds == {view.background}
+
+
+def test_a_changed_diagram_file_stays_open(
+    root: Path, pictures: Pictures, show: Callable[..., FeedView]
+) -> None:
+    for source, width in (("graph LR\n", 200), ("graph TD\n", 300)):
+        pictures.there[source] = Drawn(_png(width, 100), width, 100)
+    _add(root, "a.mmd", "graph LR\n")
+    view = show()
+    _press(view, "z")
+    assert view.plots()[0][0] == pictures.there["graph LR\n"].png
+    _add(root, "a.mmd", "graph TD\n")
+    _settle(view)
+    assert view.opened
+    assert view.plots()[0][0] == pictures.there["graph TD\n"].png
 
 
 # Runs

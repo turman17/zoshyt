@@ -47,6 +47,12 @@ def test_an_image_can_keep_its_own_size() -> None:
     assert fit_image(ImageSize(100, 50), 5, 50, CELL, enlarge_to=30).columns == 5
 
 
+def test_an_image_can_be_higher_than_the_pane() -> None:
+    size = fit_image(ImageSize(300, 3000), 80, 50, CELL, max_height=None, enlarge_to=0)
+    assert size == Size(columns=30, rows=150)
+    assert fit_image(ImageSize(5000, 1), 80, 50, CELL, max_height=None).rows == 1
+
+
 @pytest.mark.parametrize("image", [ImageSize(5000, 1), ImageSize(1, 5000)])
 @pytest.mark.parametrize(("column_width", "pane_rows"), [(1, 1), (3, 2), (80, 50)])
 def test_size_is_at_least_one_cell_and_never_exceeds_the_column(

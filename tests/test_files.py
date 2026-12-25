@@ -63,7 +63,7 @@ def wait_for(condition: Callable[[], object]) -> None:
 
 
 @pytest.mark.parametrize(
-    "name", "a.png a.jpg a.jpeg a.gif a.webp a.svg a.md a.markdown A.PNG".split()
+    "name", "a.png a.jpg a.jpeg a.gif a.webp a.svg a.md a.markdown a.mmd a.mermaid A.PNG".split()
 )
 def test_images_and_documents_are_shown(name: str) -> None:
     assert files.is_shown(Path("docs") / name)

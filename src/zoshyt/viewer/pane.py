@@ -178,7 +178,8 @@ class Pane:
         self._top: tuple[tuple[str, int], Spot | None] | None = None
         self._columns, self._lines, self.cell = 80, 24, None
         self.shade: str | None = None  # the background of code; set before the first resize
-        self.text_colour = "#dddddd"  # also set before, if it is needed
+        self.text_colour = "#dddddd"  # also set before, if it is needed,
+        self.background = "#000000"  # as is the terminal's own background
 
     @property
     def _pane_rows(self) -> int:

@@ -48,6 +48,7 @@ from zoshyt.viewer.texts import (
     Look,
     Sizes,
     Spot,
+    diagram_text,
     format_text,
     lay_out,
     note,
@@ -56,7 +57,8 @@ from zoshyt.viewer.texts import (
     spot_on,
 )
 
-_DOCUMENTS = (".md", ".markdown")
+_DIAGRAMS = (".mmd", ".mermaid")
+_DOCUMENTS = (".md", ".markdown", *_DIAGRAMS)
 _MAX_DOCUMENT = 2_000_000  # bytes
 # Longer texts are shortened to this many rows, pictures and the last line included.
 _DOCUMENT_ROWS = 30
@@ -99,7 +101,7 @@ class Cards:
         self._texts: dict[str, Formatted] = {}
         self._cards: dict[str, Card] = {}
         self._done: dict[str, _Done] = {}
-        self._settings = Frame(1, 0, 1, None, "")
+        self._settings = Frame(1, 0, 1, None, "", "")
         # Kept here because `Pictures` forgets: asking again for ever would never end.
         self._held: dict[Key, Found] = {}  # of the page
         self._opened: dict[Key, Found] = {}  # of the opened document
@@ -120,18 +122,21 @@ class Cards:
         cell: CellSize | None,
         colour: str,
         near: Collection[str] | None = None,
+        *,
+        background: str = "#000000",
     ) -> Page:
         """Lay out cards for a pane `width` columns wide, the number column included.
 
-        `cell` is None if the terminal cannot show images; `colour` is for formulas, such as
-        `#dddddd`. Only the cards whose ids are in `near` get their pictures, or all without it.
+        `cell` is None if the terminal cannot show images; `colour` is for formulas and
+        diagrams, such as `#dddddd`, and `background` is the terminal's. Only the cards whose ids
+        are in `near` get their pictures, or all without it.
         """
         cards = list(cards)
         width = max(1, width)
         gutter = max(3, len(str(len(cards)))) + 1
         if width < gutter + _MIN_TEXT_WIDTH:
             gutter = 0
-        settings = Frame(width - gutter, gutter, pane_rows, cell, colour)
+        settings = Frame(width - gutter, gutter, pane_rows, cell, colour, background)
         self._settings = settings
         self._cards = {card.id: card for card in cards}
         self._stamps = {
@@ -257,7 +262,7 @@ class Cards:
                 wanted[card.id] = _Job((card.id, None, width), width, note=card.note)
             elif path and self._stamps[self._path(card)] and _is_document(card.file):
                 key = (card.id, card.stamp, width, path)
-                wanted[card.id] = _Job(key, width, path=path)
+                wanted[card.id] = _Job(key, width, path=path, diagram=_is_diagram(card.file))
         self._texts = {name: text for name, text in self._texts.items() if name in wanted}
 
         self._wanted = sorted(
@@ -354,10 +359,12 @@ class Cards:
     def _lay(
         self, text: Formatted, card: Card, settings: Frame, look: Look, limit: int | None
     ) -> Laid:
+        """Lay out a text for the page, or without a limit, for an opened document."""
+
         def image_in(image: Image, pane_rows: int, room: int) -> Plot | list[Row]:
             return self._image_in(image, card, settings, pane_rows, look, room)
 
-        return lay_out(text, settings, look, image_in, limit)
+        return lay_out(text, settings, look, image_in, limit, opened=limit is None)
 
     def _image_in(
         self,
@@ -504,6 +511,7 @@ class _Job(NamedTuple):
     width: int
     note: str | None = None
     path: Path | None = None
+    diagram: bool = False  # whether the whole file is one
     run: tuple[Path, Card] | None = None  # the project and the card
 
 
@@ -590,6 +598,8 @@ def _format(job: _Job) -> Formatted:
         if len(data) > _MAX_DOCUMENT:
             return Formatted(job.key, problem=f"larger than {_MAX_DOCUMENT // 1_000_000} MB")
         source = data.decode("utf-8-sig", errors="replace")
+        if job.diagram:
+            source = diagram_text(source)
     return format_text(job.key, source, job.width)
 
 
@@ -600,6 +610,10 @@ def _format_output(key: tuple[object, ...], output: bytes | None) -> Formatted:
     if not full.body:
         return Formatted(key, problem="empty")
     return Formatted(key, rows=tuple(full.body), width=full.width)
+
+
+def _is_diagram(path: Path) -> bool:
+    return path.suffix.lower() in _DIAGRAMS
 
 
 def _is_document(path: Path) -> bool:

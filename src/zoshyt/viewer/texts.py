@@ -1,4 +1,4 @@
-"""Lay out texts with images and formulas in them: notes, documents and Markdown cells.
+"""Lay out texts with images, formulas and diagrams in them: notes, documents and Markdown cells.
 
 Texts are untrusted. Pictures are drawn elsewhere: until one is there, its place is held.
 """
@@ -42,6 +42,8 @@ _ENLARGED = 1.5
 # The size of the letters in a formula, as a part of the height of a row.
 _FORMULA_FONT = 0.9
 _MAX_SIZES = 5000
+# How the reasons begin that are not about a mistake in the diagram.
+_LIMITS = ("the diagram is too ", "it takes too long", "too many images", "cannot start the helper")
 
 # Stands for a formula while the text around it is formatted. No text has these characters:
 # Unicode reserves them for use inside a program, and they are removed from what is read.
@@ -50,7 +52,8 @@ _RESERVED = re.compile("[\ufdd0\ufdd1]")
 _ADDRESS = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:|//")
 _SOURCE = Style(color="cyan")
 
-# What `Pictures` is asked for: "image", path and stamp, or "formula" and its arguments.
+# What `Pictures` is asked for: the name of the method, "image", "formula" or "diagram", and its
+# arguments. The first of them, a path or a source, also stands for the picture's size.
 type Key = tuple[object, ...]
 type Found = Picture | PictureError
 
@@ -61,12 +64,19 @@ class Image(NamedTuple):
     address: str
 
 
+class Diagram(NamedTuple):
+    """A Mermaid diagram in a text."""
+
+    source: str
+
+
 class Place(NamedTuple):
     """Where a picture belongs in a text. The row there has only what is left of the picture."""
 
     row: int
     left: Row
-    what: Formula | Image
+    what: Formula | Image | Diagram
+    code: list[Row]  # whole rows to show for a diagram that is not drawn; else empty
 
 
 @dataclass(frozen=True, eq=False)
@@ -125,13 +135,14 @@ def row_of(text: Formatted, places: list[range], spot: Spot) -> int:
 
 
 class Frame(NamedTuple):
-    """What a text is laid out for. `colour` is for formulas, such as `#dddddd`."""
+    """What a text is laid out for. The colours are the terminal's, such as `#dddddd`."""
 
     width: int  # without the number column
     gutter: int  # the width of that column
     pane_rows: int
     cell: CellSize | None
-    colour: str
+    colour: str  # of its text
+    background: str
 
 
 class Laid(NamedTuple):
@@ -193,15 +204,14 @@ class Look:
             if self._left is not None and self._left <= 0:
                 return PictureError("too many images in one document")
             kind, *arguments = key
-            ask = self._pictures.image if kind == "image" else self._pictures.formula
-            found = ask(*arguments)
+            found = getattr(self._pictures, kind)(*arguments)
         if isinstance(found, Picture) and self._left is not None and key not in self._used:
             if len(found.png) > self._left:
                 self._left = 0  # the rest are left out too
                 return PictureError("too many images in one document")
             self._left -= len(found.png)
         if isinstance(found, Picture):
-            self._sizes.set(key, ImageSize(found.width, found.height))
+            self._sizes.set(key, _own_size(key, found))
             if not self._near:
                 found = None
         if found is not None:
@@ -219,8 +229,12 @@ def lay_out(
     look: Look,
     image_in: Callable[[Image, int, int], Plot | list[Row]] | None = None,
     limit: int | None = None,
+    *,
+    opened: bool = False,
 ) -> Laid:
     """Put the pictures of a text in place. With a limit, leave out the rows after it.
+
+    In an `opened` text, a small diagram fills the pane, and a long one has its own size.
 
     `image_in` returns an image of the text at row and column 0, or the rows to show instead, for
     a pane of so many rows and a room of so many columns. A text without images needs none.
@@ -232,7 +246,7 @@ def lay_out(
     pane_rows = frame.pane_rows
     if limit is not None:
         pane_rows = min(pane_rows, int(_PICTURE_ROWS / MAX_PLOT_HEIGHT))
-    for row, left, what in text.places:
+    for row, left, what, code in text.places:
         rows += text.rows[at:row]
         at = row
         if limit is not None and len(rows) > limit:
@@ -241,14 +255,25 @@ def lay_out(
         room = max(1, frame.width - column)
         if isinstance(what, Formula):
             shown = _formula(look, what, frame, pane_rows, room)
+        elif isinstance(what, Diagram):
+            if opened:
+                room += frame.gutter  # which an opened text does not have
+            shown = _diagram(look, what, frame, pane_rows, room, opened)
         else:
             shown = image_in(what, pane_rows, room)
-        if isinstance(shown, Plot):
-            images += isinstance(what, Image)
-            plots.append(shown._replace(row=len(rows), column=column))
-            shown = [[] for _ in range(shown.size.rows)]
-        places.append(range(len(rows), len(rows) + len(shown)))
-        rows += _beside(left, column, shown)
+        start = len(rows)
+        if isinstance(shown, PictureError):
+            rows += code
+            if shown.reason:
+                why = note(f"[{shown.reason}]", max(1, frame.width - column))
+                rows += _beside(left, column, [[], *why])[-len(why) :]
+        else:
+            if isinstance(shown, Plot):
+                images += not isinstance(what, Formula)
+                plots.append(shown._replace(row=start, column=column))
+                shown = [[] for _ in range(shown.size.rows)]
+            rows += _beside(left, column, shown)
+        places.append(range(start, len(rows)))
         at = row + 1
     rows += text.rows[at:]
     if limit is None or len(rows) <= limit:
@@ -258,7 +283,8 @@ def lay_out(
         if plot.row < cut < plot.row + plot.size.rows:
             cut = plot.row
     kept = [plot for plot in plots if plot.row < cut]
-    more = more_row(len(rows) - cut, "line", frame.width)
+    code_rows = sum(max(0, len(place.code) - 1) for place in text.places[len(places) :])
+    more = more_row(len(rows) - cut + code_rows, "line", frame.width)
     return Laid(rows[:cut] + more, kept, True, images > 0, places)
 
 
@@ -313,6 +339,34 @@ def _formula_size(pixels: ImageSize, room: int, max_rows: int, cell: CellSize) -
     return Size(min(columns, room), min(rows, max_rows))
 
 
+def _diagram(
+    look: Look, diagram: Diagram, frame: Frame, pane_rows: int, room: int, opened: bool
+) -> Plot | list[Row] | PictureError:
+    """The diagram, or an error if its code is to be shown, with the reason if it is broken."""
+    if frame.cell is None:
+        return PictureError("")
+    height = max(1, round(frame.cell.height * _FORMULA_FONT))
+    key = ("diagram", diagram.source, frame.colour, frame.background, height)
+    found = look.at(key)
+    if isinstance(found, PictureError):
+        return PictureError("") if found.reason.startswith(_LIMITS) else found
+    own = _own_size(key, found) if found else look.size(key)
+    if own is None:
+        return note("drawing…", room)
+    size = fit_image(own, room, pane_rows, frame.cell, enlarge_to=0)
+    if opened:
+        whole = fit_image(own, room, pane_rows, frame.cell, max_height=1.0)
+        long = fit_image(own, room, pane_rows, frame.cell, max_height=None, enlarge_to=0)
+        size = max(whole, long)
+    return Plot(found.png, 0, 0, size) if found else _held_place(size, room)
+
+
+def _own_size(key: Key, found: Picture) -> ImageSize:
+    """The size to lay a picture out for: a diagram has more pixels than that, to be sharp."""
+    scale = found.scale if key[0] == "diagram" else 1
+    return ImageSize(max(1, round(found.width / scale)), max(1, round(found.height / scale)))
+
+
 def _held_place(size: Size, room: int) -> list[Row]:
     return [*note("drawing…", room), *([] for _ in range(size.rows - 1))]
 
@@ -333,12 +387,23 @@ def _beside(left: Row, column: int, rows: list[Row]) -> list[Row]:
 # Formatting
 
 
+def diagram_text(source: str) -> str:
+    """Return a Markdown text that has only this diagram."""
+    source = clean(source)
+    if not source.strip():
+        return ""
+    longest = max(map(len, re.findall("`+", source)), default=0)
+    fence = "`" * max(3, longest + 1)
+    return f"{fence}mermaid\n{source.removesuffix('\n')}\n{fence}"
+
+
 def format_text(
     key: tuple[object, ...], source: str, width: int, *, images: bool = True
 ) -> Formatted:
-    """Format Markdown, and find its formulas and images. The key is kept for the caller.
+    """Format Markdown, and find its formulas, images and diagrams. The key is for the caller.
 
-    Without `images`, they are only named, as in any other Markdown of a notebook.
+    Without `images`, those are only named, and diagrams are code, as in any other Markdown of a
+    notebook.
     """
     source = _RESERVED.sub("", clean(source))
     if not source.strip():
@@ -352,27 +417,34 @@ def format_text(
             pieces.append(piece)
     marks = _Marks(found, images)
     rows, places, letters = [], [], []
+    codes: dict[int, list[Row]] = {}  # of diagrams, by their number
     count = 0
     for row in markdown_rows("".join(pieces), width, marks.set, source):
-        if (at := picture_at(row)) is not None:
-            left = row[: at[0]]
-            places.append(Place(len(rows), left, marks.found[at[1]]))
-            row = left
-        elif not rows and not "".join(segment.text for segment in row).strip():
+        if not rows and not "".join(segment.text for segment in row).strip():
             continue  # rich begins a list with a blank row
+        if (at := picture_at(row)) is not None:
+            index, number = at
+            if number in codes:
+                codes[number].append(row)
+                continue
+            what = marks.found[number]
+            code = codes[number] = [row] if isinstance(what, Diagram) else []
+            row = row[:index]
+            places.append(Place(len(rows), row, what, code))
         rows.append(row)
         letters.append(count)
         count += sum(map(str.isalnum, "".join(segment.text for segment in row)))
-    width = max(map(Segment.get_line_length, rows), default=0)
+    shown = [*rows, *(row for code in codes.values() for row in code)]
+    width = max(map(Segment.get_line_length, shown), default=0)
     return Formatted(key, source, tuple(rows), tuple(places), width, tuple(letters))
 
 
 class _Marks:
-    """Puts a "picture" token where a formula was, and below each paragraph with images."""
+    """Puts a "picture" token where a formula or diagram was, and below paragraphs with images."""
 
     def __init__(self, formulas: list[Formula], images: bool) -> None:
         self._images = images
-        self.found: list[Formula | Image] = list(formulas)
+        self.found: list[Formula | Image | Diagram] = list(formulas)
 
     def set(self, tokens: list[Token]) -> list[Token]:
         marked: list[Token] = []
@@ -392,6 +464,11 @@ class _Marks:
             elif token.type == "paragraph_close" and marked and marked[-1].type == "picture":
                 continue  # of the formula
             token.content = self._restore(token.content)
+            if self._images and _is_diagram(token):
+                code = token
+                token = self._mark(len(self.found))
+                token.content, token.info = code.content, code.info
+                self.found.append(Diagram(code.content))
             marked.append(token)
             if waiting and token.type.endswith("_close") and not in_table:
                 marked += waiting
@@ -420,6 +497,13 @@ class _Marks:
     def _restore(self, text: str) -> str:
         """Put back formulas that turned out to be inside something else, such as code."""
         return _PLACE.sub(lambda place: self.found[int(place[1])].source, text)
+
+
+def _is_diagram(token: Token) -> bool:
+    """Whether this is a code block that says `mermaid` first, and is not empty."""
+    if token.type != "fence" or not token.content.strip():
+        return False
+    return token.info.lower().split()[:1] == ["mermaid"]
 
 
 # Notebooks
@@ -452,13 +536,14 @@ class Formulas:
         cell: CellSize | None,
         colour: str,
         near: Collection[str] | None = None,
+        background: str = "#000000",
     ) -> dict[str, Laid]:
         """Lay out those of a notebook's Markdown cells, given as id and source, with formulas.
 
         A cell that did not change gives the same object again. Only the formulas of cells whose
-        ids are in `near` are drawn, or all without it. `cell` and `colour` are as in `Frame`.
+        ids are in `near` are drawn, or all without it. `cell` and the colours are as in `Frame`.
         """
-        frame = Frame(width, 0, pane_rows, cell, colour)
+        frame = Frame(width, 0, pane_rows, cell, colour, background)
         held, self._held = self._held, {}
         self._cells = {
             name: self._cell(

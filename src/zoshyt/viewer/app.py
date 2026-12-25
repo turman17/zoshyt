@@ -402,6 +402,7 @@ class View(Pane):
             folded,
             shade=self.shade,
             text_colour=self.text_colour,
+            background=self.background,
             near=self._near,
         )
 
@@ -757,6 +758,7 @@ def _loop(
         colour, more = detect_text_colour(in_fd, out_fd)
         typed += more
         view.text_colour = _text_colour(colour, background)
+        view.background = _background(background, view.text_colour)
     _fit_terminal(view, out_fd, cell)
     next_poll = 0.0
     while True:
@@ -813,6 +815,18 @@ def _text_colour(
     if colour is None:
         is_light = background is not None and sum(background) >= 3 * 128
         return "#222222" if is_light else "#dddddd"
+    return _hex(colour)
+
+
+def _background(background: tuple[int, int, int] | None, text_colour: str) -> str:
+    """The terminal's background, or one on which its text can be read."""
+    if background is None:
+        is_light = sum(bytes.fromhex(text_colour[1:])) >= 3 * 128
+        return "#000000" if is_light else "#ffffff"
+    return _hex(background)
+
+
+def _hex(colour: tuple[int, int, int]) -> str:
     return "#" + "".join(f"{part:02x}" for part in colour)
 
 

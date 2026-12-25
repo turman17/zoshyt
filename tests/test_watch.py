@@ -64,19 +64,6 @@ class Pictures:
         pass
 
 
-def _allowed(root: Path, card: Card) -> Path | None:
-    """What `feed.allowed` does for a project without posts from this user."""
-    path = Path(os.path.realpath(root / card.file))
-    return path if path.is_relative_to(os.path.realpath(root)) else None
-
-
-@pytest.fixture(autouse=True)
-def allowed(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Only until the real one is merged."""
-    if not hasattr(feed, "allowed"):
-        monkeypatch.setattr(feed, "allowed", _allowed, raising=False)
-
-
 @pytest.fixture
 def root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("JUPYTER_RUNTIME_DIR", str(tmp_path / "runtime"))
@@ -446,9 +433,6 @@ class Terminal:
         self.master, slave = os.openpty()
         fcntl.ioctl(self.master, termios.TIOCSWINSZ, struct.pack("4H", 30, 80, 0, 0))
         code = f"{setup}\nimport sys\nfrom pathlib import Path\nfrom zoshyt.viewer import watch\n"
-        # Only until the real one is merged; `_allowed` does the same in this process.
-        code += "from zoshyt import feed\nif not hasattr(feed, 'allowed'):\n"
-        code += "    feed.allowed = lambda root, card: (root / card.file).resolve()\n"
         code += "sys.exit(watch.open(Path(sys.argv[1])))"
         self.process = subprocess.Popen(
             [sys.executable, "-c", code, str(folder)],

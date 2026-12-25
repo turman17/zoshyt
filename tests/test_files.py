@@ -194,6 +194,41 @@ def test_a_file_that_never_settles_does_not_hold_back_many_others(repo: Path) ->
     assert cards(repo) == [20]
 
 
+def test_a_late_look_does_not_bring_back_an_older_stamp(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    late = opened(repo)
+    write(repo / "a.md")
+    late.look()
+    real = late._find
+
+    def find() -> dict[str, os.stat_result]:
+        found = real()
+        write(repo / "a.md", "newer")
+        feed.add_file(repo, repo / "a.md", files.stamp(repo / "a.md"))
+        return found
+
+    monkeypatch.setattr(late, "_find", find)
+    late.look()
+    monkeypatch.undo()
+    assert [card.stamp for card in feed.load(repo)] == [files.stamp(repo / "a.md")]
+    write(repo / "a.md", "newest!")
+    settle(late)
+    assert [card.stamp for card in feed.load(repo)] == [files.stamp(repo / "a.md")]
+
+
+def test_many_files_at_once_update_the_cards_that_are_there(repo: Path) -> None:
+    watcher = opened(repo)
+    write(repo / "docs" / "a.md")
+    settle(watcher)
+    write(repo / "docs" / "a.md", "newer")
+    for number in range(20):
+        write(repo / f"{number}.md")
+    settle(watcher)
+    assert cards(repo) == ["docs/a.md", 21]
+    assert feed.load(repo)[0].stamp == files.stamp(repo / "docs" / "a.md")
+
+
 # Which files are found
 
 
@@ -234,6 +269,17 @@ def test_outside_git_the_folders_of_tools_are_skipped(folder: Path) -> None:
         write(folder / name / "deep" / "a.md")
     settle(watcher)
     assert cards(folder) == ["docs/deep/a.md"]
+
+
+def test_outside_git_other_repositories_are_skipped(folder: Path) -> None:
+    watcher = opened(folder)
+    write(folder / "docs" / "a.md")
+    write(folder / "docs" / "repo" / "sub" / "b.md")
+    git(folder / "docs" / "repo", "init", "-q")
+    write(folder / "worktree" / "c.md")
+    write(folder / "worktree" / ".git", "gitdir: /elsewhere")
+    settle(watcher)
+    assert cards(folder) == ["docs/a.md"]
 
 
 @pytest.mark.parametrize("in_git", [True, False])
@@ -344,6 +390,29 @@ def test_a_missing_git_is_a_problem(repo: Path, monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setenv("PATH", str(repo))
     watcher = opened(repo)
     assert watcher.problem == "git is not installed"
+
+
+def test_a_git_that_hangs_is_given_up_and_tried_again(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    watcher = opened(repo)
+    write(repo / "a.md")
+    programs = repo.parent / "bin"
+    pid = repo.parent / "pid"
+    # The other program keeps the output open after git was killed.
+    write(programs / "git", f'#!/bin/sh\nsleep 8 &\necho $$ > "{pid}"\nexec sleep 60\n')
+    (programs / "git").chmod(0o755)
+    monkeypatch.setattr(files, "_GIT_SECONDS", 1)
+    with monkeypatch.context() as patch:
+        patch.setenv("PATH", f"{programs}{os.pathsep}{os.environ['PATH']}")
+        started = time.monotonic()
+        watcher.look()
+        assert time.monotonic() - started < 5
+    assert watcher.problem == "git took longer than 1 seconds; trying again later"
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pid.read_text()), 0)
+    settle(watcher)
+    assert cards(repo) == ["a.md"]
 
 
 @pytest.mark.parametrize("in_git", [True, False])

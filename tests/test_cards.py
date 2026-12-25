@@ -63,19 +63,6 @@ class Pictures:
         return new
 
 
-def _allowed(root: Path, card: Card) -> Path | None:
-    """What `feed.allowed` does for a project without posts from this user."""
-    path = Path(os.path.realpath(root / card.file))
-    return path if path.is_relative_to(os.path.realpath(root)) else None
-
-
-@pytest.fixture(autouse=True)
-def allowed(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Only until the real one is merged."""
-    if not hasattr(feed, "allowed"):
-        monkeypatch.setattr(feed, "allowed", _allowed, raising=False)
-
-
 @pytest.fixture
 def pictures() -> Pictures:
     return Pictures()
@@ -605,7 +592,7 @@ def test_a_file_that_is_not_allowed_is_never_read(
 ) -> None:
     pictures.add("secret.png")
     card = _file(tmp_path, name, "secret")
-    monkeypatch.setattr(feed, "allowed", lambda root, card: None, raising=False)
+    monkeypatch.setattr(feed, "allowed", lambda root, card: None)
     monkeypatch.setattr(module, "_read_file", lambda *_: pytest.fail("read"))
     page = _page(cards, card)
     assert _body(page) == ["[outside the project · zoshyt post shows it]"]

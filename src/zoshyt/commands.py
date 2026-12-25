@@ -4,6 +4,7 @@ The reader is usually a coding agent, so the output is compact plain text.
 """
 
 import base64
+import json
 import os
 import re
 import shlex
@@ -79,7 +80,12 @@ def _show_card(folder: Path) -> int:
     if card.note is not None:
         text = card.note.rstrip("\n")
     elif card.file is not None:
+        if feed.allowed(root, card) is None:
+            message = "the selected file is outside the project; `zoshyt post` it to allow it"
+            raise NotebookError(f"{folder}: {message}")
         text = str(root / card.file)
+        if "\n" in text or plain(text) != text:
+            text = json.dumps(text)  # so that the path can be recovered
     else:
         text = f"{card.count} files changed"
     # A note or a file name can hold what UTF-8 cannot.

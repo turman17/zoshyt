@@ -1,6 +1,9 @@
 """The whole program: the installed `zoshyt` commands and viewer together on a real kernel."""
 
+import base64
+import io
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -9,7 +12,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
-from PIL import Image
+from PIL import Image, ImageColor
 from test_app import Pane
 
 from zoshyt import feed, kernel, selection, store
@@ -355,6 +358,22 @@ def wait_until(condition: Callable[[], bool], seconds: float) -> None:
         time.sleep(0.02)
 
 
+def wait_for_image(pane: Pane, colour: str) -> None:
+    """Wait until an image that is all in this colour is placed, not only sent."""
+    upload = rb"\x1b_Ga=t,f=100,i=(\d+),m=[01],q=2;(.*?)\x1b\\((?:\x1b_Gm=[01],q=2;.*?\x1b\\)*)"
+
+    def is_placed() -> bool:
+        for number, first, rest in re.findall(upload, pane.output):
+            data = first + b"".join(re.findall(rb"\x1b_Gm=[01],q=2;(.*?)\x1b\\", rest))
+            with Image.open(io.BytesIO(base64.b64decode(data))) as image:
+                colours = image.convert("RGB").getcolors()
+            if colours and [c for _, c in colours] == [ImageColor.getrgb(colour)]:
+                return b"a=p,i=%s," % number in pane.output
+        return False
+
+    pane._read(is_placed, f"a {colour} image")
+
+
 def wait_for_selected(project: Path, text: str) -> None:
     """Wait until `show --selected` prints this."""
     wait_until(lambda: zoshyt("show", project, "--selected") == (0, f"{text}\n", ""), 5)
@@ -373,7 +392,7 @@ def test_watch_shows_what_the_agent_makes(project: Path, start: Callable[..., Pa
     plot = project / "plot.png"
     write_image(plot, "red")
     pane.wait_for(b"plot.png")
-    pane.wait_for(b"a=p")
+    wait_for_image(pane, "red")
     wait_for_selected(project, str(plot.resolve()))
 
     ignored = project / "build" / "secret.png"

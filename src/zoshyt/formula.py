@@ -138,7 +138,8 @@ def _formula_block(state: StateBlock, first: int, end: int, silent: bool) -> boo
     elif text.startswith("\\["):
         found = _until(state, first, end, text, "\\]")
     elif text.startswith(("$", "\\(")):
-        match = _formula_at(_SINGLE if text[0] == "$" else _ROUND, text, 0)
+        # Alone on its line it is no price, so there may be spaces inside.
+        match = (_SINGLE if text[0] == "$" else _ROUND).match(text)
         found = (match[1], first) if match and match.end() == len(text) else None
     else:
         return False

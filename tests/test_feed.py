@@ -3,6 +3,7 @@
 import dataclasses
 import json
 import os
+import stat
 import subprocess
 import sys
 import time
@@ -10,8 +11,8 @@ from pathlib import Path
 
 import pytest
 
-from zoshyt import feed
-from zoshyt.feed import FeedError
+from zoshyt import feed, files
+from zoshyt.feed import Card, FeedError
 
 STAMP = (1, 2, 3)
 LATER = (4, 5, 6)
@@ -27,7 +28,8 @@ for number in range(20):
 
 
 @pytest.fixture
-def root(tmp_path: Path) -> Path:
+def root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    monkeypatch.setenv("JUPYTER_RUNTIME_DIR", str(tmp_path / "runtime"))
     folder = tmp_path.resolve() / "project"
     folder.mkdir()
     return folder
@@ -249,6 +251,7 @@ def test_only_the_last_200_cards_are_kept(root: Path) -> None:
         line_of(time=1e300),
         line_of(note=None),
         line_of(note=5),
+        line_of(note="a" * 100_001),
         line_of(count=3),
         line_of(note=None, count=0),
         line_of(note=None, count="3"),
@@ -377,3 +380,176 @@ def test_a_missing_project_is_a_short_error(root: Path) -> None:
 def test_the_feed_does_not_load_the_notebook_libraries() -> None:
     code = "import sys, zoshyt.feed; sys.exit('nbformat' in sys.modules)"
     subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def test_the_later_card_wins_when_an_id_is_repeated(root: Path) -> None:
+    first = feed.add_note(root, "a")
+    append(root, line_of(note="b"))
+    append(root, line_of(id=first.id, note="c"))
+    assert notes(root) == ["b", "c"]
+    feed.add_note(root, "d")
+    assert notes(root) == ["b", "c", "d"]
+    assert len(feed.feed_path(root).read_bytes().splitlines()) == 3
+
+
+def test_a_feed_that_grows_while_it_is_read_is_not_read_whole(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    feed.add_note(root, "a" * 2000)
+    monkeypatch.setattr(feed, "_MAX_BYTES", 1000)
+    real = os.fstat
+
+    def smaller(fd: int) -> os.stat_result:
+        info = list(real(fd))
+        info[stat.ST_SIZE] = 10
+        return os.stat_result(info)
+
+    monkeypatch.setattr(os, "fstat", smaller)
+    with pytest.raises(FeedError, match="larger than"):
+        feed.load(root)
+
+
+def test_only_the_last_lines_are_parsed(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    feed.add_note(root, "a")
+    parsed = []
+    real = feed._parse
+    monkeypatch.setattr(feed, "_parse", lambda line: parsed.append(line) or real(line))
+    with feed.feed_path(root).open("ab") as f:
+        f.write(b"\n \n" * 100_000)
+    feed.load(root)
+    assert len(parsed) <= 1  # blank lines are skipped
+    parsed.clear()
+    with feed.feed_path(root).open("ab") as f:
+        f.write(b"damaged\n" * 5000)
+    feed.load(root)
+    assert len(parsed) == 1000
+    parsed.clear()
+    for number in range(300):
+        append(root, line_of(id=str(number)))
+    assert len(feed.load(root)) == len(parsed) == 200
+
+
+# Files that were changed, as the watcher reports them
+
+
+def test_a_file_that_changed_since_it_was_seen_is_not_added(root: Path) -> None:
+    path = root / "a.md"
+    path.write_text("old")
+    old = files.stamp(path)
+    path.write_text("newer")
+    card = feed.add_file(root, path, files.stamp(path))
+    assert feed.add_file(root, path, old, automatic=True) is None
+    assert feed.load(root) == [card]
+    path.unlink()
+    assert feed.add_file(root, path, card.stamp, automatic=True) is None
+
+
+def test_a_count_updates_the_cards_of_its_files_in_place(root: Path) -> None:
+    for name in ("a.md", "b.md", "c.md"):
+        (root / name).write_text("old")
+        feed.add_file(root, root / name, files.stamp(root / name))
+    old = feed.load(root)
+    (root / "a.md").write_text("newer")
+    (root / "b.md").write_text("newer")
+    seen = {root / name: files.stamp(root / name) for name in ("a.md", "b.md", "new.md")}
+    (root / "b.md").write_text("newest")  # so what was seen is old
+    feed.add_count(root, 34, seen)
+    a, b, c, count = feed.load(root)
+    assert a == dataclasses.replace(old[0], stamp=files.stamp(root / "a.md"))
+    assert [b, c] == old[1:]
+    assert count.count == 34
+
+
+def test_a_count_that_is_there_already_still_updates_the_cards(root: Path) -> None:
+    path = root / "a.md"
+    path.write_text("old")
+    feed.add_file(root, path, files.stamp(path))
+    count = feed.add_count(root, 34)
+    path.write_text("newer")
+    assert feed.add_count(root, 34, {path: files.stamp(path)}) == count
+    assert [card.stamp for card in feed.load(root)] == [files.stamp(path), None]
+
+
+# What may be read
+
+
+def test_files_inside_the_project_are_allowed(root: Path) -> None:
+    (root / "link.png").symlink_to(root / "a.png")
+    for name in ("a.png", "link.png", "sub/../a.png"):
+        assert feed.allowed(root, Card("x", 1, file=Path(name))) == root / "a.png"
+    link = root.parent / "link"
+    link.symlink_to(root)
+    assert feed.allowed(link, Card("x", 1, file=Path("a.png"))) == root / "a.png"
+    assert feed.allowed(root, Card("x", 1, note="a")) is None
+
+
+def test_a_cloned_feed_cannot_show_files_from_outside(root: Path) -> None:
+    outside = root.parent / "project-2" / "secret.png"
+    (root / "link.png").symlink_to(outside)
+    (root / "folder").symlink_to(outside.parent)
+    for name in (outside, "../project-2/secret.png", "link.png", "folder/secret.png"):
+        assert feed.allowed(root, Card("x", 1, file=Path(name))) is None
+
+
+@pytest.mark.parametrize("name", ["../secret.png", "link.png"])
+def test_a_posted_file_from_outside_is_allowed_in_this_project_only(root: Path, name: str) -> None:
+    outside = root.parent / "secret.png"
+    (root / "link.png").symlink_to(outside)
+    other = root.parent / "other"
+    other.mkdir()
+    feed.add_file(root, root / name, STAMP)
+    card = feed.load(root)[0]
+    assert feed.allowed(root, card) == outside
+    assert feed.allowed(other, Card("x", 1, file=outside)) is None
+    if name == "link.png":
+        (root / name).unlink()
+        (root / name).symlink_to(root.parent / "another.png")
+        assert feed.allowed(root, card) is None
+
+
+def test_the_watcher_allows_nothing(root: Path) -> None:
+    outside = root.parent / "secret.png"
+    outside.write_text("x")
+    (root / "link.png").symlink_to(outside)
+    card = feed.add_file(root, root / "link.png", files.stamp(outside), automatic=True)
+    assert feed.allowed(root, card) is None
+
+
+def test_posting_a_file_that_has_a_card_already_allows_it(root: Path) -> None:
+    outside = root.parent / "secret.png"
+    feed.add_note(root, "a")
+    append(root, line_of(note=None, file=str(outside), stamp=STAMP))
+    assert feed.allowed(root, feed.load(root)[1]) is None
+    feed.add_file(root, outside, STAMP)
+    assert feed.allowed(root, feed.load(root)[1]) == outside
+
+
+def test_the_list_of_posted_files_is_private_and_read_only_when_it_changed(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    names = [Path(os.fsdecode(b"/caf\xe9 \n.png")), Path("/b.png")]
+    cards = [feed.add_file(root, name, STAMP) for name in names]
+    (file,) = (root.parent / "runtime" / "zoshyt").iterdir()
+    assert stat.S_IMODE(file.stat().st_mode) == 0o600
+    assert stat.S_IMODE(file.parent.stat().st_mode) == 0o700
+    assert [feed.allowed(root, card) for card in cards] == names
+    monkeypatch.setattr(json, "loads", lambda _: pytest.fail("read again"))
+    assert [feed.allowed(root, card) for card in cards] == names
+    monkeypatch.undo()
+    monkeypatch.setenv("JUPYTER_RUNTIME_DIR", str(root.parent / "runtime"))
+    third = feed.add_file(root, Path("/c.png"), STAMP)
+    assert feed.allowed(root, third) == Path("/c.png")
+    for damaged in (b"\xff", b"{", b"5", b"[5]"):
+        file.write_bytes(damaged)
+        assert feed.allowed(root, third) is None
+    feed.add_file(root, Path("/c.png"), STAMP)
+    assert feed.allowed(root, third) == Path("/c.png")
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="file names differ in case")
+def test_the_project_can_be_spelled_in_another_case(root: Path) -> None:
+    other = root.with_name("PROJECT")
+    if not other.exists():
+        pytest.skip("this disk tells the names apart")
+    card = feed.add_file(root, Path("/b.png"), STAMP)
+    assert feed.allowed(other, card) == Path("/b.png")

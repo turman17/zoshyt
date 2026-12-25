@@ -11,14 +11,16 @@ import subprocess
 import threading
 import time
 from collections.abc import Iterable, Iterator
+from contextlib import suppress
 from pathlib import Path
 
 from zoshyt import feed
-from zoshyt.feed import FeedError, Stamp
+from zoshyt.feed import FeedError, Stamp, stamp_of
 from zoshyt.text import plain
 
 PAUSE = 1.0  # seconds between two looks
 _MANY = 10  # more files than this at once are one line
+_GIT_SECONDS = 30  # until git is given up; the next look tries again
 _PATIENCE = 5  # looks to wait for the rest of many files
 _SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".md", ".markdown"}
 _TOOL_FOLDERS = {"node_modules", "venv", "__pycache__"}  # hidden ones are skipped anyway
@@ -53,7 +55,7 @@ def is_shown(path: Path) -> bool:
 def stamp(path: Path) -> Stamp | None:
     """Return what changes whenever the file does; None if it is not a readable regular file."""
     info = _regular(path)
-    return _stamp(info) if info else None
+    return stamp_of(info) if info else None
 
 
 def pause_after(seconds: float) -> float:
@@ -118,8 +120,8 @@ class Watcher:
         if self._known is None:
             # The first look can be slow. A change during it shows in the ctime, which, unlike
             # the mtime, is also new for a file that was moved here.
-            self._known = {n: _stamp(i) for n, i in found.items() if i.st_ctime_ns < self._made}
-        current = {name: _stamp(info) for name, info in found.items()}
+            self._known = {n: stamp_of(i) for n, i in found.items() if i.st_ctime_ns < self._made}
+        current = {name: stamp_of(info) for name, info in found.items()}
         changed = {
             name: new
             for name, new in current.items()
@@ -132,12 +134,16 @@ class Watcher:
             return
         self._waited = 0
         if len(ready) > _MANY:
-            feed.add_count(self._root, len(ready))
-            self._known.update((name, changed[name]) for name in ready)
+            stamps = {name: changed[name] for name in ready}
+            by_path = {self._folder / name: new for name, new in stamps.items()}
+            feed.add_count(self._root, len(ready), by_path)
+            self._known.update(stamps)
             return
         for name in sorted(ready, key=lambda name: found[name].st_mtime_ns):
-            feed.add_file(self._root, self._folder / name, changed[name])
-            self._known[name] = changed[name]
+            path, new = self._folder / name, changed[name]
+            # None if it has changed meanwhile, which the next look will see.
+            if feed.add_file(self._root, path, new, automatic=True) is not None:
+                self._known[name] = new
 
     def _is_inside(self, name: str) -> bool:
         """Return whether the file is really in the folder, not behind a link that leads out."""
@@ -175,7 +181,18 @@ class Watcher:
                 )
             except FileNotFoundError:
                 raise _Problem("git is not installed") from None
-        output, errors = self._git.communicate()
+        try:
+            output, errors = self._git.communicate(timeout=_GIT_SECONDS)
+        except subprocess.TimeoutExpired:
+            self._git.kill()
+            # Not for long: it can hang in a network folder, or have left a program behind.
+            with suppress(subprocess.TimeoutExpired):
+                self._git.communicate(timeout=1)
+            self._git.poll()  # so that it does not stay as a dead process
+            self._git.stdout.close()
+            self._git.stderr.close()
+            message = f"git took longer than {_GIT_SECONDS} seconds; trying again later"
+            raise _Problem(message) from None
         if self._git.returncode != 0:
             lines = plain(errors.decode(errors="replace")).strip().splitlines()
             raise _Problem(lines[0] if lines else f"git failed ({self._git.returncode})")
@@ -185,6 +202,9 @@ class Watcher:
         for folder, folders, names in os.walk(self._folder):
             if self._closed.is_set():
                 return
+            if ".git" in folders or ".git" in names:  # another repository, or a worktree
+                folders.clear()
+                continue
             folders[:] = [f for f in folders if f not in _TOOL_FOLDERS and not f.startswith(".")]
             for name in names:
                 yield os.path.relpath(os.path.join(folder, name), self._folder)
@@ -204,7 +224,3 @@ def _regular(path: Path) -> os.stat_result | None:
     except OSError:  # deleted, or a broken link
         return None
     return info if stat.S_ISREG(info.st_mode) else None
-
-
-def _stamp(info: os.stat_result) -> Stamp:
-    return info.st_mtime_ns, info.st_size, info.st_ino

@@ -3,17 +3,21 @@
 One JSON object per line, oldest first. Every change locks, re-reads and atomically replaces the
 file, so a reader never sees a partial file and several panes and `zoshyt post` lose nothing.
 The folder may come with a cloned project, so its content is untrusted and links are not followed.
+Which files outside the project may be shown is therefore kept elsewhere, where only the user
+can write: in zoshyt's runtime folder.
 """
 
 import errno
 import fcntl
+import hashlib
 import json
 import os
 import re
 import stat
+import sys
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -21,6 +25,8 @@ from pathlib import Path
 MAX_CARDS = 200
 MAX_NOTE = 100_000  # characters
 _MAX_BYTES = 32 * 1024 * 1024  # of the feed file
+_MAX_LINES = 1000  # that are read, from the end
+_MAX_POSTED = 1000  # files outside the project that are remembered
 _FOLDER = ".zoshyt"
 _FILE = "feed.jsonl"
 _TEMP = "feed.jsonl.tmp"
@@ -92,7 +98,7 @@ def load(root: Path) -> list[Card]:
         except FileNotFoundError:
             return []
         try:
-            return [card for _, card in _read(folder) if card is not None][-MAX_CARDS:]
+            return [card for _, card in _read(folder) if card is not None]
         finally:
             os.close(folder)
 
@@ -103,15 +109,42 @@ def add_note(root: Path, text: str) -> Card:
         raise FeedError("the note is empty")
     if len(text) > MAX_NOTE:
         raise FeedError(f"the note is longer than {MAX_NOTE:,} characters")
-    return _add(root, _new_card(note=text))
+    card = _new_card(note=text)
+    with _locked(root) as folder:
+        _save(folder, _read(folder), card)
+    return card
 
 
-def add_file(root: Path, path: Path, stamp: Stamp, again: bool = False) -> Card:
+def stamp_of(info: os.stat_result) -> Stamp:
+    """Return what changes whenever the file does."""
+    return info.st_mtime_ns, info.st_size, info.st_ino
+
+
+def allowed(root: Path, card: Card) -> Path | None:
+    """Return the real path of the card's file if it may be read, else None.
+
+    It may if it is inside the project, or if this user posted it here: the feed itself may
+    come with a cloned project. Open the path without following a link, as it may have changed.
+    """
+    if card.file is None:
+        return None
+    path = Path(os.path.realpath(root / card.file))
+    if path.is_relative_to(os.path.realpath(root)):
+        return path
+    return path if str(path) in _posted(_posted_path(root)) else None
+
+
+def add_file(
+    root: Path, path: Path, stamp: Stamp, again: bool = False, *, automatic: bool = False
+) -> Card | None:
     """Add a file's card, or move it to the end with the new stamp; it keeps its id.
 
     Changes nothing if the card has this stamp already: two panes may report the same file.
     With `again` it moves to the end anyway, for a file that was posted on purpose.
     A relative path starts at the project, not at the current folder.
+
+    With `automatic`, nobody named this file: returns None and changes nothing if the stamp is
+    not that of the file any more. Otherwise a file outside the project may be read from now on.
     """
     root = root.resolve()
     path = root / path
@@ -119,15 +152,59 @@ def add_file(root: Path, path: Path, stamp: Stamp, again: bool = False) -> Card:
     path = path.parent.resolve() / path.name
     if path.is_relative_to(root):
         path = path.relative_to(root)
-    return _add(root, _new_card(file=path, stamp=tuple(stamp)), again)
+    card = _new_card(file=path, stamp=tuple(stamp))
+    with _locked(root) as folder:
+        if automatic:
+            if not _is_current(root / path, card.stamp):
+                return None
+        else:
+            _allow(root, Path(os.path.realpath(root / path)))
+        entries = _read(folder)
+        old = next((c for _, c in entries if c is not None and c.file == path), None)
+        if old is not None:
+            if old.stamp == card.stamp and not again:
+                return old
+            card = replace(card, id=old.id)
+            entries = [e for e in entries if e[1] is None or e[1].file != path]
+        _save(folder, entries, card)
+        return card
 
 
-def add_count(root: Path, n: int) -> Card:
+def add_count(root: Path, n: int, changed: Mapping[Path, Stamp] | None = None) -> Card:
     """Add a card that says that `n` files changed.
 
-    Changes nothing if the last card says so and is new: two panes may report the same change.
+    Adds none if the last card says so and is new: two panes may report the same change.
+    Cards of the files in `changed`, given by absolute path, get the new stamp and stay in place.
     """
-    return _add(root, _new_card(count=n))
+    root = root.resolve()
+    changed = changed or {}
+    card = _new_card(count=n)
+    with _locked(root) as folder:
+        old = _read(folder)
+        entries = []
+        for line, entry in old:
+            if entry is not None and entry.file is not None:
+                path = root / entry.file
+                stamp = changed.get(path)
+                if stamp is not None and stamp != entry.stamp and _is_current(path, stamp):
+                    entry = replace(entry, stamp=stamp)
+                    line = _format(entry)
+            entries.append((line, entry))
+        last = entries[-1][1] if entries else None
+        # The other pane may have started later and got the lock first.
+        if last and last.count == n and abs(card.time - last.time) < _SAME_COUNT:
+            if entries != old:
+                _save(folder, entries)
+            return last
+        _save(folder, entries, card)
+        return card
+
+
+def _is_current(path: Path, stamp: Stamp) -> bool:
+    try:
+        return stamp_of(path.stat()) == stamp
+    except OSError:
+        return False
 
 
 def _new_card(
@@ -140,7 +217,9 @@ def _new_card(
     return Card(uuid.uuid4().hex, time.time(), note, file, stamp, count)
 
 
-def _add(root: Path, card: Card, again: bool = False) -> Card:
+@contextmanager
+def _locked(root: Path) -> Iterator[int]:
+    """Open the project's folder, made if needed, while no other process can change the feed."""
     with _errors(root):
         with suppress(FileExistsError):
             (root / _FOLDER).mkdir(mode=0o700)
@@ -148,24 +227,14 @@ def _add(root: Path, card: Card, again: bool = False) -> Card:
         try:
             fcntl.flock(folder, fcntl.LOCK_EX)  # until the folder is closed
             _ignore_in_git(folder)
-            entries = _read(folder)
-            if card.file is not None:
-                old = next((c for _, c in entries if c is not None and c.file == card.file), None)
-                if old is not None:
-                    if old.stamp == card.stamp and not again:
-                        return old
-                    card = replace(card, id=old.id)
-                    entries = [e for e in entries if e[1] is None or e[1].file != card.file]
-            last = entries[-1][1] if entries else None
-            if card.count is not None and last is not None and last.count == card.count:
-                # The other pane may have started later and got the lock first.
-                if abs(card.time - last.time) < _SAME_COUNT:
-                    return last
-            lines = [line for line, _ in entries] + [_format(card)]
-            _write(folder, _join(lines[-MAX_CARDS:]))
-            return card
+            yield folder
         finally:
             os.close(folder)
+
+
+def _save(folder: int, entries: list[tuple[bytes, Card | None]], new: Card | None = None) -> None:
+    lines = [line for line, _ in entries] + ([_format(new)] if new else [])
+    _write(folder, _join(lines[-MAX_CARDS:]))
 
 
 def _join(lines: list[bytes]) -> bytes:
@@ -209,7 +278,10 @@ def _ignore_in_git(folder: int) -> None:
 
 
 def _read(folder: int) -> list[tuple[bytes, Card | None]]:
-    """Return the usable lines with their cards; a line of a newer version has None."""
+    """Return the last usable lines with their cards; a line of a newer version has None.
+
+    The work is limited, however large and damaged the file is.
+    """
     # Without O_NONBLOCK, opening a pipe would wait for a writer.
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     try:
@@ -221,16 +293,26 @@ def _read(folder: int) -> list[tuple[bytes, Card | None]]:
             raise FeedError(f"{_FOLDER}/{_FILE}: not a regular file") from e
         raise
     with open(fd, "rb") as f:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise FeedError(f"{_FOLDER}/{_FILE}: not a regular file")
-        if info.st_size > _MAX_BYTES:
-            raise FeedError(f"{_FOLDER}/{_FILE}: larger than {_MAX_BYTES >> 20} MB; delete it")
-        lines = f.read().split(b"\n")
-    entries = []
-    for line in lines:
+        data = f.read(_MAX_BYTES + 1)
+    if len(data) > _MAX_BYTES:
+        raise FeedError(f"{_FOLDER}/{_FILE}: larger than {_MAX_BYTES >> 20} MB; delete it")
+    entries: list[tuple[bytes, Card | None]] = []
+    ids: set[str] = set()
+    for line in reversed(data.rstrip().rsplit(b"\n", _MAX_LINES)[-_MAX_LINES:]):
+        if not line.strip():
+            continue
         with suppress(ValueError, RecursionError):
-            entries.append((line, _parse(line)))
+            card = _parse(line)
+            if card is None:
+                entries.append((line, None))
+            elif card.id not in ids:  # the later card wins
+                ids.add(card.id)
+                entries.append((line, card))
+        if len(ids) == MAX_CARDS:
+            break
+    entries.reverse()
     return entries
 
 
@@ -273,7 +355,7 @@ def _parse(line: bytes) -> Card | None:
     if len(data.keys() & {"note", "file", "count"}) != 1:
         raise ValueError("not one kind of card")
     match data:
-        case {"note": str(note)}:
+        case {"note": str(note)} if len(note) <= MAX_NOTE:
             return Card(card_id, when, note=note)
         case {"file": str(name), "stamp": [*stamp]} if all(type(n) is int for n in stamp):
             # Raises ValueError for half of a surrogate pair, which no file name can hold.
@@ -282,3 +364,62 @@ def _parse(line: bytes) -> Card | None:
         case {"count": int(count)} if count > 0:
             return Card(card_id, when, count=count)
     raise ValueError("not a card")
+
+
+# Files outside the project that this user posted, by project: a JSON list of real paths.
+
+_lists: dict[Path, tuple[Stamp, dict[str, None]]] = {}  # as last read, by file
+
+
+def _posted_path(root: Path) -> Path:
+    from jupyter_core.paths import jupyter_runtime_dir  # rarely needed, so not for every post
+
+    # Named like the files of a notebook in store.py, which would load nbformat.
+    key = hashlib.sha256(os.fsencode(_spelled_as_on_disk(root))).hexdigest()[:32]
+    return Path(jupyter_runtime_dir()) / "zoshyt" / f"{key}.posted"
+
+
+def _spelled_as_on_disk(folder: Path) -> str:
+    """Return the real path, the same for `project` and `PROJECT` where these are one folder."""
+    if sys.platform == "darwin":
+        with suppress(OSError):
+            fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                return os.fsdecode(fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).rstrip(b"\0"))
+            finally:
+                os.close(fd)
+    return os.path.realpath(folder)
+
+
+def _posted(file: Path) -> dict[str, None]:
+    """Return the paths in the list, the last posted one last; none if it cannot be used."""
+    try:
+        info = file.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+            return {}
+        known = _lists.get(file)
+        if known is None or known[0] != stamp_of(info):
+            paths = json.loads(file.read_bytes())
+            if not isinstance(paths, list) or not all(isinstance(path, str) for path in paths):
+                return {}
+            known = _lists[file] = stamp_of(info), dict.fromkeys(paths)
+        return known[1]
+    except (OSError, ValueError, RecursionError):
+        return {}
+
+
+def _allow(root: Path, path: Path) -> None:
+    """Remember that the user posted this real path. Call with the lock held."""
+    if path.is_relative_to(root):
+        return
+    file = _posted_path(root)
+    paths = [known for known in _posted(file) if known != str(path)] + [str(path)]
+    temp = file.with_suffix(".tmp")
+    try:
+        file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        temp.unlink(missing_ok=True)  # of a crashed process
+        with open(os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+            json.dump(paths[-_MAX_POSTED:], f)
+        temp.replace(file)
+    except OSError as e:
+        raise FeedError(f"{file}: cannot remember the posted file: {e.strerror}") from e

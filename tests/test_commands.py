@@ -1,5 +1,6 @@
 """Tests of `run`, `show` and `stop` through the installed `zoshyt` program, on real kernels."""
 
+import json
 import os
 import re
 import signal
@@ -331,6 +332,30 @@ def test_show_selected_prints_the_absolute_path_of_a_file(project: Path, watch: 
     outside = project.parent / "b.png"
     watch.set(feed.add_file(project, outside, (1,)).id)
     assert zoshyt("show", project, "--selected") == (0, f"{outside.resolve()}\n", "")
+
+
+@pytest.mark.parametrize("name", ["a\rb.png", "a\nb.png", "\x1b[31mred.png", "a\x9bb.png"])
+def test_show_selected_prints_a_path_with_control_characters_as_json(
+    project: Path, watch: Publisher, name: str
+) -> None:
+    watch.set(feed.add_file(project, project / name, (1,)).id)
+    code, out, _ = zoshyt("show", project, "--selected")
+    assert code == 0
+    assert out.isascii() and out.count("\n") == 1 and out[:-1].isprintable()
+    assert json.loads(out) == str(project.resolve() / name)
+
+
+def test_show_selected_does_not_print_a_path_that_is_not_allowed(
+    project: Path, watch: Publisher
+) -> None:
+    (project / "link.png").symlink_to(project.parent / "secret.png")
+    feed.add_note(project, "a")
+    line = {"v": 1, "id": "x", "time": 5.0, "file": "link.png", "stamp": [1]}
+    with feed.feed_path(project).open("a") as f:
+        f.write(json.dumps(line) + "\n")
+    watch.set("x")
+    message = "the selected file is outside the project; `zoshyt post` it to allow it"
+    assert zoshyt("show", project, "--selected") == (1, "", f"zoshyt: {project}: {message}\n")
 
 
 def test_show_selected_prints_a_count(project: Path, watch: Publisher) -> None:

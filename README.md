@@ -103,7 +103,7 @@ changed while the pane is open. These do not:
 - more than 10 files at once, such as after a branch switch: they make one line, `34 files changed`
 
 `zoshyt post` shows any image or Markdown file, also one of these, or a note. It works with the pane
-closed too:
+closed too. Files from outside the project are shown only if you posted them on this computer.
 
 ```sh
 zoshyt post build/plot.png
@@ -133,7 +133,7 @@ Cells are numbered from 1. Cell source is read from stdin.
 | `zoshyt stop FILE` | end the kernel |
 | `zoshyt watch [FOLDER]` | show new images, documents and notes of a project; without FOLDER, of the current one |
 | `zoshyt post [FILE…]` | show images or Markdown files there; without FILE, a Markdown note from stdin |
-| `zoshyt show FOLDER --selected` | print the card selected in the watch pane: a note's text, or the path of a file |
+| `zoshyt show FOLDER --selected` | print the card selected in the watch pane: a note's text, or the path of a file, as a JSON string if it has control characters |
 
 A styled table is printed as text. If it has more than 60 rows, only the first and last 30 are.
 

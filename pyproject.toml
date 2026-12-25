@@ -7,7 +7,10 @@ dependencies = [
     "jupyter-client>=8.10.0",
     "jupyter-core>=5.9.1",
     "nbformat>=5.11.1",
+    "pillow>=13.0.0",
+    "resvg-py>=0.6.0",
     "rich>=15.0.0",
+    "ziamath>=0.13",
 ]
 
 [project.scripts]

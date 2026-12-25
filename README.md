@@ -39,6 +39,8 @@ Then add cells from another pane, or let your agent do it:
 echo 'print("hello")' | zoshyt add notes.ipynb --run
 ```
 
+Formulas in text cells are drawn, as in the [watch pane](#watch-a-project).
+
 ### Keys
 
 | Key | Action |
@@ -113,6 +115,32 @@ echo 'Trying a **smaller** step: the loss jumps.' | zoshyt post
 A formula alone on a line, between `$$` or `$`, is drawn. Inside a sentence it becomes readable text
 such as `x²`, or stays as it is written.
 
+#### Test results
+
+Put `zoshyt test` in front of a command, and its result becomes a card:
+
+```sh
+zoshyt test pytest -q
+```
+
+The command runs as usual, with the same output and exit code. The card says `✓ passed` if that code
+is 0 and `✗ failed` if not, so it works for tests, linters and builds alike. The same command in the
+same folder has one card: the next run replaces it.
+
+- For pytest, cargo test, go test, vitest and jest, the card also counts the tests. A failed run
+  shows the names of up to 10 failed tests and the output about the first failure.
+- For anything else, a failed run shows the last 20 lines.
+- `z` opens the whole output. Of a very long one, only the start and the end are kept.
+
+It takes one command, not a line for the shell. For `&&` or a pipe, use
+`zoshyt test bash -c 'ruff check . && pytest -q'`.
+
+Outputs are saved as they are, **with any passwords or keys that the command prints**. They stay on
+this computer in `.zoshyt/`, out of git, and are deleted with their card. One takes up to 2 MB and
+all together up to 50 MB; beyond that the oldest are deleted, and their cards stay.
+
+#### What is kept
+
 The last 200 cards are kept in `.zoshyt/` in the project. Git ignores that folder without a change
 to your `.gitignore`. Nothing leaves your computer: watching uses no AI and no network, and links to
 images on the web stay links.
@@ -133,13 +161,18 @@ Cells are numbered from 1. Cell source is read from stdin.
 | `zoshyt stop FILE` | end the kernel |
 | `zoshyt watch [FOLDER]` | show new images, documents and notes of a project; without FOLDER, of the current one |
 | `zoshyt post [FILE…]` | show images or Markdown files there; without FILE, a Markdown note from stdin |
-| `zoshyt show FOLDER --selected` | print the card selected in the watch pane: a note's text, or the path of a file, as a JSON string if it has unprintable characters |
+| `zoshyt test COMMAND…` | run a command, such as tests, with the same output and exit code, and show its result there |
+| `zoshyt show FOLDER --selected` | print the card selected in the watch pane: a note's text; the path of a file, as a JSON string if it has unprintable characters; or the result of a run, with its failures and the path of the whole output |
 
 A styled table is printed as text. If it has more than 60 rows, only the first and last 30 are.
 
 A cell that fails makes the command exit with status 1, an interrupted one with 130. `--selected`
 exits with 1 if the notebook or folder is not open in a pane. With several panes, the one where the
 selection moved last counts.
+
+`zoshyt test` exits with the code of the command, or like a shell with 127 if it is not found and 126
+if it cannot be started; then there is no card. If the card cannot be saved, it prints one warning
+and the code stays that of the command.
 
 ## Tell your agent
 
@@ -180,8 +213,12 @@ I watch this project in a zoshyt pane. New images and Markdown files appear ther
   EOF
   ```
 - Show an image or a Markdown file that git ignores: `zoshyt post build/plot.png`.
-- When I say "this image", "this card" or "this note", run `zoshyt show --selected .` first: it
-  prints the text of the note, or the path of the file to open.
+- Put `zoshyt test` in front of every command that runs tests, a linter or a build, such as
+  `zoshyt test pytest -q`. Its output and exit code stay the same, and I see the result. With `&&`
+  or a pipe: `zoshyt test bash -c '…'`.
+- When I say "this image", "this card", "this note" or "this failure", run
+  `zoshyt show --selected .` first: it prints the text of the note, the path of the file to open, or
+  the result of the run with its failures and the path of the whole output.
 ````
 
 ## Known limits
@@ -193,6 +230,8 @@ I watch this project in a zoshyt pane. New images and Markdown files appear ther
 - Quitting the pane while a cell started with `r` is running leaves the cell running in the kernel.
   Its output after the last save (about once a second) is lost, and waiting cells are not run. Runs
   started with a command are not affected.
+- `zoshyt test` started by hand in a terminal: some tools leave out their colours, because their
+  output goes through zoshyt.
 - The kernel lives until `zoshyt stop`, or until its code ends it.
 - One run at a time: a cell started during another run waits, and the pane shows it as running.
 - The status line shows only the start of an error. If a cell does not start at all,

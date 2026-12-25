@@ -48,7 +48,7 @@ echo 'print("hello")' | zoshyt add notes.ipynb --run
 | `g` / `G` | top / bottom |
 | `r` | run the selected cell; further cells wait their turn |
 | `i` | cancel your first `r` that has not begun; otherwise interrupt the running cell, also one that a command started |
-| `enter` | show the selected cell's explanation in place of its code, or the code again; never asks the AI |
+| `enter` | show the selected cell's explanation in place of its code, or the code again; asks the AI only while `c` hides the code |
 | `c` | show [explanations](#explanations) in place of all code; again to show the code. New cells follow, and `enter` still works on one cell |
 | `z` | open a plot, long table or long text over the whole pane: the first one in view of the selected cell, else of any cell |
 | `q` or `Ctrl+C` | quit; the kernel stays |

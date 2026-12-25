@@ -16,6 +16,8 @@ ZOSHYT = str(Path(sys.executable).with_name("zoshyt"))
 # The pane's own process only checks the terminal; the viewer is the installed program.
 OPEN = f"import subprocess\napp.open = lambda path: subprocess.call([{ZOSHYT!r}, 'open', path])"
 SLEEP = "import time\nprint('be' + 'gun', flush=True)\ntime.sleep(60)"
+CODE = "first_value = 1\nsecond_value = 2"
+ABOUT = "Keeps two small numbers for later."
 
 
 @pytest.fixture
@@ -236,3 +238,68 @@ def test_quitting_never_loses_a_kernel_that_was_just_launched(
     pane.send(b"q")
     assert_clean_exit(pane, 0)
     assert kernel.stop(path)
+
+
+@pytest.fixture
+def claude_calls(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Put a stand-in `claude` on PATH, alone, so that the real one cannot be found.
+
+    Return the file that gets a line for each call.
+    """
+    folder, calls = tmp_path / "bin", tmp_path / "calls"
+    folder.mkdir()
+    program = folder / "claude"
+    program.write_text(f"""#!{sys.executable}
+import json, sys
+cells = json.load(sys.stdin)
+with open({str(calls)!r}, "a") as calls:
+    calls.write("called\\n")
+print(json.dumps({{"result": json.dumps({{cell["id"]: {ABOUT!r} for cell in cells}})}}))
+""")
+    program.chmod(0o755)
+    monkeypatch.setenv("PATH", str(folder))
+    return calls
+
+
+def screen_with(pane: Pane, text: bytes) -> bytes:
+    """Wait for a whole frame that shows the text, and return that frame."""
+
+    def frame() -> bytes:
+        whole = pane.output[: pane.output.rfind(b"\x1b[?2026l") + 1]
+        return whole[whole.rfind(b"\x1b[?2026h") :]
+
+    pane._read(lambda: text in frame(), repr(text))
+    return frame()
+
+
+def test_c_explains_hidden_code_once_and_keeps_it(
+    path: Path, start: Callable[..., Pane], claude_calls: Path
+) -> None:
+    store.add_cell(path, CODE)
+    for _ in range(2):  # the second pane finds the explanation in the file
+        pane = start(path)
+        assert b"second_value" in screen_with(pane, b"first_value")
+        pane.send(b"c")
+        shown = screen_with(pane, ABOUT.encode())
+        assert b"first_value" not in shown and b"second_value" not in shown
+        assert b"explaining" not in shown
+        pane.send(b"q")
+        assert_clean_exit(pane, 0)
+        assert store.about(store.load(path).cells[0]) == ABOUT
+        assert claude_calls.read_text() == "called\n"
+
+
+def test_open_with_no_ai_never_calls_claude(
+    path: Path, start: Callable[..., Pane], claude_calls: Path
+) -> None:
+    store.add_cell(path, CODE)
+    pane = start(path, OPEN.replace("path])", "path, '--no-ai'])"))
+    screen_with(pane, b"second_value")
+    pane.send(b"c")
+    pane._read(lambda: b"\x1b[?2026l" in pane.output, "a frame with the code hidden")
+    assert b"second_value" not in screen_with(pane, b"first_value")
+    time.sleep(2)  # longer than the pane waits before it asks
+    pane.send(b"q")
+    assert_clean_exit(pane, 0)
+    assert not claude_calls.exists()
+    assert store.about(store.load(path).cells[0]) is None

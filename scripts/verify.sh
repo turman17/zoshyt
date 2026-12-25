@@ -36,7 +36,10 @@ part format ruff format --check .
 tests kernel tests/test_kernel.py
 tests commands tests/test_commands.py
 tests e2e tests/test_e2e.py
-tests rest --ignore=tests/test_kernel.py --ignore=tests/test_commands.py --ignore=tests/test_e2e.py
+tests notebook tests/test_app.py
+tests feed tests/test_{feed,files,pictures,watch}.py
+# Everything else, so that a new test file is never left out.
+tests rest --ignore=tests/test_{kernel,commands,e2e,app,feed,files,pictures,watch}.py
 
 fail=0
 for i in "${!pids[@]}"; do

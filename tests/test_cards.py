@@ -471,6 +471,12 @@ def test_a_reference_works_across_a_formula(cards: Cards, pictures: Pictures) ->
     assert _body(page)[0] == "site (https://x.org)"
 
 
+def test_a_formula_in_a_list_does_not_end_the_list(cards: Cards) -> None:
+    page = _page(cards, _note("1. one\n\n   $$x$$\n\n2. two"))
+    assert [row.strip() for row in _body(page)] == ["1 one", "x", "2 two"]
+    assert not page.plots
+
+
 def test_a_formula_padded_to_whole_cells_is_shown_at_exactly_those(
     cards: Cards, pictures: Pictures
 ) -> None:

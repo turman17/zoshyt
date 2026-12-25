@@ -28,6 +28,25 @@ def test_height_cap_can_be_raised_for_zoom() -> None:
     assert size == Size(columns=50, rows=50)
 
 
+@pytest.mark.parametrize(
+    ("image", "size"),
+    [
+        (ImageSize(100, 50), Size(columns=30, rows=8)),  # 10 columns wide, enlarged to 30
+        (ImageSize(400, 200), Size(columns=40, rows=10)),  # wider than 30 already: its own size
+        (ImageSize(1000, 500), Size(columns=80, rows=20)),  # wider than the pane
+        (ImageSize(100, 1000), Size(columns=6, rows=30)),  # the height limit comes first
+    ],
+)
+def test_an_image_is_enlarged_only_up_to_a_number_of_columns(image: ImageSize, size: Size) -> None:
+    assert fit_image(image, 80, 50, CELL, enlarge_to=30) == size
+
+
+def test_an_image_can_keep_its_own_size() -> None:
+    assert fit_image(ImageSize(100, 50), 80, 50, CELL, enlarge_to=0) == Size(columns=10, rows=2)
+    assert fit_image(ImageSize(1, 1), 80, 50, CELL, enlarge_to=0) == Size(columns=1, rows=1)
+    assert fit_image(ImageSize(100, 50), 5, 50, CELL, enlarge_to=30).columns == 5
+
+
 @pytest.mark.parametrize("image", [ImageSize(5000, 1), ImageSize(1, 5000)])
 @pytest.mark.parametrize(("column_width", "pane_rows"), [(1, 1), (3, 2), (80, 50)])
 def test_size_is_at_least_one_cell_and_never_exceeds_the_column(

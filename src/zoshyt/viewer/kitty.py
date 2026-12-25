@@ -25,11 +25,12 @@ _QUERY_ID = 31
 _QUERY = b"\x1b_Gi=%d,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[16t" % _QUERY_ID
 _GRAPHICS_REPLY = re.compile(rb"\x1b_Gi=%d[^;\x1b]*;([^\x1b]*)\x1b\\" % _QUERY_ID)
 _CELL_REPLY = re.compile(rb"\x1b\[6;(\d+);(\d+)t")
-# Ask for the background colour, then for the terminal's type. Every terminal answers the second,
-# so there is no need to wait for one that does not know the first.
-_COLOUR_QUERY = b"\x1b]11;?\x1b\\\x1b[c"
-_COLOUR_REPLY = re.compile(
-    rb"\x1b\]11;rgb:([0-9a-fA-F]{2})[0-9a-fA-F]{0,2}/([0-9a-fA-F]{2})[0-9a-fA-F]{0,2}"
+# Ask for a colour, then for the terminal's type. Every terminal answers the second, so there is no
+# need to wait for one that does not know the first.
+_COLOUR_QUERY = b"\x1b]%d;?\x1b\\\x1b[c"
+_TEXT, _BACKGROUND = 10, 11
+_COLOUR_REPLY = (
+    rb"\x1b\]%d;rgb:([0-9a-fA-F]{2})[0-9a-fA-F]{0,2}/([0-9a-fA-F]{2})[0-9a-fA-F]{0,2}"
     rb"/([0-9a-fA-F]{2})[0-9a-fA-F]{0,2}(?:\x07|\x1b\\)"
 )
 _TYPE_REPLY = re.compile(rb"\x1b\[\?[\d;]*c")
@@ -69,7 +70,20 @@ def detect_background(
 
     The second value and the terminal's mode are as for `detect_cell_size`.
     """
-    os.write(out_fd, _COLOUR_QUERY)
+    return _detect_colour(_BACKGROUND, in_fd, out_fd, timeout)
+
+
+def detect_text_colour(
+    in_fd: int, out_fd: int, timeout: float = 0.5
+) -> tuple[tuple[int, int, int] | None, bytes]:
+    """Do the same as `detect_background` for the colour of text."""
+    return _detect_colour(_TEXT, in_fd, out_fd, timeout)
+
+
+def _detect_colour(
+    number: int, in_fd: int, out_fd: int, timeout: float
+) -> tuple[tuple[int, int, int] | None, bytes]:
+    os.write(out_fd, _COLOUR_QUERY % number)
     reply = b""
     deadline = time.monotonic() + timeout
     while (left := deadline - time.monotonic()) > 0 and select.select([in_fd], [], [], left)[0]:
@@ -79,9 +93,10 @@ def detect_background(
         reply += data
         if _TYPE_REPLY.search(reply):
             break
-    found = _COLOUR_REPLY.search(reply)
+    pattern = re.compile(_COLOUR_REPLY % number)
+    found = pattern.search(reply)
     colour = (int(found[1], 16), int(found[2], 16), int(found[3], 16)) if found else None
-    return colour, _TYPE_REPLY.sub(b"", _COLOUR_REPLY.sub(b"", reply))
+    return colour, _TYPE_REPLY.sub(b"", pattern.sub(b"", reply))
 
 
 def png_size(png: bytes) -> ImageSize:

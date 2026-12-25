@@ -4,6 +4,7 @@ The reader is usually a coding agent, so the output is compact plain text.
 """
 
 import base64
+import json
 import os
 import re
 import shlex
@@ -16,7 +17,7 @@ from pathlib import Path
 
 from nbformat import NotebookNode
 
-from zoshyt import selection, store
+from zoshyt import feed, selection, store
 from zoshyt.store import NotebookError
 from zoshyt.text import plain
 
@@ -43,6 +44,8 @@ def run(path: Path, number: int | None) -> int:
 
 def show(path: Path, number: int | None) -> int:
     """Print source and output of one cell, or with None of all; save plots as PNG files."""
+    if path.is_dir():
+        raise NotebookError(f"{path}: a folder; only `show FOLDER --selected` works")
     nb = store.load(path)
     if number is None:
         return _show(path, list(enumerate(nb.cells, 1)), everything=True)
@@ -50,7 +53,9 @@ def show(path: Path, number: int | None) -> int:
 
 
 def show_selected(path: Path) -> int:
-    """Do the same as `show` for the cell that is selected in the pane."""
+    """Do the same as `show` for the cell, or a folder's card, that is selected in the pane."""
+    if path.is_dir():
+        return _show_card(path)
     try:
         cell_id = selection.read(path)
     except NotebookError:
@@ -60,6 +65,34 @@ def show_selected(path: Path) -> int:
         if cell.id == cell_id:
             return _show(path, [(number, cell)])
     raise NotebookError(f"{path}: the selected cell is no longer in the notebook")
+
+
+def _show_card(folder: Path) -> int:
+    root = feed.project_root(folder)
+    try:
+        card_id = selection.read(feed.feed_path(root))
+    except NotebookError as e:
+        message = "no card is selected; is `zoshyt watch` open and not empty?"
+        raise NotebookError(f"{folder}: {message}") from e
+    card = next((card for card in feed.load(root) if card.id == card_id), None)
+    if card is None:
+        raise NotebookError(f"{folder}: the selected card is no longer in the feed")
+    if card.note is not None:
+        text = card.note.rstrip("\n")
+    elif card.file is not None:
+        if feed.allowed(root, card) is None:
+            message = "the selected file is outside the project; `zoshyt post` it to allow it"
+            if feed.real_path(root / card.file) is None:
+                message = "the path of the selected file cannot be followed"
+            raise NotebookError(f"{folder}: {message}")
+        text = str(root / card.file)
+        if not text.isprintable():
+            text = json.dumps(text)  # so that the path can be recovered
+    else:
+        text = f"{card.count} files changed"
+    # A note or a file name can hold what UTF-8 cannot.
+    print(plain(text).encode(errors="backslashreplace").decode())
+    return 0
 
 
 def stop(path: Path) -> int:
@@ -74,7 +107,10 @@ def _show(path: Path, cells: list[tuple[int, NotebookNode]], *, everything: bool
     plots = _PlotFolder(path)
     blocks = []
     for n, cell in cells:
-        lines = [f"[{n}] {cell.cell_type}", plain(cell.source).rstrip("\n")]
+        lines = [f"[{n}] {cell.cell_type}"]
+        if cell.cell_type == "code" and (about := store.about(cell)):
+            lines.append(f"about: {_one_line(about)}")
+        lines.append(plain(cell.source).rstrip("\n"))
         if cell.get("outputs"):
             lines += ["--- output", *_output_lines(cell, n, plots)]
         plots.remove_old(n)

@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import stat
@@ -7,7 +8,7 @@ from pathlib import Path
 
 import nbformat
 import pytest
-from nbformat.v4 import new_output
+from nbformat.v4 import new_code_cell, new_output
 
 from zoshyt import store
 
@@ -239,3 +240,144 @@ def test_runtime_path_survives_a_listing_that_misses_the_file(
     monkeypatch.setattr(os, "listdir", miss_once)
     assert store.runtime_path(other, "") == wanted
     assert missed
+
+
+def test_about_is_kept_until_the_code_changes(path: Path) -> None:
+    store.add_cell(path, "x = 1", about="Sets x.")
+    assert store.about(store.load(path).cells[0]) == "Sets x."
+    store.edit_cell(path, 1, "x = 2")
+    assert store.about(store.load(path).cells[0]) is None
+    store.edit_cell(path, 1, "x = 3", about="Sets x to three.")
+    cell = store.load(path).cells[0]
+    assert store.about(cell) == "Sets x to three."
+    assert set(cell.metadata) == {"zoshyt"}
+
+
+def test_cell_without_about_has_no_metadata(path: Path) -> None:
+    store.add_cell(path, "x")
+    cell = store.load(path).cells[0]
+    assert store.about(cell) is None
+    assert cell.metadata == {}
+
+
+FINGERPRINT = hashlib.sha256(b"x").hexdigest()
+
+
+@pytest.mark.parametrize(
+    "ours",
+    [
+        None,
+        "text",
+        [1],
+        {},
+        {"about": "Text."},
+        {"source": FINGERPRINT},
+        {"about": 5, "source": FINGERPRINT},
+        {"about": ["Text."], "source": FINGERPRINT},
+        {"about": " \n", "source": FINGERPRINT},
+        {"about": "\u202e\x1b[31m\x07\ud800", "source": FINGERPRINT},
+        {"about": "Text.", "source": [FINGERPRINT]},
+    ],
+)
+def test_malformed_about_is_ignored_and_can_be_replaced(path: Path, ours: object) -> None:
+    cell = {"cell_type": "code", "source": "x", "outputs": [], "execution_count": None, "id": "a"}
+    write_v4(path, 5, [{**cell, "metadata": {"zoshyt": ours}}])
+    assert store.about(store.load(path).cells[0]) is None
+    store.set_abouts(path, {"a": ("x", "New.")})
+    assert store.about(store.load(path).cells[0]) == "New."
+
+
+def test_about_tolerates_code_that_is_not_valid_unicode(path: Path) -> None:
+    write_v4(path, 5, [markdown(id="a", source="\ud800")])
+    assert store.about(store.load(path).cells[0]) is None
+
+
+def test_set_abouts_skips_changed_and_missing_cells(path: Path) -> None:
+    _, first = store.add_cell(path, "a")
+    _, second = store.add_cell(path, "b")
+    store.set_abouts(path, {first: ("a", "A."), second: ("old", "B."), "gone": ("c", "C.")})
+    assert [store.about(c) for c in store.load(path).cells] == ["A.", None]
+
+
+def test_set_abouts_writes_nothing_if_no_cell_is_left(path: Path) -> None:
+    _, cell_id = store.add_cell(path, "new")
+    before = path.stat()
+    store.set_abouts(path, {cell_id: ("old", "Old."), "gone": ("x", "X.")})
+    after = path.stat()
+    assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+
+
+def test_set_abouts_keeps_output_and_other_metadata(path: Path) -> None:
+    _, cell_id = store.add_cell(path, "x")
+    store.set_outputs(path, cell_id, [new_output("stream", text="hi")], 3, source="x")
+    nb = nbformat.read(path, as_version=4)
+    nb.cells[0].metadata = {"tags": ["t"], "zoshyt": {"other": 1}}
+    nbformat.write(nb, path)
+    store.set_abouts(path, {cell_id: ("x", "Shows x.")})
+    cell = store.load(path).cells[0]
+    assert (cell.execution_count, len(cell.outputs), cell.metadata.tags) == (3, 1, ["t"])
+    assert (cell.metadata.zoshyt.other, store.about(cell)) == (1, "Shows x.")
+
+
+def test_set_abouts_keeps_an_explanation_that_is_there_by_now(path: Path) -> None:
+    _, first = store.add_cell(path, "a", about="From the agent.")
+    _, second = store.add_cell(path, "b")
+    store.set_abouts(path, {first: ("a", "Generated."), second: ("b", "B.")})
+    assert [store.about(c) for c in store.load(path).cells] == ["From the agent.", "B."]
+
+
+def test_set_abouts_tells_which_cells_still_had_their_code(path: Path) -> None:
+    _, same = store.add_cell(path, "a")
+    _, explained = store.add_cell(path, "b", about="Known.")
+    _, changed = store.add_cell(path, "c")
+    abouts = {same: ("a", "A."), explained: ("b", "B."), changed: ("old", "C."), "gone": ("d", "D")}
+    assert store.set_abouts(path, abouts) == {same, explained}
+
+
+def edit_before_replacing(path: Path, monkeypatch: pytest.MonkeyPatch, times: int) -> list[str]:
+    """Let an editor that knows no lock save a new cell just before zoshyt replaces the file."""
+    added: list[str] = []
+    fsync = os.fsync
+
+    def edit(fd: int) -> None:
+        fsync(fd)
+        if len(added) < times:
+            nb = nbformat.read(path, as_version=4)
+            added.append(f"new {len(added)}")
+            nb.cells.append(new_code_cell(added[-1]))
+            nbformat.write(nb, path)
+
+    monkeypatch.setattr(os, "fsync", edit)
+    return added
+
+
+def test_set_abouts_keeps_a_change_by_another_program(
+    path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, cell_id = store.add_cell(path, "x")
+    edit_before_replacing(path, monkeypatch, 1)
+    store.set_abouts(path, {cell_id: ("x", "Shows x.")})
+    cells = store.load(path).cells
+    assert [(c.source, store.about(c)) for c in cells] == [("x", "Shows x."), ("new 0", None)]
+
+
+def test_set_abouts_gives_up_on_a_file_that_keeps_changing(
+    path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, cell_id = store.add_cell(path, "x")
+    added = edit_before_replacing(path, monkeypatch, 100)
+    with pytest.raises(store.NotebookError, match="keeps changing"):
+        store.set_abouts(path, {cell_id: ("x", "Shows x.")})
+    assert 1 < len(added) < 10
+    cells = store.load(path).cells
+    assert [c.source for c in cells] == ["x", *added]
+    assert store.about(cells[0]) is None
+    assert not list(path.parent.glob(".*.tmp"))
+
+
+def test_about_has_no_codes_and_keeps_its_lines(path: Path) -> None:
+    store.add_cell(path, "x", about="Sets\x1b[31m \u202ex.\rThen\u2066 y.\r\nEnd.")
+    text = store.about(store.load(path).cells[0])
+    assert text is not None
+    assert text.split() == ["Sets", "x.", "Then", "y.", "End."]
+    assert "\u202e" not in text and "\x1b" not in text

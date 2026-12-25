@@ -19,13 +19,17 @@ import pytest
 from nbformat import NotebookNode
 from nbformat.v4 import new_code_cell, new_markdown_cell, new_notebook, new_output
 from rich.cells import cell_len
+from rich.segment import Segment
 
-from zoshyt import kernel, selection, store
+from zoshyt import explain, kernel, selection, store
+from zoshyt.explain import ExplainError
 from zoshyt.store import NotebookError
 from zoshyt.viewer import app
 from zoshyt.viewer.app import Click, Keys, View, draw
 from zoshyt.viewer.kitty import Images
-from zoshyt.viewer.layout import CellSize
+from zoshyt.viewer.layout import CellSize, Size, Slice
+from zoshyt.viewer.pane import Pane as BasePane
+from zoshyt.viewer.render import Full, Output, Page, Plot, Row
 
 CELL = CellSize(10, 20)
 
@@ -104,6 +108,14 @@ def _text(view: View) -> list[str]:
 def _press(view: View, *keys: str) -> None:
     for key in keys:
         view.press(key)
+
+
+@pytest.fixture(autouse=True)
+def bin_folder(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The only folder on PATH, also for panes, so that nothing here can start a real `claude`."""
+    folder = tmp_path_factory.mktemp("bin")
+    monkeypatch.setenv("PATH", str(folder))
+    return folder
 
 
 @pytest.fixture
@@ -1582,6 +1594,393 @@ def test_the_view_is_only_changed_by_its_own_thread(ten: Path, fake: FakeKernel)
     assert "running cell 1" in _text(view)[-1]
 
 
+# Explaining code. `claude` is replaced here, by a function or by a program.
+
+
+class FakeClaude:
+    """Explains cells as soon as it may, unless cancelled."""
+
+    def __init__(self) -> None:
+        self.asked: list[list[str]] = []  # the ids of each request
+        self.sources: list[str] = []
+        self.cancelled = 0
+        self.may_answer = threading.Event()
+        self.may_answer.set()
+        self.error: Exception | None = None
+        self.silent: set[str] = set()  # cells without an answer
+        self.words = 1
+        self.over = False
+
+    def explain(self, cells: list[tuple[str, str]], cancelled: threading.Event) -> dict[str, str]:
+        self.asked.append([cell_id for cell_id, _ in cells])
+        self.sources += [source for _, source in cells]
+        while not self.may_answer.wait(0.01):
+            if cancelled.is_set() or self.over:
+                self.cancelled += 1
+                return {}
+        if self.error:
+            raise self.error
+        more = " word" * (self.words - 1)
+        return {name: f"About_{name}{more}" for name, _ in cells if name not in self.silent}
+
+
+@pytest.fixture
+def claude(monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeClaude]:
+    claude = FakeClaude()
+    monkeypatch.setattr(explain, "explain", claude.explain)
+    monkeypatch.setattr(app, "_SETTLE_SECONDS", 0.2)
+    yield claude
+    claude.over = True
+
+
+def _poll_until(view: View, done: Callable[[], object]) -> None:
+    """Poll as the loop does until something is true."""
+    deadline = time.monotonic() + 10
+    while not done():
+        assert time.monotonic() < deadline, f"timed out: {_text(view)}"
+        time.sleep(0.01)
+        view.poll()
+
+
+def _poll_for(view: View, seconds: float) -> None:
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        view.poll()
+        time.sleep(0.01)
+
+
+def _idle(view: View) -> bool:
+    return "explaining" not in _text(view)[-1]
+
+
+def _abouts(path: Path) -> list[str | None]:
+    return [store.about(cell) for cell in store.load(path).cells]
+
+
+def test_c_explains_code_batch_by_batch_without_blocking(path: Path, claude: FakeClaude) -> None:
+    _save(path, *(_code(f"c{i}") for i in range(12)))
+    view = _open(path, columns=100, lines=60)
+    claude.may_answer.clear()
+    _press(view, "c")
+    assert "explaining 12 cells" in _text(view)[-1]
+    _poll_until(view, lambda: claude.asked)
+    _press(view, "j")
+    assert "cell 2/12 · explaining 12 cells" in _text(view)[-1]
+    assert "c0_0 … 3 lines" in _text(view)[0]
+    claude.may_answer.set()
+    _wait_for(lambda: _abouts(path)[9])
+    claude.may_answer.clear()
+    view.changed = False
+    status = _status_with(view, "explaining 2 cells")
+    assert view.changed
+    assert "cell 2/12" in status
+    assert "About_c0" in _text(view)[0]
+    assert "c10_0 … 3 lines" in "\n".join(_text(view))
+    claude.may_answer.set()
+    _poll_until(view, lambda: _idle(view))
+    assert _abouts(path) == [f"About_c{i}" for i in range(12)]
+    assert claude.asked == [[f"c{i}" for i in range(10)], ["c10", "c11"]]
+
+
+def test_only_code_without_an_explanation_is_sent(path: Path, claude: FakeClaude) -> None:
+    _save(path, new_markdown_cell("note"), _code("a"), _code("b"), new_code_cell(" \n"))
+    store.set_abouts(path, {"a": (_code("a").source, "Known.")})
+    view = _open(path, columns=100)
+    _poll_for(view, 0.1)
+    _press(view, "enter", "j", "enter")  # a cell alone is folded without asking
+    _poll_for(view, 0.3)
+    assert "Known." in "\n".join(_text(view))
+    assert claude.asked == []
+    _press(view, "c")
+    assert "explaining 1 cell ·" in _text(view)[-1]
+    _poll_until(view, lambda: _idle(view))
+    assert claude.asked == [["b"]]
+
+
+def test_nothing_is_asked_without_ai(ten: Path, claude: FakeClaude) -> None:
+    view = View(ten, ai=False)
+    view.resize(100, 11, CELL)
+    view.poll()
+    _press(view, "c")
+    assert _idle(view)
+    _poll_for(view, 0.3)
+    assert claude.asked == []
+
+
+def test_a_cell_without_an_answer_is_asked_again_only_after_c(
+    path: Path, claude: FakeClaude
+) -> None:
+    _save(path, _code("a"), _code("b"))
+    claude.silent = {"b"}
+    view = _open(path, columns=100)
+    _press(view, "c")
+    _poll_until(view, lambda: _idle(view))
+    _poll_for(view, 0.4)
+    assert claude.asked == [["a", "b"]]
+    assert "b_0 … 3 lines" in _text(view)[2]
+    _press(view, "c", "c")
+    _poll_until(view, lambda: _idle(view))
+    assert claude.asked == [["a", "b"], ["b"]]
+
+
+def test_changed_and_new_cells_are_explained_once_they_settle(
+    path: Path, claude: FakeClaude
+) -> None:
+    _save(path, _code("a"))
+    view = _open(path, columns=100)
+    _press(view, "c")
+    _poll_until(view, lambda: _idle(view))
+    claude.sources.clear()
+    for lines in range(4, 8):  # someone is still writing
+        _save(path, _code("a", lines), _code("b", lines))
+        _poll_for(view, 0.08)
+        assert claude.sources == []
+        assert f"a_0 … {lines} lines" in _text(view)[0]
+        assert "explaining 2 cells" in _text(view)[-1]
+    _poll_until(view, lambda: _idle(view))
+    assert claude.sources == [_code("a", 7).source, _code("b", 7).source]
+    assert _abouts(path) == ["About_a", "About_b"]
+
+
+def test_an_answer_for_code_that_changed_meanwhile_is_not_used(
+    path: Path, claude: FakeClaude
+) -> None:
+    _save(path, _code("a"))
+    view = _open(path, columns=100)
+    claude.may_answer.clear()
+    _press(view, "c")
+    _poll_until(view, lambda: claude.asked)
+    _save(path, _code("a", 4))
+    view.poll()
+    claude.may_answer.set()
+    _poll_until(view, lambda: _idle(view))
+    assert claude.sources == [_code("a").source, _code("a", 4).source]
+    assert _abouts(path) == ["About_a"]
+
+
+def test_code_that_was_away_when_its_answer_came_is_asked_for_again(
+    path: Path, claude: FakeClaude
+) -> None:
+    _save(path, _code("a"))
+    view = _open(path, columns=100)
+    claude.may_answer.clear()
+    _press(view, "c")
+    _poll_until(view, lambda: claude.asked)
+    _save(path, new_markdown_cell("note"))
+    view.poll()
+    claude.may_answer.set()
+    _poll_for(view, 0.3)
+    assert len(claude.asked) == 1
+    _save(path, _code("a"))
+    view.poll()
+    assert "explaining 1 cell ·" in _text(view)[-1]
+    _poll_until(view, lambda: _idle(view))
+    assert _abouts(path) == ["About_a"]
+    assert len(claude.asked) == 2
+
+
+def test_a_cell_whose_code_is_shown_is_not_explained(path: Path, claude: FakeClaude) -> None:
+    _save(path, _code("a"), _code("b"))
+    view = _open(path, columns=100)
+    _press(view, "c", "enter")
+    assert "explaining 1 cell ·" in _text(view)[-1]
+    _poll_until(view, lambda: _idle(view))
+    _poll_for(view, 0.3)
+    assert claude.asked == [["b"]]
+    _press(view, "enter")
+    assert "explaining 1 cell ·" in _text(view)[-1]
+    _poll_until(view, lambda: _idle(view))
+    assert claude.asked == [["b"], ["a"]]
+
+
+def test_a_failure_is_shown_and_not_tried_again_until_c(ten: Path, claude: FakeClaude) -> None:
+    claude.error = ExplainError("claude is not logged in")
+    view = _open(ten, columns=100)
+    _press(view, "c")
+    _status_with(view, "claude is not logged in")
+    assert _idle(view)
+    _press(view, "down", "j")  # reading on must not hide the reason
+    _save(ten, _code("new"))
+    _poll_for(view, 0.4)
+    assert "claude is not logged in" in _text(view)[-1]
+    assert len(claude.asked) == 1
+    claude.error = None
+    _press(view, "c")
+    assert "logged in" not in _text(view)[-1]
+    _poll_for(view, 0.1)
+    assert len(claude.asked) == 1
+    _press(view, "c")
+    _poll_until(view, lambda: _abouts(ten) == ["About_new"])
+
+
+@pytest.mark.parametrize(
+    ("error", "shown"),
+    [
+        (NotebookError("{path}: not valid JSON"), "· not valid JSON"),
+        (OSError(28, "No space left on device"), "No space left on device"),
+        (RuntimeError(""), "RuntimeError"),
+    ],
+)
+def test_a_failed_save_is_shown_and_stops(
+    ten: Path,
+    claude: FakeClaude,
+    monkeypatch: pytest.MonkeyPatch,
+    error: Exception,
+    shown: str,
+) -> None:
+    def fail(*_: object) -> None:
+        raise type(error)(*(str(a).replace("{path}", str(ten)) for a in error.args))
+
+    monkeypatch.setattr(store, "set_abouts", fail)
+    view = _open(ten, columns=120)
+    _press(view, "c")
+    _status_with(view, shown)
+    _poll_for(view, 0.3)
+    assert len(claude.asked) == 1
+
+
+def test_showing_code_again_cancels(ten: Path, claude: FakeClaude) -> None:
+    claude.may_answer.clear()
+    view = _open(ten, columns=100)
+    _press(view, "c")
+    _poll_until(view, lambda: claude.asked)
+    _press(view, "c")
+    assert _idle(view)
+    _wait_for(lambda: claude.cancelled)
+    _poll_for(view, 0.3)
+    assert len(claude.asked) == 1
+    _press(view, "c")
+    assert "explaining 10 cells" in _text(view)[-1]
+    claude.may_answer.set()
+    _poll_until(view, lambda: _idle(view))
+    assert None not in _abouts(ten)
+
+
+def test_nothing_is_asked_while_the_file_is_broken(path: Path, claude: FakeClaude) -> None:
+    _save(path, _code("a"))
+    view = _open(path, columns=100)
+    path.write_text("{")
+    view.poll()
+    _press(view, "c")
+    _poll_for(view, 0.1)
+    assert claude.asked == []
+    assert _idle(view)
+    _save(path, _code("a"))
+    _poll_until(view, lambda: _abouts(path) == ["About_a"])
+
+
+def test_closing_cancels_and_waits(ten: Path, claude: FakeClaude) -> None:
+    claude.may_answer.clear()
+    view = _open(ten)
+    _press(view, "c")
+    _poll_until(view, lambda: claude.asked)
+    view.close()
+    assert claude.cancelled == 1
+
+
+def test_closing_does_not_hang_on_a_stuck_request(
+    ten: Path, claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stuck = threading.Event()
+    monkeypatch.setattr(explain, "explain", lambda *_: stuck.wait(10) and {})
+    monkeypatch.setattr(app, "_QUIT_SECONDS", 0.1)
+    view = _open(ten)
+    _press(view, "c")
+    view.poll()
+    began = time.monotonic()
+    view.close()
+    assert time.monotonic() - began < 2
+    stuck.set()
+
+
+# Keeping the place when explanations arrive
+
+
+def test_a_short_notebook_does_not_jump_to_its_end(ten: Path, claude: FakeClaude) -> None:
+    claude.words = 30
+    view = _open(ten, lines=25)
+    _press(view, "c", "j", "j")  # all ten cells fit now, and will not when explained
+    _poll_until(view, lambda: _idle(view))
+    assert "About_c0" in _text(view)[0]
+    assert "cell 3/10" in _text(view)[-1]
+
+
+def test_one_cell_that_grows_out_of_the_pane_keeps_its_top(path: Path, claude: FakeClaude) -> None:
+    claude.words = 80
+    _save(path, _code("a"))
+    view = _open(path, columns=40, lines=6)
+    _press(view, "c")
+    _poll_until(view, lambda: _abouts(path)[0] and _idle(view))
+    assert "About_a" in _text(view)[0]
+
+
+@pytest.mark.parametrize(("keys", "top"), [("G", False), ("Gg", True)])
+def test_only_going_to_the_end_makes_a_short_notebook_follow(
+    path: Path, claude: FakeClaude, keys: str, top: bool
+) -> None:
+    claude.words = 80
+    _save(path, _code("a"))
+    view = _open(path, columns=40, lines=6)
+    _press(view, "c", *keys)
+    _poll_until(view, lambda: _abouts(path)[0] and _idle(view))
+    assert ("About_a" in _text(view)[0]) == top
+
+
+def test_the_selected_cell_stays_selected_and_in_view(ten: Path, claude: FakeClaude) -> None:
+    claude.words = 30
+    view = _open(ten, lines=25)
+    _press(view, "c", *"jjjjjjj")
+    _poll_until(view, lambda: _idle(view))
+    assert "cell 8/10" in _text(view)[-1]
+    assert any("▌" in row and "About_c7" in row for row in _text(view))
+
+
+def test_the_end_stays_in_view_for_new_cells(path: Path, claude: FakeClaude) -> None:
+    claude.words = 30
+    _save(path, _code("a"), _code("b"))
+    view = _open(path, lines=6)  # explained, the last cell would only begin in view
+    _press(view, "c", "G")
+    _poll_until(view, lambda: _idle(view))
+    assert "cell 2/2" in _text(view)[-1]
+    assert "word" in _text(view)[-2]
+    _save(path, *store.load(path).cells, _code("new"))
+    view.poll()
+    assert "new_0" in _text(view)[-2]
+
+
+def test_a_long_output_does_not_move_when_its_cell_is_explained(
+    path: Path, claude: FakeClaude
+) -> None:
+    claude.words = 30
+    _save(path, _printed("p", _numbered(28)), _code("q"))
+    view = _open(path)
+    claude.may_answer.clear()
+    _press(view, "c", *["down"] * 6)
+    before = _text(view)[:-1]
+    assert "line 4" in before[0]
+    claude.may_answer.set()
+    _poll_until(view, lambda: _idle(view))
+    assert _text(view)[:-1] == before
+
+
+def test_an_opened_output_stays_open_when_explanations_arrive(
+    path: Path, claude: FakeClaude
+) -> None:
+    _save(path, _code("a"), _printed("p", _numbered(50)), _code("b"))
+    view = _open(path, columns=100)
+    claude.may_answer.clear()
+    _press(view, "c", "j", "z", "down", "down")
+    before = _text(view)[:-1]
+    assert "line 2" in before[0]
+    claude.may_answer.set()
+    _poll_until(view, lambda: _idle(view))
+    assert view.opened
+    assert _text(view)[:-1] == before
+    _press(view, "z")
+    assert "cell 2/3" in _text(view)[-1]
+    assert "About_p" in "\n".join(_text(view))
+
+
 # The real loop in a pseudo-terminal
 
 _START = """
@@ -1831,6 +2230,32 @@ def test_signals_restore_the_terminal(
     pane.assert_restored()
 
 
+@pytest.mark.parametrize("stop", [b"q", b"\x03"])
+def test_quitting_ends_a_running_claude(
+    ten: Path, bin_folder: Path, start: Callable[..., Pane], stop: bytes
+) -> None:
+    pid = bin_folder / "pid"
+    program = bin_folder / "claude"
+    program.write_text(
+        f"#!{sys.executable}\nimport os, time\n"
+        f"open({str(pid) + '.new'!r}, 'w').write(str(os.getpid()))\n"
+        f"os.rename({str(pid) + '.new'!r}, {str(pid)!r})\ntime.sleep(60)\n"
+    )
+    program.chmod(0o755)
+    pane = start(ten)
+    pane.wait_for(b"cell 1/10")
+    pane.send(b"c")
+    pane.wait_for(b"explaining 10")
+    _wait_for(pid.exists)
+    asked = time.monotonic()
+    pane.send(stop)
+    pane.wait_exit()
+    assert time.monotonic() - asked < 3
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pid.read_text()), 0)
+    pane.assert_restored()
+
+
 def test_a_crash_restores_the_terminal_and_shows_the_error(
     ten: Path, start: Callable[..., Pane]
 ) -> None:
@@ -1864,3 +2289,143 @@ def test_code_background_stays_close_to_the_terminals(
     background: tuple[int, int, int], shade: str
 ) -> None:
     assert app._shade(background) == shade
+
+
+# Panes that show something else than a notebook
+
+
+class Feed(BasePane):
+    """Two cards: a line of text, and a document with rows of text around each picture."""
+
+    _ITEM = "card"
+
+    def __init__(self, *pngs: bytes) -> None:
+        super().__init__("feed")
+        self.pngs_in_document = pngs
+        output = Output("doc", 0, range(2, 3), range(0, 60), "# Plan", True)
+        rows = [[Segment("a note")], [], [Segment("a document")]]
+        self._show(["note", "doc"], Page(rows, [], [0, 2], [output]), follow=True)
+
+    def _full(self, output: Output) -> Full:
+        """Pictures of 4 rows, each after 6 rows of text, and 6 more rows of text."""
+        body: list[Row] = []
+        images = []
+        for number, png in enumerate(self.pngs_in_document):
+            body += [[Segment(f"text {number}.{i}")] for i in range(6)]
+            images.append(Plot(png, len(body), 3, Size(20, 4)))
+            body += [[] for _ in range(4)]
+        body += [[Segment(f"end {i}")] for i in range(6)]
+        return Full([], body, 8, 0, len(body), images)
+
+
+def _open_document(*pngs: bytes) -> Feed:
+    feed = Feed(*pngs)
+    feed.resize(60, 9, CELL)  # 8 rows and the status line
+    _press(feed, "j", "z")
+    assert feed.opened
+    return feed
+
+
+def test_a_pane_works_without_a_notebook() -> None:
+    feed = Feed()
+    feed.resize(60, 9, CELL)
+    assert _text(feed)[:3] == ["a note", "", "a document"]
+    assert "feed · card 2/2" in _text(feed)[-1]  # it followed to the end
+    _press(feed, "g", "c", "r", "i", "enter")  # keys about code do nothing
+    assert feed.selected == "note"
+    _press(feed, "z")
+    assert "end 0" in _text(feed)[0]
+    _press(feed, "esc")
+    assert feed.selected == "doc"
+
+
+def test_an_opened_document_scrolls_through_its_pictures() -> None:
+    first, second = _png(200, 80), _png(200, 160)
+    feed = _open_document(first, second)
+    # 8 rows show 6 of text and the first 2 of the picture.
+    assert feed.plots() == [(first, 3, Slice(6, 20, 2, 0, 200, 40))]
+    _press(feed, "down", "down")
+    assert feed.plots() == [(first, 3, Slice(4, 20, 4, 0, 200, 80))]
+    assert _text(feed)[3:5] == ["text 0.5", ""]
+    _press(feed, *["down"] * 6)  # its top 2 rows are gone
+    assert feed.plots() == [(first, 3, Slice(0, 20, 2, 40, 200, 40))]
+    _press(feed, "down", "down")
+    assert feed.plots() == [(second, 3, Slice(6, 20, 2, 0, 200, 80))]
+    _press(feed, "G")
+    assert feed.plots() == [(second, 3, Slice(0, 20, 2, 80, 200, 80))]
+
+
+def test_two_pictures_of_a_document_can_be_in_view() -> None:
+    first, second = _png(200, 80), _png(200, 160)
+    feed = _open_document(first, second)
+    feed.resize(60, 31, CELL)
+    assert [(png, part.row) for png, _, part in feed.plots()] == [(first, 6), (second, 16)]
+
+
+def test_pictures_of_an_opened_document_stay_in_the_terminal() -> None:
+    feed = _open_document(_png())
+    images = Images()
+    assert b"a=t" in draw(feed, images)
+    _press(feed, "down")
+    frame = draw(feed, images)
+    assert b"a=p" in frame
+    assert b"a=t" not in frame  # not sent again
+    _press(feed, "esc")
+    assert b"a=d,d=I" in draw(feed, images)  # and freed when it is closed
+
+
+def test_a_document_has_no_pictures_when_the_status_line_has_the_only_row() -> None:
+    feed = _open_document(_png())
+    feed.resize(60, 1, CELL)
+    assert feed.plots() == []
+
+
+_OTHER = """
+from rich.segment import Segment
+from zoshyt.viewer import pane, render
+class Feed(pane.Pane):
+    def __init__(self):
+        super().__init__("feed")
+        self.polls = 0
+    def poll(self):
+        self.polls = min(self.polls + 1, 3)
+        cards = range(self.polls)
+        rows = [row for n in cards for row in ([Segment(f"card {n}")], [])][:-1]
+        page = render.Page(rows, [], [2 * n for n in cards], [])
+        self._show([str(n) for n in cards], page, follow=True)
+        self.changed = True
+    def close(self):
+        print("closed", self.selected is not None, flush=True)
+app.open = lambda _: app.open_pane(Feed, "watch")
+"""
+
+
+def test_the_loop_runs_any_pane(path: Path, start: Callable[..., Pane]) -> None:
+    pane = start(path, _OTHER)
+    pane.wait_for(b"card 2")
+    pane.send(b"\x1b[<0;1;1M")  # a click on the first line
+    pane.wait_for(b"item 1/3")
+    pane.send(b"q")
+    assert pane.wait_exit() == 0
+    assert b"closed True" in pane.output
+    pane.assert_restored()
+
+
+def test_a_pane_without_a_terminal_names_its_command(capsys: pytest.CaptureFixture[str]) -> None:
+    assert app.open_pane(Feed, "watch") == 1
+    assert capsys.readouterr().err == "zoshyt: watch needs a terminal\n"
+
+
+@pytest.mark.parametrize(
+    ("colour", "background", "used"),
+    [
+        ((1, 2, 255), (0, 0, 0), "#0102ff"),
+        (None, (20, 20, 20), "#dddddd"),
+        (None, (250, 250, 240), "#222222"),
+        (None, None, "#dddddd"),
+    ],
+)
+def test_the_text_colour_can_always_be_read(
+    colour: tuple[int, int, int] | None, background: tuple[int, int, int] | None, used: str
+) -> None:
+    assert app._text_colour(colour, background) == used

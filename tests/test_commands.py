@@ -1,5 +1,6 @@
 """Tests of `run`, `show` and `stop` through the installed `zoshyt` program, on real kernels."""
 
+import json
 import os
 import re
 import signal
@@ -9,6 +10,7 @@ import sys
 import threading
 import time
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 
 import nbformat
@@ -16,7 +18,7 @@ import pytest
 from jupyter_client.channels import ZMQSocketChannel
 from nbformat.v4 import new_output
 
-from zoshyt import commands, kernel, store
+from zoshyt import cli, commands, feed, files, kernel, store
 from zoshyt.selection import Publisher
 
 ZOSHYT = str(Path(sys.executable).with_name("zoshyt"))
@@ -300,6 +302,161 @@ def test_show_selected_of_a_missing_notebook_says_so(path: Path) -> None:
     assert zoshyt("show", path, "--selected") == (1, "", f"zoshyt: {path}: not found\n")
 
 
+@pytest.fixture
+def project(path: Path) -> Path:
+    """A project folder; it needs the notebook fixture's own runtime directory."""
+    folder = path.parent / "project"
+    (folder / ".git").mkdir(parents=True)
+    (folder / "sub").mkdir()
+    return folder
+
+
+@pytest.fixture
+def watch(project: Path) -> Iterator[Publisher]:
+    publisher = Publisher(feed.feed_path(feed.project_root(project)))
+    yield publisher
+    publisher.close()
+
+
+def test_show_selected_prints_a_note(project: Path, watch: Publisher) -> None:
+    note = feed.add_note(project, "# Idea\n\n\x1b[31mred\x1b[0m $x$\n")
+    feed.add_note(project, "other")
+    watch.set(note.id)
+    for folder in (project, project / "sub"):
+        assert zoshyt("show", folder, "--selected") == (0, "# Idea\n\nred $x$\n", "")
+
+
+def test_show_selected_prints_the_absolute_path_of_a_file(project: Path, watch: Publisher) -> None:
+    file = project / "sub" / "a  b.png"
+    watch.set(feed.add_file(project, file, (1,)).id)
+    assert zoshyt("show", project, "--selected") == (0, f"{file.resolve()}\n", "")
+    outside = project.parent / "b.png"
+    watch.set(feed.add_file(project, outside, (1,)).id)
+    assert zoshyt("show", project, "--selected") == (0, f"{outside.resolve()}\n", "")
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        *("a\rb.png", "a\nb.png", "a\tb.png", "\x1b[31mred.png", "a\x9bb.png"),
+        *("a\u202egnp.md", "a\u200bb.png", os.fsdecode(b"caf\xe9.png")),
+    ],
+)
+def test_show_selected_prints_an_unusual_path_as_json(
+    project: Path, watch: Publisher, name: str
+) -> None:
+    watch.set(feed.add_file(project, project / name, (1,)).id)
+    code, out, _ = zoshyt("show", project, "--selected")
+    assert code == 0
+    assert out.isascii() and out.count("\n") == 1 and out[:-1].isprintable()
+    path = json.loads(out)
+    assert os.fsencode(path) == os.fsencode(project.resolve() / name)
+
+
+def test_show_selected_prints_a_readable_path_as_it_is(project: Path, watch: Publisher) -> None:
+    file = project.resolve() / "зошит β é 📈.png"
+    watch.set(feed.add_file(project, file, (1,)).id)
+    assert zoshyt("show", project, "--selected") == (0, f"{file}\n", "")
+
+
+def test_show_selected_says_that_a_path_cannot_be_followed(project: Path, watch: Publisher) -> None:
+    for number in range(1500):
+        (project / f"{number}.png").symlink_to(f"{number + 1}.png")
+    feed.add_note(project, "a")
+    line = {"v": 1, "id": "x", "time": 5.0, "file": "0.png", "stamp": [1]}
+    with feed.feed_path(project).open("a") as f:
+        f.write(json.dumps(line) + "\n")
+    watch.set("x")
+    message = "the path of the selected file cannot be followed"
+    assert zoshyt("show", project, "--selected") == (1, "", f"zoshyt: {project}: {message}\n")
+
+
+def test_post_allows_only_the_file_that_it_checked(
+    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    checked, other = project.parent.resolve() / "a.png", project.parent.resolve() / "b.png"
+    checked.write_text("a")
+    other.write_text("other")
+    link = project / "link.png"
+    link.symlink_to(checked)
+    real = files.stamp
+
+    def stamp(path: Path) -> feed.Stamp | None:
+        found = real(path)
+        link.unlink()
+        link.symlink_to(other)
+        return found
+
+    monkeypatch.setattr(files, "stamp", stamp)
+    monkeypatch.chdir(project)
+    assert cli.main(["post", "link.png"]) == 0
+    (card,) = feed.load(project)
+    assert (card.file, card.stamp) == (Path("link.png"), real(checked))
+    assert feed.allowed(project, card) is None
+    assert feed.allowed(project, replace(card, file=other)) is None
+    assert feed.allowed(project, replace(card, file=checked)) == checked
+
+
+def test_post_of_a_path_that_cannot_be_followed_is_a_short_error(project: Path) -> None:
+    for number in range(1500):
+        (project / f"{number}.png").symlink_to(f"{number + 1}.png")
+    (project / "loop.png").symlink_to("loop.png")
+    for name in ("0.png", "0.png/a.png", "loop.png", "a" * 300 + ".png"):
+        result = zoshyt("post", project / name)
+        assert result == (1, "", f"zoshyt: {project / name}: not found\n")
+
+
+def test_show_selected_does_not_print_a_path_that_is_not_allowed(
+    project: Path, watch: Publisher
+) -> None:
+    (project / "link.png").symlink_to(project.parent / "secret.png")
+    feed.add_note(project, "a")
+    line = {"v": 1, "id": "x", "time": 5.0, "file": "link.png", "stamp": [1]}
+    with feed.feed_path(project).open("a") as f:
+        f.write(json.dumps(line) + "\n")
+    watch.set("x")
+    message = "the selected file is outside the project; `zoshyt post` it to allow it"
+    assert zoshyt("show", project, "--selected") == (1, "", f"zoshyt: {project}: {message}\n")
+
+
+def test_show_selected_prints_a_count(project: Path, watch: Publisher) -> None:
+    watch.set(feed.add_count(project, 34).id)
+    assert zoshyt("show", project, "--selected") == (0, "34 files changed\n", "")
+
+
+def test_show_selected_survives_a_note_that_is_not_unicode(project: Path, watch: Publisher) -> None:
+    watch.set(feed.add_note(project, "a \ud800").id)
+    assert zoshyt("show", project, "--selected") == (0, "a \\ud800\n", "")
+
+
+def test_show_selected_without_a_watch_pane_is_a_clear_error(project: Path) -> None:
+    feed.add_note(project, "a")
+    message = f"zoshyt: {project}: no card is selected; is `zoshyt watch` open and not empty?\n"
+    assert zoshyt("show", project, "--selected") == (1, "", message)
+
+
+def test_show_selected_after_the_card_went_is_a_clear_error(
+    project: Path, watch: Publisher
+) -> None:
+    watch.set("gone")
+    message = f"zoshyt: {project}: the selected card is no longer in the feed\n"
+    assert zoshyt("show", project, "--selected") == (1, "", message)
+
+
+def test_show_selected_reports_a_feed_that_cannot_be_used(project: Path, watch: Publisher) -> None:
+    (project / ".zoshyt").write_text("not a folder")
+    watch.set("a")
+    code, out, err = zoshyt("show", project, "--selected")
+    assert (code, out) == (1, "")
+    assert err == f"zoshyt: {project.resolve()}/.zoshyt: not a folder\n"
+
+
+@pytest.mark.parametrize("number", [[], ["3"]])
+def test_show_of_a_folder_needs_selected(project: Path, number: list[str]) -> None:
+    message = f"zoshyt: {project}: a folder; only `show FOLDER --selected` works\n"
+    assert zoshyt("show", project, *number) == (1, "", message)
+
+
 STYLER = "<pandas.io.formats.style.Styler at 0x1>"
 STYLED = (
     "<style>#T { color: red }</style><table><caption>Spend\x1b[2J</caption><thead>"
@@ -483,3 +640,17 @@ def test_the_plot_hint_is_a_clean_command(path: Path, name: str, shown: str) -> 
     [line] = commands._run_lines(path.with_name(name), 2, outputs)
     command = f"zoshyt show {shown.format(folder=path.parent)} 2"
     assert line == f"[1 plot; save as PNG: {command}]"
+
+
+def test_show_prints_the_explanation_on_its_own_line_before_the_code(path: Path) -> None:
+    store.add_cell(path, "x = 1\ny = 2", about="Sets\x1b[31m two\n\u202evalues.\x07")
+    store.add_cell(path, "z = 3")
+    shown = "[1] code\nabout: Sets two values.\nx = 1\ny = 2\n\n[2] code\nz = 3\n"
+    assert zoshyt("show", path) == (0, shown, "")
+
+
+def test_show_leaves_out_an_explanation_of_older_code_or_of_text(path: Path) -> None:
+    store.add_cell(path, "x = 1", about="Sets x.")
+    store.edit_cell(path, 1, "x = 2")
+    store.add_cell(path, "# Title", markdown=True, about="A title.")
+    assert zoshyt("show", path) == (0, "[1] code\nx = 2\n\n[2] markdown\n# Title\n", "")

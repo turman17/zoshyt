@@ -10,7 +10,6 @@ import threading
 import time
 import zlib
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
@@ -36,13 +35,6 @@ def _png(width: int, height: int) -> bytes:
     return (
         b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", pixels) + chunk(b"IEND", b"")
     )
-
-
-@dataclass(frozen=True)
-class Drawn(Picture):
-    """A diagram, with this many pixels for each pixel of its own size."""
-
-    scale: float = 1.0
 
 
 class Pictures:
@@ -398,7 +390,7 @@ def test_a_diagram_that_arrives_keeps_the_place_and_opens(
     view = show()
     _press(view, "g", *["down"] * 5)
     assert "between" in _text(view)[0]
-    pictures.there[source] = Drawn(_png(400, 240), 400, 240, 2.0)  # 20 columns and 6 rows
+    pictures.there[source] = Picture(_png(400, 240), 400, 240, 2.0)  # 20 columns and 6 rows
     pictures.new = True
     _settle(view)
     assert "between" in _text(view)[0]
@@ -414,7 +406,7 @@ def test_a_changed_diagram_file_stays_open(
     root: Path, pictures: Pictures, show: Callable[..., FeedView]
 ) -> None:
     for source, width in (("graph LR\n", 200), ("graph TD\n", 300)):
-        pictures.there[source] = Drawn(_png(width, 100), width, 100)
+        pictures.there[source] = Picture(_png(width, 100), width, 100)
     _add(root, "a.mmd", "graph LR\n")
     view = show()
     _press(view, "z")

@@ -4,7 +4,6 @@ import threading
 import time
 import zlib
 from collections.abc import Iterator
-from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -36,13 +35,6 @@ def _png(width: int, height: int) -> bytes:
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", pixels)
 
 
-@dataclass(frozen=True)
-class Drawn(Picture):
-    """A diagram, with this many pixels for each pixel of its own size."""
-
-    scale: float = 1.0
-
-
 class Pictures:
     """Has only the pictures that a test puts there, by file name or by source."""
 
@@ -71,7 +63,7 @@ class Pictures:
     def draw(self, source: str, width: int, height: int, scale: float = 1.0) -> bytes:
         """Add a diagram of this own size."""
         pixels = round(width * scale), round(height * scale)
-        self.there[source] = Drawn(_png(*pixels), *pixels, scale)
+        self.there[source] = Picture(_png(*pixels), *pixels, scale)
         self.new = True
         return self.there[source].png
 
@@ -684,9 +676,27 @@ def test_a_diagram_is_never_larger_than_its_room(cards: Cards, pictures: Picture
     long = "graph TD\n"
     pictures.draw(long, 200, 2000)
     fence = f"```mermaid\n{long}```"
-    # 60 % of the pane, but no more than fits in a shortened text.
-    assert _page(cards, _note(fence, "b"), rows=20).plots[0].size.rows == 12
-    assert _page(cards, _note(fence, "c"), rows=90).plots[0].size.rows == 15
+    assert _page(cards, _note(fence, "b"), rows=20).plots[0].size.rows == 12  # 60 %
+
+
+def test_a_diagram_in_a_shortened_text_takes_the_rows_that_are_left(
+    cards: Cards, pictures: Pictures, tmp_path: Path
+) -> None:
+    long = "graph TD\n"
+    pictures.draw(long, 200, 4000)
+
+    def rows(before: int, pane_rows: int, name: str) -> tuple[int, int]:
+        """The rows of the diagram after so many others, and of the whole text."""
+        lines = "".join(f"- line {i}\n" for i in range(before - 1))
+        text = f"{lines}\n```mermaid\n{long}```\n\nafter"
+        page = _page(cards, _file(tmp_path, name, text), rows=pane_rows)
+        return sum(plot.size.rows for plot in page.plots), len(_body(page))
+
+    assert rows(5, 90, "a.md") == (24, 30)  # up to the line that says that there is more
+    assert rows(5, 30, "b.md") == (18, 25)  # 60 % of the pane
+    assert rows(14, 90, "c.md") == (15, 30)
+    assert rows(16, 90, "d.md") == (0, 17)  # less than 15 rows are left
+    assert _page(cards, _note(f"```mermaid\n{long}```"), rows=200).plots[0].size.rows == 59
 
 
 @pytest.mark.parametrize("info", ["mermaid", "Mermaid", " MERMAID title=x"])

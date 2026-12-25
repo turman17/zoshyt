@@ -35,7 +35,8 @@ from zoshyt.viewer.render import (
     wrap,
 )
 
-# Pictures in a shortened text are lower than others, so that one cannot take all of its rows.
+# Pictures in a shortened text are lower than others, so that one cannot take all of its rows. Only
+# a diagram may take all that are left: a long one cannot be read at this height.
 _PICTURE_ROWS = 15
 # How much larger than its own size an image is shown. Plots for a sharp screen need some of it.
 _ENLARGED = 1.5
@@ -258,7 +259,11 @@ def lay_out(
         elif isinstance(what, Diagram):
             if opened:
                 room += frame.gutter  # which an opened text does not have
-            shown = _diagram(look, what, frame, pane_rows, room, opened)
+            max_rows = max(1, int(pane_rows * MAX_PLOT_HEIGHT))
+            if limit is not None:  # the rows that are left, without the last line
+                own = int(frame.pane_rows * MAX_PLOT_HEIGHT)
+                max_rows = max(max_rows, min(own, limit - 1 - len(rows)))
+            shown = _diagram(look, what, frame, max_rows, room, opened)
         else:
             shown = image_in(what, pane_rows, room)
         start = len(rows)
@@ -340,7 +345,7 @@ def _formula_size(pixels: ImageSize, room: int, max_rows: int, cell: CellSize) -
 
 
 def _diagram(
-    look: Look, diagram: Diagram, frame: Frame, pane_rows: int, room: int, opened: bool
+    look: Look, diagram: Diagram, frame: Frame, max_rows: int, room: int, opened: bool
 ) -> Plot | list[Row] | PictureError:
     """The diagram, or an error if its code is to be shown, with the reason if it is broken."""
     if frame.cell is None:
@@ -353,10 +358,10 @@ def _diagram(
     own = _own_size(key, found) if found else look.size(key)
     if own is None:
         return note("drawing…", room)
-    size = fit_image(own, room, pane_rows, frame.cell, enlarge_to=0)
+    size = fit_image(own, room, max_rows, frame.cell, max_height=1.0, enlarge_to=0)
     if opened:
-        whole = fit_image(own, room, pane_rows, frame.cell, max_height=1.0)
-        long = fit_image(own, room, pane_rows, frame.cell, max_height=None, enlarge_to=0)
+        whole = fit_image(own, room, frame.pane_rows, frame.cell, max_height=1.0)
+        long = fit_image(own, room, frame.pane_rows, frame.cell, max_height=None, enlarge_to=0)
         size = max(whole, long)
     return Plot(found.png, 0, 0, size) if found else _held_place(size, room)
 

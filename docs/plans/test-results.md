@@ -9,7 +9,7 @@
 - Rejected: a pytest plugin (one tool only, and it changes the user's project), reading JUnit files (needs options for every tool), a pseudo-terminal for the command (the agent's output would change).
 
 ## Tasks
-- [ ] A1 (M) `feed.py`: run cards, output files and their deletion, one card per command and folder; one card and one permission per file whatever the capital letters  group: A  owns: `feed.py`, `files.py`, `tests/test_feed.py`, `tests/test_files.py`  verify: `uv run pytest tests/test_feed.py tests/test_files.py`
+- [x] A1 (M) `feed.py`: run cards, output files and their deletion, one card per command and folder; one card and one permission per file whatever the capital letters  group: A  owns: `feed.py`, `files.py`, `tests/test_feed.py`, `tests/test_files.py`  verify: `uv run pytest tests/test_feed.py tests/test_files.py`
 - [ ] B1 (M) `results.py`: pytest, cargo test, go test, vitest, jest, several in one output, and anything else; real outputs of each as test files  group: B  owns: `results.py`, `tests/test_results.py`, `tests/outputs/`  verify: `uv run pytest tests/test_results.py`
 - [ ] B2 (M) `runs.py`: run, pass on, copy with start and end kept, exit codes, signals, a closed reader such as `| head`, processes that the command leaves behind  group: B  owns: `runs.py`, `tests/test_runs.py`  verify: `uv run pytest tests/test_runs.py`
 - [ ] C1 (M) `viewer/texts.py` split from `cards.py` with no change in behaviour, then formulas in Markdown cells  group: C  owns: `viewer/{texts,cards,render,app,pane}.py`, `tests/test_{texts,cards,render,app}.py`  verify: those tests, and a comparison of random steps with `main` for notebooks without formulas

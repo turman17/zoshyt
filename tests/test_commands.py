@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 
 import nbformat
@@ -17,7 +18,7 @@ import pytest
 from jupyter_client.channels import ZMQSocketChannel
 from nbformat.v4 import new_output
 
-from zoshyt import commands, feed, kernel, store
+from zoshyt import cli, commands, feed, files, kernel, store
 from zoshyt.selection import Publisher
 
 ZOSHYT = str(Path(sys.executable).with_name("zoshyt"))
@@ -334,15 +335,75 @@ def test_show_selected_prints_the_absolute_path_of_a_file(project: Path, watch: 
     assert zoshyt("show", project, "--selected") == (0, f"{outside.resolve()}\n", "")
 
 
-@pytest.mark.parametrize("name", ["a\rb.png", "a\nb.png", "\x1b[31mred.png", "a\x9bb.png"])
-def test_show_selected_prints_a_path_with_control_characters_as_json(
+@pytest.mark.parametrize(
+    "name",
+    [
+        *("a\rb.png", "a\nb.png", "a\tb.png", "\x1b[31mred.png", "a\x9bb.png"),
+        *("a\u202egnp.md", "a\u200bb.png", os.fsdecode(b"caf\xe9.png")),
+    ],
+)
+def test_show_selected_prints_an_unusual_path_as_json(
     project: Path, watch: Publisher, name: str
 ) -> None:
     watch.set(feed.add_file(project, project / name, (1,)).id)
     code, out, _ = zoshyt("show", project, "--selected")
     assert code == 0
     assert out.isascii() and out.count("\n") == 1 and out[:-1].isprintable()
-    assert json.loads(out) == str(project.resolve() / name)
+    path = json.loads(out)
+    assert os.fsencode(path) == os.fsencode(project.resolve() / name)
+
+
+def test_show_selected_prints_a_readable_path_as_it_is(project: Path, watch: Publisher) -> None:
+    file = project.resolve() / "зошит β é 📈.png"
+    watch.set(feed.add_file(project, file, (1,)).id)
+    assert zoshyt("show", project, "--selected") == (0, f"{file}\n", "")
+
+
+def test_show_selected_says_that_a_path_cannot_be_followed(project: Path, watch: Publisher) -> None:
+    for number in range(1500):
+        (project / f"{number}.png").symlink_to(f"{number + 1}.png")
+    feed.add_note(project, "a")
+    line = {"v": 1, "id": "x", "time": 5.0, "file": "0.png", "stamp": [1]}
+    with feed.feed_path(project).open("a") as f:
+        f.write(json.dumps(line) + "\n")
+    watch.set("x")
+    message = "the path of the selected file cannot be followed"
+    assert zoshyt("show", project, "--selected") == (1, "", f"zoshyt: {project}: {message}\n")
+
+
+def test_post_allows_only_the_file_that_it_checked(
+    project: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    checked, other = project.parent.resolve() / "a.png", project.parent.resolve() / "b.png"
+    checked.write_text("a")
+    other.write_text("other")
+    link = project / "link.png"
+    link.symlink_to(checked)
+    real = files.stamp
+
+    def stamp(path: Path) -> feed.Stamp | None:
+        found = real(path)
+        link.unlink()
+        link.symlink_to(other)
+        return found
+
+    monkeypatch.setattr(files, "stamp", stamp)
+    monkeypatch.chdir(project)
+    assert cli.main(["post", "link.png"]) == 0
+    (card,) = feed.load(project)
+    assert (card.file, card.stamp) == (Path("link.png"), real(checked))
+    assert feed.allowed(project, card) is None
+    assert feed.allowed(project, replace(card, file=other)) is None
+    assert feed.allowed(project, replace(card, file=checked)) == checked
+
+
+def test_post_of_a_path_that_cannot_be_followed_is_a_short_error(project: Path) -> None:
+    for number in range(1500):
+        (project / f"{number}.png").symlink_to(f"{number + 1}.png")
+    (project / "loop.png").symlink_to("loop.png")
+    for name in ("0.png", "0.png/a.png", "loop.png", "a" * 300 + ".png"):
+        result = zoshyt("post", project / name)
+        assert result == (1, "", f"zoshyt: {project / name}: not found\n")
 
 
 def test_show_selected_does_not_print_a_path_that_is_not_allowed(

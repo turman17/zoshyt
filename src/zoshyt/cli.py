@@ -5,6 +5,7 @@ Modules that load Jupyter or the viewer are imported only by the command that ne
 
 import argparse
 import importlib
+import os
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -105,14 +106,16 @@ def _post(paths: list[Path]) -> int:
         return 0
     checked = []
     for path in paths:
-        stamp = files.stamp(path)
+        # Resolved once, so the file that is checked is the one that may be shown.
+        real = feed.real_path(path)
+        stamp = files.stamp(real) if real else None
         if stamp is None:
-            raise _CliError(f"{path}: {'not a file' if path.exists() else 'not found'}")
+            raise _CliError(f"{path}: {'not a file' if os.path.exists(path) else 'not found'}")
         if not files.is_shown(path):
             raise _CliError(f"{path}: not an image or a Markdown file")
-        checked.append((path.absolute(), stamp))
-    for path, stamp in checked:
-        feed.add_file(root, path, stamp, again=True)
+        checked.append((path.absolute(), stamp, real))
+    for path, stamp, real in checked:
+        feed.add_file(root, path, stamp, again=True, real=real)
     return 0
 
 

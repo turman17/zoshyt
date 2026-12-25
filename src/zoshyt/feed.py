@@ -25,6 +25,9 @@ from pathlib import Path
 MAX_CARDS = 200
 MAX_NOTE = 100_000  # characters
 _MAX_BYTES = 32 * 1024 * 1024  # of the feed file
+_MAX_LINE = 1024 * 1024  # bytes; the longest note takes less
+_MAX_PATH = 4096  # characters
+_MAX_STAMP = 8  # numbers
 _MAX_LINES = 1000  # that are read, from the end
 _MAX_POSTED = 1000  # files outside the project that are remembered
 _FOLDER = ".zoshyt"
@@ -120,22 +123,46 @@ def stamp_of(info: os.stat_result) -> Stamp:
     return info.st_mtime_ns, info.st_size, info.st_ino
 
 
+def real_path(path: Path) -> Path | None:
+    """Return where the path leads, or None if that cannot be found out."""
+    try:
+        return Path(os.path.realpath(path))
+    except (OSError, ValueError, RecursionError):  # the last one for very many links
+        return None
+
+
 def allowed(root: Path, card: Card) -> Path | None:
-    """Return the real path of the card's file if it may be read, else None.
+    """Return the real path of the card's file if it can be found and may be read, else None.
 
     It may if it is inside the project, or if this user posted it here: the feed itself may
     come with a cloned project. Open the path without following a link, as it may have changed.
     """
     if card.file is None:
         return None
-    path = Path(os.path.realpath(root / card.file))
-    if path.is_relative_to(os.path.realpath(root)):
+    path, folder = real_path(root / card.file), real_path(root)
+    if path is None or folder is None:
+        return None
+    if path.is_relative_to(folder) or str(path) in _posted(_posted_path(folder)):
         return path
-    return path if str(path) in _posted(_posted_path(root)) else None
+    return None
+
+
+def posted_stamp(root: Path) -> Stamp | None:
+    """Return what changes whenever another file outside the project may be read."""
+    try:
+        return stamp_of(_posted_path(root).lstat())
+    except OSError:
+        return None
 
 
 def add_file(
-    root: Path, path: Path, stamp: Stamp, again: bool = False, *, automatic: bool = False
+    root: Path,
+    path: Path,
+    stamp: Stamp,
+    again: bool = False,
+    *,
+    real: Path | None = None,
+    automatic: bool = False,
 ) -> Card | None:
     """Add a file's card, or move it to the end with the new stamp; it keeps its id.
 
@@ -144,29 +171,33 @@ def add_file(
     A relative path starts at the project, not at the current folder.
 
     With `automatic`, nobody named this file: returns None and changes nothing if the stamp is
-    not that of the file any more. Otherwise a file outside the project may be read from now on.
+    not that of the file any more. Otherwise a file outside the project may be read from now on:
+    `real`, the real path that the caller has checked, or else where the path leads now.
     """
     root = root.resolve()
     path = root / path
     # Only the folder is resolved: a file that is a link keeps the name it was given by.
-    path = path.parent.resolve() / path.name
+    folder, real = real_path(path.parent), real or real_path(path)
+    if folder is None or real is None:
+        raise FeedError(f"{path}: the path cannot be followed")
+    path = folder / path.name
     if path.is_relative_to(root):
         path = path.relative_to(root)
     card = _new_card(file=path, stamp=tuple(stamp))
     with _locked(root) as folder:
-        if automatic:
-            if not _is_current(root / path, card.stamp):
-                return None
-        else:
-            _allow(root, Path(os.path.realpath(root / path)))
+        if automatic and not _is_current(root / path, card.stamp):
+            return None
         entries = _read(folder)
         old = next((c for _, c in entries if c is not None and c.file == path), None)
         if old is not None:
-            if old.stamp == card.stamp and not again:
-                return old
             card = replace(card, id=old.id)
+        if old is not None and old.stamp == card.stamp and not again:
+            card = old
+        else:
             entries = [e for e in entries if e[1] is None or e[1].file != path]
-        _save(folder, entries, card)
+            _save(folder, entries, card)
+        if not automatic:
+            _allow(root, real)  # only now, so that a post that fails allows nothing
         return card
 
 
@@ -293,15 +324,17 @@ def _read(folder: int) -> list[tuple[bytes, Card | None]]:
             raise FeedError(f"{_FOLDER}/{_FILE}: not a regular file") from e
         raise
     with open(fd, "rb") as f:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
             raise FeedError(f"{_FOLDER}/{_FILE}: not a regular file")
-        data = f.read(_MAX_BYTES + 1)
-    if len(data) > _MAX_BYTES:
+        # It may grow meanwhile, so what is read has the same limit.
+        data = f.read(_MAX_BYTES + 1) if info.st_size <= _MAX_BYTES else None
+    if data is None or len(data) > _MAX_BYTES:
         raise FeedError(f"{_FOLDER}/{_FILE}: larger than {_MAX_BYTES >> 20} MB; delete it")
     entries: list[tuple[bytes, Card | None]] = []
     ids: set[str] = set()
     for line in reversed(data.rstrip().rsplit(b"\n", _MAX_LINES)[-_MAX_LINES:]):
-        if not line.strip():
+        if len(line) > _MAX_LINE or not line.strip():
             continue
         with suppress(ValueError, RecursionError):
             card = _parse(line)
@@ -336,8 +369,8 @@ def _format(card: Card) -> bytes:
         data |= {"file": str(card.file), "stamp": card.stamp}
     else:
         data["count"] = card.count
-    # Only ASCII, which also keeps file names that are not UTF-8.
-    return json.dumps(data).encode()
+    # What UTF-8 cannot hold, as in some file names, is escaped the way JSON does it.
+    return json.dumps(data, ensure_ascii=False).encode(errors="backslashreplace")
 
 
 def _parse(line: bytes) -> Card | None:
@@ -357,7 +390,11 @@ def _parse(line: bytes) -> Card | None:
     match data:
         case {"note": str(note)} if len(note) <= MAX_NOTE:
             return Card(card_id, when, note=note)
-        case {"file": str(name), "stamp": [*stamp]} if all(type(n) is int for n in stamp):
+        case {"file": str(name), "stamp": list(stamp)} if (
+            len(name) <= _MAX_PATH
+            and len(stamp) <= _MAX_STAMP
+            and all(type(n) is int for n in stamp)
+        ):
             # Raises ValueError for half of a surrogate pair, which no file name can hold.
             if name and b"\0" not in os.fsencode(name):
                 return Card(card_id, when, file=Path(name), stamp=tuple(stamp))

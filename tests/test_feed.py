@@ -7,6 +7,7 @@ import stat
 import subprocess
 import sys
 import time
+import tracemalloc
 from pathlib import Path
 
 import pytest
@@ -257,6 +258,8 @@ def test_only_the_last_200_cards_are_kept(root: Path) -> None:
         line_of(note=None, count="3"),
         line_of(note=None, file="a.png"),
         line_of(note=None, file="a.png", stamp=[1, "2", 3]),
+        line_of(note=None, file="a.png", stamp=[1] * 9),
+        line_of(note=None, file="a/" * 2048 + "b", stamp=[1, 2, 3]),
         line_of(note=None, file="", stamp=[1, 2, 3]),
         line_of(note=None, file="a\0.png", stamp=[1, 2, 3]),
         line_of(note=None, file="\ud800.png", stamp=[1, 2, 3]),
@@ -265,7 +268,7 @@ def test_only_the_last_200_cards_are_kept(root: Path) -> None:
 def test_a_damaged_line_is_skipped(root: Path, line: bytes) -> None:
     feed.add_note(root, "a")
     append(root, line)
-    append(root, line_of())
+    append(root, line_of(id="y"))  # another id, as the later card would win
     assert notes(root) == ["a", "made by hand"]
     feed.add_note(root, "b")
     assert notes(root) == ["a", "made by hand", "b"]
@@ -355,12 +358,12 @@ def test_a_huge_feed_is_not_read(root: Path) -> None:
 
 def test_long_notes_never_make_the_feed_too_large_to_read(root: Path) -> None:
     feed.add_note(root, "first")
-    long = "📈" * 100_000
+    long = "\x01" * 100_000  # takes the most bytes
     with feed.feed_path(root).open("ab") as f:
-        f.writelines(line_of(id=str(n), note=long) + b"\n" for n in range(27))
+        f.writelines(line_of(id=str(n), note=long) + b"\n" for n in range(55))
     feed.add_note(root, long)
     cards = feed.load(root)
-    assert 20 < len(cards) < 28
+    assert 50 < len(cards) < 56
     assert cards[-1].note == long
 
 
@@ -553,3 +556,90 @@ def test_the_project_can_be_spelled_in_another_case(root: Path) -> None:
         pytest.skip("this disk tells the names apart")
     card = feed.add_file(root, Path("/b.png"), STAMP)
     assert feed.allowed(other, card) == Path("/b.png")
+
+
+def test_a_feed_that_is_too_large_is_refused_unread(root: Path) -> None:
+    (root / ".zoshyt").mkdir()
+    with feed.feed_path(root).open("wb") as f:
+        f.truncate(32 * 1024 * 1024 + 1)
+    tracemalloc.start()
+    try:
+        with pytest.raises(FeedError, match="larger than 32 MB"):
+            feed.load(root)
+        assert tracemalloc.get_traced_memory()[1] < 1_000_000
+    finally:
+        tracemalloc.stop()
+
+
+def test_a_very_long_line_is_not_parsed(root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    feed.add_note(root, "a")
+    append(root, line_of(v=2, video="x" * (1 << 20)))
+    parsed = []
+    real = feed._parse
+    monkeypatch.setattr(feed, "_parse", lambda line: parsed.append(line) or real(line))
+    assert notes(root) == ["a"]
+    assert len(parsed) == 1
+
+
+@pytest.mark.parametrize("character", ["📈", "\x01", '"', "\ud800", "é"])
+def test_the_longest_note_can_be_read_again(root: Path, character: str) -> None:
+    note = character * feed.MAX_NOTE
+    feed.add_note(root, note)
+    assert notes(root) == [note]
+
+
+@pytest.fixture
+def deep(root: Path) -> Path:
+    """The first of many links, each to the next one, with a real file at the end."""
+    (root / "1500.png").write_text("x")
+    for number in reversed(range(1500)):
+        (root / f"{number}.png").symlink_to(f"{number + 1}.png")
+    with pytest.raises(RecursionError):
+        os.path.realpath(root / "0.png")
+    return root / "0.png"
+
+
+def test_a_path_that_cannot_be_followed_is_not_allowed(
+    root: Path, deep: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    card = Card("x", 1, file=Path("0.png"))
+    assert feed.allowed(root, card) is None
+    for path in (deep, deep / "a.png"):
+        with pytest.raises(FeedError, match="cannot be followed"):
+            feed.add_file(root, path, STAMP)
+    assert feed.load(root) == []
+    for error in (OSError("no"), ValueError("no")):
+
+        def fail(*_: object, error: Exception = error, **__: object) -> str:
+            raise error
+
+        monkeypatch.setattr(os.path, "realpath", fail)
+        assert feed.allowed(root, card) is None
+
+
+def test_a_post_that_fails_allows_nothing(root: Path) -> None:
+    outside = root.parent / "secret.png"
+    card = Card("x", 1, file=outside)
+    (root / ".zoshyt").mkdir()
+    with feed.feed_path(root).open("wb") as f:
+        f.truncate(32 * 1024 * 1024 + 1)
+    with pytest.raises(FeedError, match="larger than 32 MB"):
+        feed.add_file(root, outside, STAMP, again=True)
+    assert feed.allowed(root, card) is None
+
+
+def test_a_path_is_allowed_only_after_its_card_was_written(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    outside = root.parent / "secret.png"
+    before = []
+    real = feed._write
+
+    def write(folder: int, data: bytes) -> None:
+        real(folder, data)
+        before.append(feed.allowed(root, Card("x", 1, file=outside)))
+
+    monkeypatch.setattr(feed, "_write", write)
+    card = feed.add_file(root, outside, STAMP)
+    assert before == [None]
+    assert feed.allowed(root, card) == outside

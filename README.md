@@ -133,7 +133,7 @@ Cells are numbered from 1. Cell source is read from stdin.
 | `zoshyt stop FILE` | end the kernel |
 | `zoshyt watch [FOLDER]` | show new images, documents and notes of a project; without FOLDER, of the current one |
 | `zoshyt post [FILE…]` | show images or Markdown files there; without FILE, a Markdown note from stdin |
-| `zoshyt show FOLDER --selected` | print the card selected in the watch pane: a note's text, or the path of a file, as a JSON string if it has control characters |
+| `zoshyt show FOLDER --selected` | print the card selected in the watch pane: a note's text, or the path of a file, as a JSON string if it has unprintable characters |
 
 A styled table is printed as text. If it has more than 60 rows, only the first and last 30 are.
 

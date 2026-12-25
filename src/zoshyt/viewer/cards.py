@@ -198,6 +198,7 @@ class Cards:
         self._places: tuple[_Text, list[range]] | None = None  # of the opened document
         self._sizes: dict[object, ImageSize | None] = {}  # of images that are not there now
         self._stamps: dict[Path, Stamp | None] = {}  # of the files looked at for the page
+        self._posted: Stamp | None = None  # the list of files that the user allowed
         self._real: dict[str, Path | None] = {}  # what may be read for each card with a file
 
     def page(
@@ -225,6 +226,8 @@ class Cards:
         self._stamps = {
             path: files.stamp(path) for card in cards if (path := self._path(card)) is not None
         }
+        # Looked at first: a file can be allowed right after its card was seen.
+        self._posted = feed.posted_stamp(self._root)
         self._real = {
             card.id: feed.allowed(self._root, card) for card in cards if card.file is not None
         }
@@ -290,6 +293,8 @@ class Cards:
     def poll(self) -> bool:
         """Whether the page or the opened document may look different if made again."""
         drawn, read = self._pictures.poll(), self._reader.poll()
+        if None in self._real.values() and feed.posted_stamp(self._root) != self._posted:
+            return True
         return drawn or read or any(files.stamp(p) != old for p, old in self._stamps.items())
 
     @property
@@ -376,10 +381,10 @@ class Cards:
         look: "_Look",
     ) -> tuple[_Laid, bytes | str | None]:
         """What is below the title, and what it opens as."""
-        if card.file is not None and real is None:
-            return _said("outside the project · zoshyt post shows it", settings.width), None
         if card.file is not None and stamp is None:
             return _said("the file is missing", settings.width), None
+        if card.file is not None and real is None:
+            return _said("outside the project · zoshyt post shows it", settings.width), None
         if card.file is None or _is_document(card.file):
             if text is None:
                 return _said("reading…", settings.width, plain=True), None
@@ -457,7 +462,7 @@ class Cards:
             if not found.is_relative_to(self._root):
                 return _note(f"[{name}: not in the project]", room)
             stamp = look.stamps[found] = files.stamp(found)
-        except (OSError, ValueError):  # such as a name with a zero byte
+        except (OSError, ValueError, RecursionError):  # a zero byte, or very many links
             stamp = None
         if stamp is None:
             return _note(f"[{name}: the file is missing]", room)

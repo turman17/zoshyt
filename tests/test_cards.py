@@ -697,3 +697,33 @@ def test_images_that_are_there_already_count_for_the_limit(
     assert cards.full(page.outputs[0]).images == []
     monkeypatch.setattr(module, "_MAX_OPENED", len(pictures.there["a.png"].png))
     assert len(cards.full(page.outputs[0]).images) == 2  # the same one twice
+
+
+def test_a_path_that_cannot_be_followed_is_an_unreadable_file(cards: Cards, tmp_path: Path) -> None:
+    (tmp_path / "1500.png").write_bytes(b"x")
+    for number in reversed(range(1500)):
+        (tmp_path / f"{number}.png").symlink_to(f"{number + 1}.png")
+    card = Card("f", time.time(), file=Path("0.png"), stamp=(1, 2, 3))
+    assert _body(_page(cards, card)) == ["[the file is missing]"]
+    assert _body(_page(cards, _note("![](0.png)")))[-1] == "[0.png: the file is missing]"
+
+
+def test_a_card_is_shown_once_its_file_is_allowed(
+    pictures: Pictures, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A pane can see the card of a post before the file is allowed."""
+    monkeypatch.setenv("JUPYTER_RUNTIME_DIR", str(tmp_path / "runtime"))
+    root, outside = tmp_path / "project", tmp_path / "plan.md"
+    root.mkdir()
+    outside.write_text("the text")
+    cards = Cards(root, pictures)
+    with monkeypatch.context() as patch:
+        patch.setattr(feed, "_allow", lambda *_: None)
+        card = feed.add_file(root, outside, files.stamp(outside))
+    assert _body(_page(cards, card)) == ["[outside the project · zoshyt post shows it]"]
+    assert not cards.poll()
+    feed.add_file(root, outside, files.stamp(outside))
+    assert cards.poll()
+    assert _body(_page(cards, card)) == ["the text"]
+    assert not cards.poll()
+    cards.close()

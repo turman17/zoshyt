@@ -19,6 +19,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 MAX_CARDS = 200
+MAX_NOTE = 100_000  # characters
+_MAX_BYTES = 32 * 1024 * 1024  # of the feed file
 _FOLDER = ".zoshyt"
 _FILE = "feed.jsonl"
 _TEMP = "feed.jsonl.tmp"
@@ -50,14 +52,27 @@ class Card:
 
 
 def project_root(start: Path) -> Path:
-    """Return the nearest folder upwards with a feed, else the git root, else `start` itself."""
+    """Return the nearest folder upwards with a feed, else the git root, else `start` itself.
+
+    A feed above the git root does not count, and outside git neither does one in the home
+    folder, unless `start` is the home folder.
+    """
     start = start.resolve()
-    for name in (_FOLDER, ".git"):
-        for folder in (start, *start.parents):
-            # A link counts too: using it is an error, not a reason to pick another folder.
-            if os.path.lexists(folder / name):
-                return folder
+    git = git_root(start)
+    home = Path.home().resolve()
+    for folder in (start, *start.parents):
+        # A link counts too: using it is an error, not a reason to pick another folder.
+        if os.path.lexists(folder / _FOLDER) and (git or folder == start or folder != home):
+            return folder
+        if folder == git:
+            return git
     return start
+
+
+def git_root(start: Path) -> Path | None:
+    """Return the nearest folder upwards with `.git`, which is a file in a worktree."""
+    start = start.resolve()
+    return next((f for f in (start, *start.parents) if os.path.lexists(f / ".git")), None)
 
 
 def feed_path(root: Path) -> Path:
@@ -85,13 +100,16 @@ def add_note(root: Path, text: str) -> Card:
     """Add a note, given as Markdown."""
     if not text.strip():
         raise FeedError("the note is empty")
+    if len(text) > MAX_NOTE:
+        raise FeedError(f"the note is longer than {MAX_NOTE:,} characters")
     return _add(root, _new_card(note=text))
 
 
-def add_file(root: Path, path: Path, stamp: Stamp) -> Card:
+def add_file(root: Path, path: Path, stamp: Stamp, again: bool = False) -> Card:
     """Add a file's card, or move it to the end with the new stamp; it keeps its id.
 
     Changes nothing if the card has this stamp already: two panes may report the same file.
+    With `again` it moves to the end anyway, for a file that was posted on purpose.
     A relative path starts at the project, not at the current folder.
     """
     root = root.resolve()
@@ -100,7 +118,7 @@ def add_file(root: Path, path: Path, stamp: Stamp) -> Card:
     path = path.parent.resolve() / path.name
     if path.is_relative_to(root):
         path = path.relative_to(root)
-    return _add(root, _new_card(file=path, stamp=tuple(stamp)))
+    return _add(root, _new_card(file=path, stamp=tuple(stamp)), again)
 
 
 def add_count(root: Path, n: int) -> Card:
@@ -118,7 +136,7 @@ def _new_card(
     return Card(uuid.uuid4().hex, time.time(), note, file, stamp, count)
 
 
-def _add(root: Path, card: Card) -> Card:
+def _add(root: Path, card: Card, again: bool = False) -> Card:
     with _errors(root):
         with suppress(FileExistsError):
             (root / _FOLDER).mkdir(mode=0o700)
@@ -130,15 +148,25 @@ def _add(root: Path, card: Card) -> Card:
             if card.file is not None:
                 old = next((c for _, c in entries if c is not None and c.file == card.file), None)
                 if old is not None:
-                    if old.stamp == card.stamp:
+                    if old.stamp == card.stamp and not again:
                         return old
                     card = replace(card, id=old.id)
                     entries = [e for e in entries if e[1] is None or e[1].file != card.file]
             lines = [line for line, _ in entries] + [_format(card)]
-            _write(folder, b"".join(line + b"\n" for line in lines[-MAX_CARDS:]))
+            _write(folder, _join(lines[-MAX_CARDS:]))
             return card
         finally:
             os.close(folder)
+
+
+def _join(lines: list[bytes]) -> bytes:
+    """Return the file's content, without the oldest lines if it would be too large to read."""
+    size = sum(len(line) + 1 for line in lines)
+    first = 0
+    while size > _MAX_BYTES:
+        size -= len(lines[first]) + 1
+        first += 1
+    return b"".join(line + b"\n" for line in lines[first:])
 
 
 @contextmanager
@@ -184,8 +212,11 @@ def _read(folder: int) -> list[tuple[bytes, Card | None]]:
             raise FeedError(f"{_FOLDER}/{_FILE}: not a regular file") from e
         raise
     with open(fd, "rb") as f:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
             raise FeedError(f"{_FOLDER}/{_FILE}: not a regular file")
+        if info.st_size > _MAX_BYTES:
+            raise FeedError(f"{_FOLDER}/{_FILE}: larger than {_MAX_BYTES >> 20} MB; delete it")
         lines = f.read().split(b"\n")
     entries = []
     for line in lines:

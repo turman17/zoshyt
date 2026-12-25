@@ -36,14 +36,14 @@ _TEXT_CONTRAST = 4.5
 _LINE_CONTRAST = 3.3  # below 3 the library replaces the colour of lines by black or white
 _FRONT_MATTER = re.compile(r"\A\s*---[ \t]*\r?\n.*?\n[ \t]*---[ \t]*(?:\r?\n|\Z)", re.S)
 _DIRECTIVE = re.compile(r"%%\{.*?\}%%", re.S)
-_SECTION = re.compile(r"^[ \t]*section[ \t]+(.*)", re.M)
+_SECTION = re.compile(r"^[ \t]*section[ \t]+(.*)", re.M | re.I)
 _ROOT_COLOUR = re.compile(r"<style>[^{]*\{[^}]*?\bfill:([^;}]+)")
 _TRANSLATE = re.compile(r"translate\((-?[\d.]+)")
 _DATE_SIZE = 12  # pixels, below a Gantt chart
 # Without the name of a theme the library ignores the colours of a diagram. Added at the end, so
 # that no line number changes.
 _USE_BASE = '\n%%{init: {"theme": "base"}}%%'
-_OWN_BACKGROUND = re.compile(r"""(?<![\w-])background["']?\s*:\s*["']?(#?\w+)""")
+_OWN_BACKGROUND = re.compile(r"""(?<![\w-])background["']?\s*:\s*["']?(#?\w+(?:\([^()]*\))?)""")
 _MEASURE = merman.MermanTextMeasurementOperation
 _MEASURED = {  # the widths that boxes are made for, and the kind of answer that each needs
     _MEASURE.MERMAID_CALCULATE_TEXT_DIMENSIONS: merman.MermanTextMeasurementResultKind.METRICS,
@@ -295,8 +295,8 @@ def _make_room(root: ElementTree.Element) -> None:
     area = (width + 2 * around) * height
     scale = min(1.0, math.sqrt(_MAX_MEASURED / max(1.0, area)))
     texts.set("viewBox", f"{left - around} {top} {width + 2 * around} {height}")
-    texts.set("width", str(max(1, round((width + 2 * around) * scale))))
-    texts.set("height", str(max(1, round(height * scale))))
+    texts.set("width", str(max(1, int((width + 2 * around) * scale))))
+    texts.set("height", str(max(1, int(height * scale))))
     box = _ink(texts).getbbox()
     if box is None:
         return

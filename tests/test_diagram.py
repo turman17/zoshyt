@@ -237,8 +237,9 @@ def test_a_gantt_chart_has_room_for_long_text(text: str) -> None:
     assert_not_cut_off(to_svg(f"gantt\ndateFormat YYYY-MM-DD\n{text}", *DARK))
 
 
-def test_bars_of_a_gantt_chart_do_not_cover_a_long_section() -> None:
-    root = to_svg(f"gantt\ndateFormat YYYY-MM-DD\nsection {LONG}\nx :2026-12-10, 20d", *DARK)
+@pytest.mark.parametrize("keyword", ["section", "Section"])
+def test_bars_of_a_gantt_chart_do_not_cover_a_long_section(keyword: str) -> None:
+    root = to_svg(f"gantt\ndateFormat YYYY-MM-DD\n{keyword} {LONG}\nx :2026-12-10, 20d", *DARK)
     bar = 0.0
     for shape in root.iter(f"{SVG}rect"):
         if "task" in shape.get("class", "").split():
@@ -249,6 +250,22 @@ def test_bars_of_a_gantt_chart_do_not_cover_a_long_section() -> None:
             element.set("style", "display:none")
     ink = draw(root).getchannel("A").getbbox()
     assert ink is not None and ink[2] / 2 < bar
+
+
+def test_measuring_stays_within_its_pixels(monkeypatch: pytest.MonkeyPatch) -> None:
+    areas = []
+    ink = diagram._ink
+
+    def noted(root: ElementTree.Element) -> Image.Image:
+        image = ink(root)
+        areas.append(image.width * image.height)
+        return image
+
+    monkeypatch.setattr(diagram, "_ink", noted)
+    for width in range(40_000, 40_010):
+        settings = f'%%{{init: {{"gantt": {{"useWidth": {width}}}}}}}%%'
+        to_svg(f"{settings}\ngantt\ndateFormat YYYY-MM-DD\nx :2026-12-10, 20d", *DARK)
+    assert 1_900_000 < max(areas) <= 2_000_000
 
 
 def is_opened(pipe: Path, code: str, text: str) -> bool:
@@ -390,6 +407,8 @@ BLACK = "theme: base\n  themeVariables:\n    background: '#000000'\n    textColo
             "#aabbcc",
         ),
         ("%%{init: {'themeVariables': {'background': 'navy'}}}%%\n", "#000080"),
+        ("---\nconfig:\n  themeVariables:\n    background: rgb(0, 0, 128)\n---\n", "#000080"),
+        ("%%{init: {'themeVariables': {'background': 'hsl(240, 100%, 25%)'}}}%%\n", "#000080"),
         # A setting with a similar name.
         ('%%{init: {"themeVariables": {"edgeLabelBackground": "#000000"}}}%%\n', "#ffffff"),
     ],

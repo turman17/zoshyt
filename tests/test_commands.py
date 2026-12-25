@@ -483,3 +483,17 @@ def test_the_plot_hint_is_a_clean_command(path: Path, name: str, shown: str) -> 
     [line] = commands._run_lines(path.with_name(name), 2, outputs)
     command = f"zoshyt show {shown.format(folder=path.parent)} 2"
     assert line == f"[1 plot; save as PNG: {command}]"
+
+
+def test_show_prints_the_explanation_on_its_own_line_before_the_code(path: Path) -> None:
+    store.add_cell(path, "x = 1\ny = 2", about="Sets\x1b[31m two\nvalues.\x07")
+    store.add_cell(path, "z = 3")
+    shown = "[1] code\nabout: Sets two values.\nx = 1\ny = 2\n\n[2] code\nz = 3\n"
+    assert zoshyt("show", path) == (0, shown, "")
+
+
+def test_show_leaves_out_an_explanation_of_older_code_or_of_text(path: Path) -> None:
+    store.add_cell(path, "x = 1", about="Sets x.")
+    store.edit_cell(path, 1, "x = 2")
+    store.add_cell(path, "# Title", markdown=True, about="A title.")
+    assert zoshyt("show", path) == (0, "[1] code\nx = 2\n\n[2] markdown\n# Title\n", "")

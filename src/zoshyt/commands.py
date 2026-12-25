@@ -74,7 +74,10 @@ def _show(path: Path, cells: list[tuple[int, NotebookNode]], *, everything: bool
     plots = _PlotFolder(path)
     blocks = []
     for n, cell in cells:
-        lines = [f"[{n}] {cell.cell_type}", plain(cell.source).rstrip("\n")]
+        lines = [f"[{n}] {cell.cell_type}"]
+        if cell.cell_type == "code" and (about := store.about(cell)):
+            lines.append(f"about: {_one_line(about)}")
+        lines.append(plain(cell.source).rstrip("\n"))
         if cell.get("outputs"):
             lines += ["--- output", *_output_lines(cell, n, plots)]
         plots.remove_old(n)

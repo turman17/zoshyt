@@ -175,3 +175,41 @@ def test_errors_do_not_pass_on_terminal_codes(tmp_path: Path, args: list[str]) -
     assert result.returncode in (1, 2)
     assert "abc.ipynb" in result.stderr.decode()
     assert not any(code in result.stderr.decode() for code in "\x1b\x07\x9b")
+
+
+@pytest.mark.parametrize("about", ["Sets x.", "Ставить x.\nThen more."])
+def test_add_and_edit_save_the_explanation(path: Path, about: str) -> None:
+    assert zoshyt("add", path, "--about", about, stdin=b"x = 1\n").stdout == b"1\n"
+    [cell] = store.load(path).cells
+    assert (cell.source, store.about(cell)) == ("x = 1", about)
+    assert zoshyt("edit", path, "1", "--about", "Sets y.", stdin=b"y = 2\n").returncode == 0
+    [cell] = store.load(path).cells
+    assert (cell.source, store.about(cell)) == ("y = 2", "Sets y.")
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["add", "--markdown", "--about", "text"],
+        ["add", "--about", ""],
+        ["add", "--about", " \n\t"],
+        ["edit", "1", "--about", " "],
+        ["add", "--about", b"\xff"],
+    ],
+)
+def test_bad_explanations_exit_2_and_change_nothing(path: Path, args: list[str | bytes]) -> None:
+    store.add_cell(path, "x = 1")
+    before = path.read_bytes()
+    result = zoshyt(args[0], path, *map(os.fsdecode, args[1:]), stdin=b"y")
+    assert result.returncode == 2
+    assert b"Traceback" not in result.stderr
+    assert path.read_bytes() == before
+
+
+def test_edit_refuses_to_explain_a_markdown_cell(path: Path) -> None:
+    store.add_cell(path, "# Title", markdown=True)
+    before = path.read_bytes()
+    result = zoshyt("edit", path, "1", "--about", "A title.", stdin=b"# New")
+    assert result.returncode == 1
+    assert result.stderr == f"zoshyt: {path}: cell 1 is markdown; --about is for code\n".encode()
+    assert path.read_bytes() == before

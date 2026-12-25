@@ -26,7 +26,10 @@ class _Parser(argparse.ArgumentParser):
 def main(argv: Sequence[str] | None = None) -> int:
     """Run one command and return its exit code."""
     try:
-        args = _parser().parse_args(argv)
+        parser = _parser()
+        args = parser.parse_args(argv)
+        if args.command == "add" and args.markdown and args.about is not None:
+            parser.error("argument --about: not allowed with argument --markdown")
         from zoshyt.store import NotebookError
 
         try:
@@ -44,10 +47,7 @@ def _dispatch(args: argparse.Namespace) -> int:
         case "add":
             return _add(args)
         case "edit":
-            from zoshyt import store
-
-            store.edit_cell(args.file, args.number, _read_source())
-            return 0
+            return _edit(args)
         case "run":
             # None means every cell, on a fresh kernel.
             return _module("zoshyt.commands").run(args.file, args.number)
@@ -66,9 +66,22 @@ def _add(args: argparse.Namespace) -> int:
 
     # Import first: failing after the cell is saved would invite a retry that adds it twice.
     commands = _module("zoshyt.commands") if args.run else None
-    number, _ = store.add_cell(args.file, _read_source(), markdown=args.markdown)
+    number, _ = store.add_cell(args.file, _read_source(), markdown=args.markdown, about=args.about)
     print(number, flush=True)
     return commands.run(args.file, number) if commands else 0
+
+
+def _edit(args: argparse.Namespace) -> int:
+    from zoshyt import store
+
+    source = _read_source()
+    if args.about is not None:
+        cell = store.cell_at(args.file, store.load(args.file), args.number)
+        if cell.cell_type != "code":
+            message = f"cell {args.number} is {cell.cell_type}; --about is for code"
+            raise _CliError(f"{args.file}: {message}")
+    store.edit_cell(args.file, args.number, source, about=args.about)
+    return 0
 
 
 def _module(name: str) -> ModuleType:
@@ -94,6 +107,16 @@ def _cell_number(text: str) -> int:
     return int(text)
 
 
+def _explanation(text: str) -> str:
+    if not text.strip():
+        raise argparse.ArgumentTypeError("the explanation is empty")
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise argparse.ArgumentTypeError("the explanation is not UTF-8 text") from None
+    return text
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = _Parser(
         prog="zoshyt", description="A terminal notebook that sits beside a coding agent."
@@ -112,8 +135,13 @@ def _parser() -> argparse.ArgumentParser:
     kind.add_argument("--markdown", action="store_true", help="add text instead of code")
     kind.add_argument("--run", action="store_true", help="also run the new cell")
 
+    # Not in the group above: an explained cell can also be run.
+    about = {"type": _explanation, "metavar": "TEXT", "help": "explain the code in plain words"}
+    add.add_argument("--about", **about)
+
     edit = command("edit", "Replace a cell's source from stdin and clear its output.")
     edit.add_argument("number", type=_cell_number, help="cell number, from 1")
+    edit.add_argument("--about", **about)
 
     run = command("run", "Run a cell, save its output and print the text.")
     which = run.add_mutually_exclusive_group(required=True)

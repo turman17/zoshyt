@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/assets/banner.png" alt="Зoshyt logo, a spiral notebook with a terminal prompt on its cover, and the words: a live notebook in your terminal, beside your coding agent" width="800">
+</p>
+
 # zoshyt
 
 Zoshyt (зошит, "notebook") is a terminal notebook pane that sits beside a coding agent. The agent

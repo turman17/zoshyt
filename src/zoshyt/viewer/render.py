@@ -73,6 +73,7 @@ _NUMBER = re.compile(
     r"[-+−(]?[$€£₴]?[-+−]?\d[\d,_ ]*(?:\.\d*)?(?:[eE][-+]?\d+)?[%)]?|[Nn]a[Nn]|NaT|None|<NA>|[-–—]"
 )
 _SURROGATE = re.compile(r"[\ud800-\udfff]")
+_JOINER = "\u200d"
 _ERASE_LINE = re.compile(r"^.*\x1b\[2K", re.MULTILINE)
 _ERASE_TO_END = re.compile(r"\x1b\[0?K")
 
@@ -350,7 +351,29 @@ def more_row(count: int, what: str, width: int) -> list[Row]:
 def clean(text: str) -> str:
     """Remove every control code except newline and tab."""
     text = _CONTROLS.sub("", text.replace("\r\n", "\n").replace("\r", "\n"))
-    return _SURROGATE.sub("\ufffd", text)
+    return _drop_joiners(_SURROGATE.sub("\ufffd", text))
+
+
+def _drop_joiners(text: str) -> str:
+    """Remove the joiners that have no character before them to join, as they have in emoji.
+
+    Rich counts the width of a text with them in two ways, and fails when it cuts one.
+    """
+    if _JOINER not in text:
+        return text
+    kept = []
+    joins = False
+    for character in text:
+        if character == _JOINER:
+            if not joins:
+                continue
+            joins = False
+        elif character.isspace():
+            joins = False
+        elif cell_len(character):
+            joins = True
+        kept.append(character)
+    return "".join(kept)
 
 
 def _short_text(text: str, width: int, *, cut: bool = False) -> tuple[list[Row], bool]:
@@ -444,6 +467,9 @@ def _overwrite(line: str, decoder: AnsiDecoder) -> Text:
     for part in _ERASE_LINE.sub("", line).split("\r"):
         erased = _ERASE_TO_END.search(part)
         part = _CONTROLS_BUT_SGR.sub(lambda found: found[1] or "", part)
+        if _JOINER in part:  # each piece between colours is cut on its own
+            pieces = _SGR_CODES.split(part)
+            part = "".join(p if i % 2 else _drop_joiners(p) for i, p in enumerate(pieces))
         new = decoder.decode_line(_SURROGATE.sub("\ufffd", part))
         new.expand_tabs(_TAB)
         if erased:

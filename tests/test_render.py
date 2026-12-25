@@ -885,3 +885,31 @@ def test_changed_output_replaces_the_cached_one() -> None:
     changed.id = cell.id
     shown = renderer.render(new_notebook(cells=[changed]), WIDTH, 50, CELL)
     assert body(shown) == ["x", "", "1", "2"]
+
+
+# A joiner that has nothing to join makes rich count the width of a text in two ways, and fail.
+JOINERS = [
+    "\u200d\u200d漢漢ab",
+    "a \ufe0f\u200d漢漢",
+    "\u0301\u200d漢漢漢",
+    "漢\u200d\ufe0f\u200d\u200d漢漢",
+]
+
+
+@pytest.mark.parametrize("text", JOINERS)
+@pytest.mark.parametrize("width", [1, 2, 3, 5])
+def test_joiners_without_anything_to_join_do_not_break_the_pane(text: str, width: int) -> None:
+    entities = text.replace("\u200d", "&#8205;")
+    for cell in (
+        code(f"a = '{text}'\n{text}", stream(f"{text}\n\x1b[31m{text}\x1b[0m{text}\n")),
+        new_markdown_cell(f"{text}\n\n# {text}\n\n- {text}\n\n`{text}`\n\n{entities}"),
+    ):
+        shown = page(cell, width=GUTTER + width)
+        assert "漢" in "".join(plain(shown)) or width == 1
+
+
+def test_emoji_made_with_joiners_stay_whole() -> None:
+    family, coder, heart = "👩\u200d👩\u200d👧", "👩🏽\u200d💻", "❤️\u200d🔥"
+    text = f"{family} {coder} {heart}"
+    assert body(page(code("x", stream(f"\x1b[31m{text}\x1b[0m\n"))))[-1] == text
+    assert body(page(new_markdown_cell(text))) == [text]

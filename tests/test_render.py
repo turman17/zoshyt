@@ -556,6 +556,32 @@ def test_carriage_return_overwrites_the_line(text: str, shown: list[str]) -> Non
     assert output(stream(text)) == shown
 
 
+@pytest.mark.parametrize(
+    ("text", "shown"),
+    [
+        ("abcdef\r\x1b[31mXY\x1b[0m\r1", [("1", None), ("Y", "color(1)"), ("cdef", None)]),
+        ("漢字ab\rx", [("x字ab", None)]),  # half of a wide character is dropped
+        ("abc\r漢", [("漢c", None)]),
+        ("ab\rlonger", [("longer", None)]),
+        ("ab\r", [("ab", None)]),
+        ("\u200d\u200d漢\ra", [("a", None)]),  # rich cannot cut this one
+        ("abc\rx\x1b[K\ry", [("y", None)]),
+    ],
+)
+def test_what_a_carriage_return_leaves_of_a_line(
+    text: str, shown: list[tuple[str, str | None]]
+) -> None:
+    ((row,), _) = render.terminal_text(text, None)
+    assert [(s.text, str(s.style) if s.style else None) for s in row] == shown
+
+
+@pytest.mark.parametrize("start", ["x" * 500_000, "漢" * 200_000, "\x1b[31mab\x1b[0m" * 40_000])
+def test_many_carriage_returns_take_linear_time(start: str) -> None:
+    began = time.perf_counter()
+    render.terminal_text(start + "\r50 %" * 5_000, None)
+    assert time.perf_counter() - began < 3  # it took 10 and more
+
+
 def test_progress_bar_split_over_stream_outputs_stays_on_one_line() -> None:
     parts = [stream(f"\r{n}%", "stderr") for n in (10, 50, 100)]
     assert output(*parts) == ["100%"]

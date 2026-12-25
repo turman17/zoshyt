@@ -1,0 +1,31 @@
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+    Blocking waiting for file lock on package cache
+   Compiling shop v0.1.0 (/work/cg_ok)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.88s
+     Running unittests src/lib.rs (target/debug/build/shop/69f47ab5f7730117/out/shop-69f47ab5f7730117)
+
+running 4 tests
+test tests::slow ... ignored
+test tests::adds ... ok
+test tests::prices ... ok
+test tests::panics - should panic ... ok
+
+test result: ok. 3 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/api.rs (target/debug/build/shop/243ffabd0ca9d274/out/api-243ffabd0ca9d274)
+
+running 2 tests
+test closes ... ok
+test opens ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests shop
+
+running 1 test
+test src/lib.rs - add (line 1) ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.35s
+

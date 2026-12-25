@@ -1,0 +1,57 @@
+[1m[92m    Blocking[0m waiting for file lock on package cache
+[1m[92m    Blocking[0m waiting for file lock on package cache
+[1m[92m    Finished[0m `test` profile [unoptimized + debuginfo] target(s) in 0.00s
+[1m[92m     Running[0m unittests src/lib.rs (target/debug/build/shop/69f47ab5f7730117/out/shop-69f47ab5f7730117)
+
+running 4 tests
+test tests::adds ... [32mok(B[m
+test tests::slow ... [33mignored(B[m
+test tests::prices ... [31mFAILED(B[m
+test tests::panics - should panic ... [32mok(B[m
+
+failures:
+
+---- tests::prices stdout ----
+looking at prices
+
+thread 'tests::prices' (12746808) panicked at src/lib.rs:17:9:
+assertion `left == right` failed
+  left: 4
+ right: 5
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    tests::prices
+
+test result: [31mFAILED(B[m. 2 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[91merror[0m: test failed, to rerun pass `--lib`
+[1m[92m     Running[0m tests/api.rs (target/debug/build/shop/243ffabd0ca9d274/out/api-243ffabd0ca9d274)
+
+running 2 tests
+test closes ... [31mFAILED(B[m
+test opens ... [32mok(B[m
+
+failures:
+
+---- closes stdout ----
+Error: "still open"
+
+
+failures:
+    closes
+
+test result: [31mFAILED(B[m. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[91merror[0m: test failed, to rerun pass `--test api`
+[1m[92m   Doc-tests[0m shop
+
+running 1 test
+test src/lib.rs - add (line 1) ... [32mok(B[m
+
+test result: [32mok(B[m. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s
+
+[1m[91merror[0m: 2 targets failed:
+    `--lib`
+    `--test api`

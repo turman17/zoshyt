@@ -1,0 +1,9 @@
+
+ RUN  v5.1.2 /work/vt
+
+
+ Test Files  1 passed (1)
+      Tests  1 passed | 1 skipped | 1 todo (3)
+   Start at  11:55:41
+   Duration  100ms (transform 51%, import 30%, worker 10%, tests 8%)
+

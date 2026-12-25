@@ -1,0 +1,5 @@
+# example.com/shop/build [example.com/shop/build.test]
+build/b_test.go:5:32: undefined: undefined
+FAIL	example.com/shop/build [build failed]
+ok  	example.com/shop/text	(cached)
+FAIL

@@ -1,0 +1,82 @@
+[1m============================= test session starts ==============================[0m
+platform darwin -- Python 3.12.10, pytest-9.2.0, pluggy-1.7.0 -- /work/.venv/bin/python
+rootdir: /work/py
+plugins: platformdirs-4.16.0
+[1mcollecting ... [0mcollected 16 items
+
+test_calc.py::test_add [32mPASSED[0m[32m                                            [  6%][0m
+test_calc.py::test_text[a] [32mPASSED[0m[32m                                        [ 12%][0m
+test_calc.py::test_text[b - c] [31mFAILED[0m[31m                                    [ 18%][0m
+test_calc.py::test_text[d e] [31mFAILED[0m[31m                                      [ 25%][0m
+test_calc.py::TestGroup::test_inside [31mFAILED[0m[31m                              [ 31%][0m
+test_calc.py::test_fixture [31mERROR[0m[31m                                         [ 37%][0m
+test_calc.py::test_skipped [33mSKIPPED[0m (later)[31m                               [ 43%][0m
+test_calc.py::test_xfail [33mXFAIL[0m[31m                                           [ 50%][0m
+test_calc.py::test_xpass [33mXPASS[0m[31m                                           [ 56%][0m
+test_good.py::test_n[0] [32mPASSED[0m[31m                                           [ 62%][0m
+test_good.py::test_n[1] [32mPASSED[0m[31m                                           [ 68%][0m
+test_good.py::test_n[2] [32mPASSED[0m[31m                                           [ 75%][0m
+test_good.py::test_n[3] [32mPASSED[0m[31m                                           [ 81%][0m
+test_good.py::test_n[4] [32mPASSED[0m[31m                                           [ 87%][0m
+test_good.py::test_skipped [33mSKIPPED[0m (later)[31m                               [ 93%][0m
+test_good.py::test_xfail [33mXFAIL[0m[31m                                           [100%][0m
+
+==================================== ERRORS ====================================
+[31m[1m________________________ ERROR at setup of test_fixture ________________________[0m
+
+    [0m[37m@pytest[39;49;00m.fixture[90m[39;49;00m
+    [94mdef[39;49;00m[90m [39;49;00m[92mbroken[39;49;00m():[90m[39;49;00m
+>       [94mraise[39;49;00m [96mRuntimeError[39;49;00m([33m"[39;49;00m[33mno database[39;49;00m[33m"[39;49;00m)[90m[39;49;00m
+[1m[31mE       RuntimeError: no database[0m
+
+[1m[31mtest_calc.py[0m:25: RuntimeError
+=================================== FAILURES ===================================
+[31m[1m_______________________________ test_text[b - c] _______________________________[0m
+
+text = 'b - c'
+
+    [0m[37m@pytest[39;49;00m.mark.parametrize([33m"[39;49;00m[33mtext[39;49;00m[33m"[39;49;00m, [[33m"[39;49;00m[33ma[39;49;00m[33m"[39;49;00m, [33m"[39;49;00m[33mb - c[39;49;00m[33m"[39;49;00m, [33m"[39;49;00m[33md e[39;49;00m[33m"[39;49;00m])[90m[39;49;00m
+    [94mdef[39;49;00m[90m [39;49;00m[92mtest_text[39;49;00m(text):[90m[39;49;00m
+        [96mprint[39;49;00m([33m"[39;49;00m[33mcaptured[39;49;00m[33m"[39;49;00m, text)[90m[39;49;00m
+>       [94massert[39;49;00m text == [33m"[39;49;00m[33ma[39;49;00m[33m"[39;49;00m[90m[39;49;00m
+[1m[31mE       AssertionError: assert 'b - c' == 'a'[0m
+[1m[31mE         [0m
+[1m[31mE         [0m[91m- a[39;49;00m[90m[39;49;00m[0m
+[1m[31mE         [92m+ b - c[39;49;00m[90m[39;49;00m[0m
+
+[1m[31mtest_calc.py[0m:15: AssertionError
+----------------------------- Captured stdout call -----------------------------
+captured b - c
+[31m[1m________________________________ test_text[d e] ________________________________[0m
+
+text = 'd e'
+
+    [0m[37m@pytest[39;49;00m.mark.parametrize([33m"[39;49;00m[33mtext[39;49;00m[33m"[39;49;00m, [[33m"[39;49;00m[33ma[39;49;00m[33m"[39;49;00m, [33m"[39;49;00m[33mb - c[39;49;00m[33m"[39;49;00m, [33m"[39;49;00m[33md e[39;49;00m[33m"[39;49;00m])[90m[39;49;00m
+    [94mdef[39;49;00m[90m [39;49;00m[92mtest_text[39;49;00m(text):[90m[39;49;00m
+        [96mprint[39;49;00m([33m"[39;49;00m[33mcaptured[39;49;00m[33m"[39;49;00m, text)[90m[39;49;00m
+>       [94massert[39;49;00m text == [33m"[39;49;00m[33ma[39;49;00m[33m"[39;49;00m[90m[39;49;00m
+[1m[31mE       AssertionError: assert 'd e' == 'a'[0m
+[1m[31mE         [0m
+[1m[31mE         [0m[91m- a[39;49;00m[90m[39;49;00m[0m
+[1m[31mE         [92m+ d e[39;49;00m[90m[39;49;00m[0m
+
+[1m[31mtest_calc.py[0m:15: AssertionError
+----------------------------- Captured stdout call -----------------------------
+captured d e
+[31m[1m____________________________ TestGroup.test_inside _____________________________[0m
+
+self = <test_calc.TestGroup object at 0x1090acfe0>
+
+    [0m[94mdef[39;49;00m[90m [39;49;00m[92mtest_inside[39;49;00m([96mself[39;49;00m):[90m[39;49;00m
+>       [94massert[39;49;00m add([94m2[39;49;00m, [94m2[39;49;00m) == [94m5[39;49;00m, [33m"[39;49;00m[33m2 failed, 3 passed in 1.00s[39;49;00m[33m"[39;49;00m[90m[39;49;00m
+[1m[31mE       AssertionError: 2 failed, 3 passed in 1.00s[0m
+[1m[31mE       assert 4 == 5[0m
+[1m[31mE        +  where 4 = add(2, 2)[0m
+
+[1m[31mtest_calc.py[0m:20: AssertionError
+[36m[1m=========================== short test summary info ============================[0m
+[31mFAILED[0m test_calc.py::[1mtest_text[b - c][0m - AssertionError: assert 'b - c' == 'a'
+[31mFAILED[0m test_calc.py::[1mtest_text[d e][0m - AssertionError: assert 'd e' == 'a'
+[31mFAILED[0m test_calc.py::[1mTestGroup::test_inside[0m - AssertionError: 2 failed, 3 passed in 1.00s
+[31mERROR[0m test_calc.py::[1mtest_fixture[0m - RuntimeError: no database
+[31m==== [31m[1m3 failed[0m, [32m7 passed[0m, [33m2 skipped[0m, [33m2 xfailed[0m, [33m1 xpassed[0m, [31m[1m1 error[0m[31m in 0.03s[0m[31m =====[0m

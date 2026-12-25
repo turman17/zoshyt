@@ -1,0 +1,19 @@
+FAIL ./import.test.js
+  ● Test suite failed to run
+
+    Cannot find module './missing.js' from 'import.test.js'
+
+    > 1 | require('./missing.js')
+        |                        ^
+      2 |
+
+      at Resolver.resolveModule (node_modules/jest-resolve/build/resolver.js:324:11)
+      at Object.<anonymous> (import.test.js:1:24)
+
+PASS ./good.test.js
+
+Test Suites: 1 failed, 1 passed, 2 total
+Tests:       1 skipped, 1 todo, 1 passed, 3 total
+Snapshots:   0 total
+Time:        0.114 s, estimated 1 s
+Ran all test suites matching /good|import/i.

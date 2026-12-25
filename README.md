@@ -4,9 +4,29 @@
 
 # zoshyt
 
-Zoshyt (зошит, "notebook") is a terminal notebook pane that sits beside a coding agent. The agent
-adds and runs cells with commands; you watch code, text and plots appear in one scrolling view.
-Everything is kept in a standard `.ipynb` file, and all commands share one live Python kernel.
+**See what your coding agent makes, right in your terminal.**
+
+Zoshyt (зошит, "notebook") is a pane that sits beside a coding agent such as Claude Code. Plots,
+diagrams, formulas, notes and test results appear there as the agent works, so you do not have to
+open a single file.
+
+<p align="center">
+  <a href="docs/assets/demo.mp4"><img src="docs/assets/demo.gif" alt="A short tour: a prompt to Claude Code, a note with a diagram and a formula, a test card that turns from red to green, a notebook with a table and plots, a plot opened with z, and code replaced by plain words with c" width="100%"></a>
+</p>
+
+<p align="center"><sub>Real Claude Code sessions in a made-up project, edited for time.
+<a href="docs/assets/demo.mp4">Watch it with sound.</a></sub></p>
+
+It has two views:
+
+| | |
+|---|---|
+| **`zoshyt watch`** is a feed of a project: new images, diagrams, documents, notes and test results. | **`zoshyt open notes.ipynb`** is a live Jupyter notebook. The agent adds and runs cells, and you both share one Python kernel. |
+| <img src="docs/assets/feed.png" alt="The feed with a note: a diagram, a formula and text"> | <img src="docs/assets/notebook.png" alt="A notebook with code and a plot"> |
+| **Test results**: which tests failed and why, until they are green. | **Explanations**: press `c` to read what the code does in plain words. |
+| <img src="docs/assets/tests.png" alt="A red card with two failed tests and the output of the first"> | <img src="docs/assets/explanations.png" alt="The same notebook with sentences in place of the code"> |
+
+Press `z` to open a plot, diagram, table or long text over the whole pane.
 
 ## Needs
 
@@ -19,28 +39,84 @@ Everything is kept in a standard `.ipynb` file, and all commands share one live 
 
 ## Install
 
-From a clone of this repository:
-
 ```sh
-uv tool install .
+uv tool install git+https://github.com/turman17/zoshyt
 ```
 
-## Use
+Or, from a clone of this repository: `uv tool install .`
 
-Open the pane; the file does not have to exist yet:
+## Start
 
-```sh
-zoshyt open notes.ipynb
-```
+1. Open a pane beside your agent, in your project:
 
-Then add cells from another pane, or let your agent do it:
+   ```sh
+   zoshyt watch               # what the agent makes in this project
+   zoshyt open notes.ipynb    # or a notebook; the file does not have to exist yet
+   ```
 
-```sh
-echo 'print("hello")' | zoshyt add notes.ipynb --run
-```
+2. [Tell your agent](#tell-your-agent) about it, once per project.
+3. Work as usual. To try it without an agent, run this in another pane:
 
-Formulas and [diagrams](#diagrams) in text cells are drawn, as in the
-[watch pane](#watch-a-project).
+   ```sh
+   echo 'Trying a **smaller** step: the loss jumps.' | zoshyt post
+   echo 'print("hello")' | zoshyt add notes.ipynb --run
+   ```
+
+## Tell your agent
+
+Paste this into your project's `AGENTS.md`:
+
+````markdown
+## Notebook
+I watch `notes.ipynb` in a zoshyt pane. Use these commands and do not edit the file directly.
+- Add and run a cell (prints its number, then its output):
+  ```sh
+  zoshyt add notes.ipynb --run --about "Prints a greeting." <<'EOF'
+  print("hello")
+  EOF
+  ```
+- Add text: `zoshyt add notes.ipynb --markdown`, with the text on stdin. Where a picture explains
+  better, such as a flow or a design, put a `mermaid` code block in it.
+- Fix cell 3: `zoshyt edit notes.ipynb 3` with the new source on stdin, then
+  `zoshyt run notes.ipynb 3`.
+- Whenever you add or edit a code cell, pass `--about` with 1-3 plain sentences, without code, that
+  say what it does.
+- See cell 3 with its plots: `zoshyt show notes.ipynb 3` prints the paths of PNG files; open them.
+- When I say "this cell", "this chart" or "this table", I mean the cell selected in my pane. Run
+  `zoshyt show notes.ipynb --selected` first: it prints that cell with its number and plots.
+- Variables persist between cells. `zoshyt run notes.ipynb --all` starts afresh.
+````
+
+And this for `zoshyt watch`:
+
+````markdown
+## Watch pane
+I watch this project in a zoshyt pane. New images, Markdown files and Mermaid files
+(`.mmd`) appear there by themselves.
+- Post a short note when you try something, and when you decide: what, why, and the result. Put a
+  formula where it helps, between `$$` on lines of its own:
+  ```sh
+  zoshyt post <<'EOF'
+  Trying ridge regression, because the features are correlated:
+
+  $$\hat\beta = (X^T X + \lambda I)^{-1} X^T y$$
+  EOF
+  ```
+- Where a picture explains better than words, such as a flow, a design or a plan, put a `mermaid`
+  code block in the note.
+- Show an image, a diagram or a Markdown file that git ignores: `zoshyt post build/plot.png`.
+- Put `zoshyt test` in front of every command that runs tests, a linter or a build, such as
+  `zoshyt test pytest -q`. Its output and exit code stay the same, and I see the result. With `&&`
+  or a pipe: `zoshyt test bash -c '…'`.
+- When I say "this image", "this card", "this note" or "this failure", run
+  `zoshyt show --selected .` first: it prints the text of the note, the path of the file to open, or
+  the result of the run with its failures and the path of the whole output.
+````
+
+## In detail
+
+A notebook is a standard `.ipynb` file, and all commands share one live Python kernel. Formulas and
+[diagrams](#diagrams) in its text cells are drawn, as in the [watch pane](#watch-a-project).
 
 ### Keys
 
@@ -92,7 +168,8 @@ but only the first 8,000 characters of each cell. Outputs are never sent. `zoshy
 ### Watch a project
 
 `zoshyt watch` shows what your agent makes in a project, not only in a notebook: images, documents,
-short notes and [test results](#test-results), newest at the bottom. Scrolling, selecting and `z` work as in a notebook.
+short notes and [test results](#test-results), newest at the bottom. Scrolling, selecting and `z` work
+as in a notebook.
 
 ```sh
 zoshyt watch
@@ -194,57 +271,6 @@ selection moved last counts.
 `zoshyt test` exits with the code of the command, or like a shell with 127 if it is not found and 126
 if it cannot be started, such as a script without a `#!` line; then there is no card. If the card
 cannot be saved, it prints one warning and the code stays that of the command.
-
-## Tell your agent
-
-Paste this into your project's `AGENTS.md`:
-
-````markdown
-## Notebook
-I watch `notes.ipynb` in a zoshyt pane. Use these commands and do not edit the file directly.
-- Add and run a cell (prints its number, then its output):
-  ```sh
-  zoshyt add notes.ipynb --run --about "Prints a greeting." <<'EOF'
-  print("hello")
-  EOF
-  ```
-- Add text: `zoshyt add notes.ipynb --markdown`, with the text on stdin. Where a picture explains
-  better, such as a flow or a design, put a `mermaid` code block in it.
-- Fix cell 3: `zoshyt edit notes.ipynb 3` with the new source on stdin, then
-  `zoshyt run notes.ipynb 3`.
-- Whenever you add or edit a code cell, pass `--about` with 1-3 plain sentences, without code, that
-  say what it does.
-- See cell 3 with its plots: `zoshyt show notes.ipynb 3` prints the paths of PNG files; open them.
-- When I say "this cell", "this chart" or "this table", I mean the cell selected in my pane. Run
-  `zoshyt show notes.ipynb --selected` first: it prints that cell with its number and plots.
-- Variables persist between cells. `zoshyt run notes.ipynb --all` starts afresh.
-````
-
-And this for `zoshyt watch`:
-
-````markdown
-## Watch pane
-I watch this project in a zoshyt pane. New images, Markdown files and Mermaid files
-(`.mmd`) appear there by themselves.
-- Post a short note when you try something, and when you decide: what, why, and the result. Put a
-  formula where it helps, between `$$` on lines of its own:
-  ```sh
-  zoshyt post <<'EOF'
-  Trying ridge regression, because the features are correlated:
-
-  $$\hat\beta = (X^T X + \lambda I)^{-1} X^T y$$
-  EOF
-  ```
-- Where a picture explains better than words, such as a flow, a design or a plan, put a `mermaid`
-  code block in the note.
-- Show an image, a diagram or a Markdown file that git ignores: `zoshyt post build/plot.png`.
-- Put `zoshyt test` in front of every command that runs tests, a linter or a build, such as
-  `zoshyt test pytest -q`. Its output and exit code stay the same, and I see the result. With `&&`
-  or a pipe: `zoshyt test bash -c '…'`.
-- When I say "this image", "this card", "this note" or "this failure", run
-  `zoshyt show --selected .` first: it prints the text of the note, the path of the file to open, or
-  the result of the run with its failures and the path of the whole output.
-````
 
 ## Known limits
 

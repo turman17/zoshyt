@@ -3,7 +3,9 @@
 import dataclasses
 import json
 import os
+import re
 import stat
+import struct
 import subprocess
 import sys
 import time
@@ -835,6 +837,63 @@ def test_the_path_of_an_output_is_given_only_if_it_can_be_read(root: Path) -> No
     assert feed.output_path(root, card) is None
 
 
+@pytest.mark.parametrize(
+    "content",
+    [b"", b"# mine\n", b"*.png\n", b"*\n!*.out\n", b"!a\n*\n", b"\xef\xbb\xbf!a\n*\n", b"a\r*\n"],
+)
+def test_no_run_is_saved_where_git_could_see_it(root: Path, content: bytes) -> None:
+    feed.add_note(root, "a")
+    ignore = root / ".zoshyt" / ".gitignore"
+    ignore.write_bytes(content)
+    before = feed.feed_path(root).read_bytes()
+    with pytest.raises(FeedError) as error:
+        feed.add_run(root, run_of(), b"secret")
+    assert str(ignore) in str(error.value)
+    assert "`*`" in str(error.value) and "`!`" in str(error.value)
+    assert outputs(root) == []
+    assert feed.feed_path(root).read_bytes() == before
+    feed.add_note(root, "b")
+    feed.add_file(root, root / "a.md", STAMP)
+    assert notes(root) == ["a", "b", None]
+    assert ignore.read_bytes() == content
+
+
+@pytest.mark.parametrize("kind", ["link", "lost link", "folder", "pipe", "unreadable", "huge"])
+def test_no_run_is_saved_without_a_regular_gitignore(root: Path, kind: str) -> None:
+    ignore = root / ".zoshyt" / ".gitignore"
+    ignore.parent.mkdir()
+    outside = root.parent / "outside"
+    match kind:
+        case "link":
+            outside.write_text("*\n")
+            ignore.symlink_to(outside)
+        case "lost link":
+            ignore.symlink_to(outside)
+        case "folder":
+            ignore.mkdir()
+        case "pipe":
+            os.mkfifo(ignore)
+        case "unreadable":
+            ignore.write_text("*\n")
+            ignore.chmod(0)
+        case "huge":
+            ignore.write_bytes(b"*\n" + b"#" * (1 << 20))
+    with pytest.raises(FeedError, match=re.escape(str(ignore))):
+        feed.add_run(root, run_of(), b"secret")
+    assert [path.name for path in ignore.parent.iterdir()] == [".gitignore"]
+
+
+@pytest.mark.parametrize("content", [b"*", b"*\r\n", b"# all\n*\n\n", b"\xef\xbb\xbf*\n"])
+def test_a_run_is_saved_where_git_ignores_everything(root: Path, content: bytes) -> None:
+    subprocess.run(["git", "init", "-q", root], check=True)
+    feed.add_note(root, "a")
+    (root / ".zoshyt" / ".gitignore").write_bytes(content)
+    card = feed.add_run(root, run_of(), b"all")
+    assert feed.run_output(root, card) == b"all"
+    status = ["git", "-C", root, "status", "--porcelain", "--untracked-files=all"]
+    assert subprocess.run(status, check=True, capture_output=True).stdout == b""
+
+
 def test_an_empty_output_is_not_a_missing_one(root: Path) -> None:
     card = feed.add_run(root, run_of(passed=None, failed=None, names=(), excerpt=""), b"")
     assert feed.run_output(root, card) == b""
@@ -968,6 +1027,8 @@ def test_only_files_named_by_this_module_are_deleted(root: Path) -> None:
     name = outputs(root)[0].name
     ours = "0" * 32 + name[len(card.id) :]
     others = [f"{card.id}.out", f"{name}.txt", f"a {name}", "notes.out", "x.md", f"{name}\n"]
+    end = name[len(card.id) :]
+    others += [f"build{end}", f"{'0' * 31}{end}", f"{'0' * 33}{end}", f"{'0' * 31}g{end}"]
     for other in (ours, *others):
         (folder / other).write_text("a")
     (folder / f"1{ours[1:]}").mkdir()
@@ -976,6 +1037,23 @@ def test_only_files_named_by_this_module_are_deleted(root: Path) -> None:
     assert all((folder / other).exists() for other in others)
     assert (folder / f"1{ours[1:]}").is_dir()
     assert feed.run_output(root, card) == b"a"
+
+
+def test_a_card_with_another_id_never_names_an_output(root: Path) -> None:
+    feed.add_note(root, "a")
+    line = json.loads(run_line(folder="."))
+    append(root, json.dumps({**line, "id": "build"}).encode())
+    old = feed.load(root)[-1]
+    file = root / ".zoshyt" / f"build-{struct.pack('>d', old.time).hex()}.out"
+    file.write_text("not ours")
+    assert feed.run_output(root, old) is None
+    assert feed.output_path(root, old) is None
+    new = feed.add_run(root, run_of(), b"new")
+    assert re.fullmatch("[0-9a-f]{32}", new.id)
+    assert feed.load(root)[1:] == [new]
+    assert feed.run_output(root, new) == b"new"
+    assert feed.add_run(root, run_of(), b"newer").id == new.id
+    assert file.read_text() == "not ours"
 
 
 def test_a_file_that_a_newer_version_may_use_is_kept(root: Path) -> None:

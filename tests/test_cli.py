@@ -483,6 +483,17 @@ def test_a_feed_that_cannot_be_used_is_one_warning(project: Path, code: int) -> 
     assert done.stderr.count(b"\n") == 1
 
 
+def test_a_run_that_git_could_see_is_one_warning_and_no_card(project: Path) -> None:
+    (project / ".zoshyt").mkdir()
+    (project / ".zoshyt" / ".gitignore").write_text("# mine\n")
+    done = zoshyt("test", "sh", "-c", "echo hi; exit 5", cwd=project)
+    assert (done.returncode, done.stdout) == (5, b"hi\n")
+    assert done.stderr.startswith(b"zoshyt: no card for this run: ")
+    assert b".zoshyt/.gitignore" in done.stderr
+    assert done.stderr.count(b"\n") == 1
+    assert [path.name for path in (project / ".zoshyt").iterdir()] == [".gitignore"]
+
+
 # A stand-in for `results.read`: no output is known that makes it fail.
 @pytest.mark.parametrize(
     "error", [OSError(28, "No space left"), ValueError("a\nb"), RecursionError("deep")]

@@ -45,11 +45,13 @@ _MAX_POSTED = 1000  # files outside the project that are remembered
 _FOLDER = ".zoshyt"
 _FILE = "feed.jsonl"
 _TEMP = "feed.jsonl.tmp"
+_IGNORE = ".gitignore"
 _VERSION = 1
 _RUN_VERSION = 2  # of lines with a run; the first version of zoshyt skips them
 _ID = re.compile(r"[A-Za-z0-9-]{1,64}")
 _QUOTED_ID = re.compile(rf'"({_ID.pattern})"'.encode())
-_OUTPUT = re.compile(rf"({_ID.pattern})-[0-9a-f]{{16}}\.out")
+_OWN_ID = re.compile(r"[0-9a-f]{32}")  # as made here; a feed from elsewhere can have others
+_OUTPUT = re.compile(rf"({_OWN_ID.pattern})-[0-9a-f]{{16}}\.out")
 _SAME_COUNT = 5  # seconds in which several panes report the same change
 _PC_CASE_SENSITIVE = 11  # of macOS; the os module has no name for it
 _MAX_TIME = 253_000_000_000  # the year 9987: later ones are not dates any more
@@ -301,8 +303,8 @@ def add_count(root: Path, n: int, changed: Mapping[Path, Stamp] | None = None) -
 def add_run(root: Path, run: Run, output: bytes) -> Card:
     """Add a run with its whole output; it replaces that of the same command and folder.
 
-    The card keeps its id and moves to the end. The folder may be given in any way that leads
-    there from the project.
+    The card keeps its id, if that was made here, and moves to the end. The folder may be given in
+    any way that leads there from the project. Nothing is saved if git could see it.
     """
     if len(output) > MAX_OUTPUT:
         raise FeedError(f"the output is larger than {MAX_OUTPUT >> 20} MB")
@@ -319,9 +321,14 @@ def add_run(root: Path, run: Run, output: bytes) -> Card:
         raise FeedError("the run cannot be saved: a value is missing or too large")
     card = _new_card(run=run)
     with _locked(root) as folder:
+        if not _is_ignored_by_git(folder):
+            raise FeedError(
+                f"{root / _FOLDER / _IGNORE}: must be a regular file with a line `*` and no line "
+                "that starts with `!`, so that git ignores the outputs"
+            )
         entries = _read(folder)
         same = [c for _, c in entries if c is not None and _is_run(c, run)]
-        if same:
+        if same and _OWN_ID.fullmatch(same[-1].id):
             card = replace(card, id=same[-1].id)
         # The time is part of the output's name, so it has to be another one.
         while any(card.time == old.time for old in same):
@@ -342,7 +349,7 @@ def run_output(root: Path, card: Card) -> bytes | None:
 
     That is so if the card was replaced meanwhile, or if all outputs together took too much room.
     """
-    if card.run is None:
+    if card.run is None or not _OWN_ID.fullmatch(card.id):
         return None
     with suppress(OSError, FeedError):
         folder = _open_folder(root)
@@ -522,9 +529,27 @@ def _ignore_in_git(folder: int) -> None:
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     with (
         suppress(FileExistsError),
-        open(os.open(".gitignore", flags, 0o600, dir_fd=folder), "w") as f,
+        open(os.open(_IGNORE, flags, 0o600, dir_fd=folder), "w") as f,
     ):
         f.write("*\n")
+
+
+def _is_ignored_by_git(folder: int) -> bool:
+    """Return whether `.gitignore`, which may be the user's own, leaves out the whole folder."""
+
+    def opener(name: str, _: int) -> int:
+        return os.open(name, _READ_FLAGS, dir_fd=folder)
+
+    try:
+        with open(_IGNORE, "rb", opener=opener) as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return False
+            data = f.read(_MAX_LINE + 1)
+    except OSError:  # git cannot read it either, and does not follow a link
+        return False
+    # Split as git does: a single \r does not end a line, and a byte order mark is skipped.
+    lines = [line.removesuffix(b"\r") for line in data.removeprefix(b"\xef\xbb\xbf").split(b"\n")]
+    return len(data) <= _MAX_LINE and b"*" in lines and not any(x.startswith(b"!") for x in lines)
 
 
 def _read(folder: int) -> list[tuple[bytes, Card | None]]:

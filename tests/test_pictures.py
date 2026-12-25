@@ -274,6 +274,39 @@ def test_the_height_of_a_formula_is_that_of_its_text(drawn: Pictures) -> None:
     assert rows.height > 2 * small.height
 
 
+@pytest.mark.parametrize("cell", [(9, 21), (50, 200)])
+def test_a_formula_is_padded_to_whole_cells(drawn: Pictures, cell: tuple[int, int]) -> None:
+    source = r"\frac{a}{b}"
+    bare = picture(lambda: drawn.formula(source, "#ffffff", 40))
+    padded = picture(lambda: drawn.formula(source, "#ffffff", 40, cell))
+    width, height = cell
+    assert padded.width % width == 0 and 0 <= padded.width - bare.width < width
+    assert padded.height % height == 0 and 0 <= padded.height - bare.height < height
+    # The same pixels, at the left and in the middle, and nothing else.
+    top = (padded.height - bare.height) // 2
+    box = (0, top, bare.width, top + bare.height)
+    assert padded.crop(box).tobytes() == bare.tobytes()
+    assert padded.getchannel("A").getbbox() == (
+        lambda left, upper, right, lower: (left, upper + top, right, lower + top)
+    )(*bare.getchannel("A").getbbox())
+
+
+def test_the_cell_size_tells_formulas_apart(drawn: Pictures) -> None:
+    widths = [
+        picture(lambda cell=cell: drawn.formula("x", "#ffffff", 40, cell)).width
+        for cell in ((101, 20), (103, 20), None, (101, 20))
+    ]
+    assert widths[0] == widths[3] == 101
+    assert widths[1] == 103
+    assert widths[2] < 101
+
+
+def test_a_very_wide_formula_is_scaled_down_before_it_is_padded(drawn: Pictures) -> None:
+    image = picture(lambda: drawn.formula("x+" * 900 + "x", "#ffffff", 40, (9, 21)))
+    assert image.size == (2007, 21)
+    assert image.getchannel("A").getbbox()[2] <= 2000
+
+
 def test_a_very_wide_formula_is_scaled_down(drawn: Pictures) -> None:
     assert picture(lambda: drawn.formula("x+" * 900 + "x", "#ffffff", 40)).width == 2000
 

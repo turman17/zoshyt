@@ -3,9 +3,11 @@
 `View` holds all state and never touches the terminal. `open` reads keys, signals and the file,
 and writes a frame only when the view changed. `Runner` runs cells on threads of its own, which
 never touch the view: their outputs arrive through the file, and how they ended through a queue.
+Explanations of code arrive through the file too: a `Request` gets and saves some on its thread.
 """
 
 import fcntl
+import math
 import os
 import re
 import select
@@ -30,7 +32,7 @@ from rich.segment import Segment
 from rich.style import Style
 from rich.text import Text
 
-from zoshyt import store
+from zoshyt import explain, store
 from zoshyt.selection import Publisher
 from zoshyt.text import plain
 from zoshyt.viewer.kitty import Images, detect_background, detect_cell_size, png_size
@@ -61,7 +63,9 @@ _SIDE_COLUMNS = 8
 _WHEEL_COLUMNS = 3
 # How far the background of code is from the terminal's: 0 is the same, 1 is white or black.
 _SHADE = 0.06
-# How long quitting may wait for a kernel that is just being launched.
+# How long the code of a cell must stay the same before it is explained: it may be half-written.
+_SETTLE_SECONDS = 1.0
+# How long quitting may wait for a kernel that is just being launched, and for `claude` to end.
 _QUIT_SECONDS = 1.0
 # A narrow pane shows only the first ones.
 _HINTS = "z open  c code  j/k cell  q quit  r run  ⏎ fold  i interrupt  ↑↓ scroll  g/G ends"
@@ -305,7 +309,7 @@ class Runner:
 
             result = kernel.execute(self._path, cell_id, partial(self._stop, job))
         except Exception as e:  # a traceback would end up in the middle of the pane
-            return f": {self._reason(e).replace(f'cell {cell_id}', 'the cell')}"
+            return f": {_reason(e, self._path).replace(f'cell {cell_id}', 'the cell')}"
         match result.outcome:
             case kernel.Outcome.OK:
                 return " done"
@@ -324,23 +328,54 @@ class Runner:
 
             text = "interrupt sent" if kernel.interrupt(self._path) else "no kernel is running"
         except Exception as e:
-            text = self._reason(e)
+            text = _reason(e, self._path)
         self._reports.put(Report(None, text))
 
-    def _reason(self, error: Exception) -> str:
-        """The first line of an error, without the folder that the pane is about anyway."""
-        folder = os.path.realpath(self._path.parent)
-        text = str(error).removeprefix(f"{self._path}: ").replace(f"{folder}/", "")
-        return _first_line(text).removesuffix(":") or type(error).__name__
+
+class Request:
+    """Explains one batch of (cell id, code) pairs and saves the texts, on a daemon thread."""
+
+    def __init__(self, path: Path, cells: list[tuple[str, str]]) -> None:
+        self.cells = frozenset(cells)
+        self.problem = ""  # why it failed; to be read once it is done
+        self._path = path
+        self._cancelled = threading.Event()
+        self._thread = threading.Thread(target=self._work, args=[cells], daemon=True)
+        self._thread.start()
+
+    @property
+    def done(self) -> bool:
+        return not self._thread.is_alive()
+
+    @property
+    def cancelled(self) -> bool:
+        return self._cancelled.is_set()
+
+    def cancel(self) -> None:
+        self._cancelled.set()
+
+    def wait(self) -> None:
+        """Give a cancelled request time to end `claude`, which would outlive this process."""
+        self._thread.join(_QUIT_SECONDS)
+
+    def _work(self, cells: list[tuple[str, str]]) -> None:
+        try:
+            texts = explain.explain(cells, self._cancelled)
+            found = {name: (code, texts[name]) for name, code in cells if name in texts}
+            if found:
+                store.set_abouts(self._path, found)
+        except Exception as e:  # a traceback would end up in the middle of the pane
+            self.problem = _reason(e, self._path)
 
 
 class View:
     """The state of the pane: position, selection, folding, opened output, last good notebook.
 
     `changed` is set when the pane must be drawn again; whoever draws it clears it.
+    Without `ai`, hidden code is never sent to be explained.
     """
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, ai: bool = True) -> None:
         self.path = path
         self.changed = True
         self.scroll = 0
@@ -355,6 +390,12 @@ class View:
         self._runner = Runner(path)
         self._publisher: Publisher | None = None
         self._runs: list[str] = []  # cells to run, by id; the first one is running
+        self._ai = ai
+        # Code without an explanation, as (cell id, code), and since when it is like that.
+        self._unexplained: dict[tuple[str, str], float] = {}
+        self._asked: set[tuple[str, str]] = set()  # to explain, since code was hidden
+        self._request: Request | None = None  # at most one at a time, for some of these
+        self._problem = ""  # why no more is asked for; stays until code is shown or hidden
         self._stamp: tuple[int, int, int] | None = None
         self._nb: NotebookNode | None = None
         self._ids: list[str] = []
@@ -374,8 +415,12 @@ class View:
 
     def close(self) -> None:
         """Abandon the runs and stop counting as open; the process must end after this."""
+        if self._request:
+            self._request.cancel()
         if self._publisher:
-            self._publisher.close()  # first: ending the runs can take a while
+            self._publisher.close()  # before waiting: ending the rest can take a while
+        if self._request:
+            self._request.wait()
         self._runner.close()
 
     def publish(self) -> None:
@@ -397,7 +442,7 @@ class View:
         self.changed = True
 
     def poll(self) -> None:
-        """Take in finished runs and a changed file; on an error keep the last good notebook."""
+        """Take in what the threads did and a changed file, and ask for explanations."""
         for report in self._runner.reports():
             if report.cell_id is None:
                 self._message = report.text
@@ -405,6 +450,12 @@ class View:
                 self._runs.remove(report.cell_id)
                 self._message, self._ended = "", report
             self.changed = True
+        self._end_request()  # before the file is read, which then has the new explanations
+        self._reload()
+        self._explain()
+
+    def _reload(self) -> None:
+        """Take in a changed file; on an error keep the last good notebook."""
         try:
             info = self.path.stat()
             stamp = (info.st_mtime_ns, info.st_size, info.st_ino)
@@ -426,7 +477,22 @@ class View:
         # A notebook that was there from the start opens at the top.
         first = self._nb is None and not self._note
         self._stamp, self._note = stamp, ""
-        self._show(nb, follow=not first and self._at_bottom())
+        now = time.monotonic()
+        self._unexplained = {
+            (cell.id, cell.source): self._unexplained.get((cell.id, cell.source), now)
+            for cell in nb.cells
+            if cell.cell_type == "code" and cell.source.strip() and store.about(cell) is None
+        }
+        follow = not first and self._at_bottom()
+        if self._nb is not None and _content(nb) == _content(self._nb):
+            # Only explanations arrived. A notebook that fits is at its bottom too, but must not
+            # jump there from the first cell when it grows.
+            chosen = self._selected
+            self._show(nb, follow=follow and chosen == len(self._ids) - 1)
+            if not self.opened and self._selected != chosen:
+                self._select(chosen)  # the texts above pushed it out of view
+        else:
+            self._show(nb, follow=follow)
         self.changed = True
 
     def press(self, key: str) -> None:
@@ -615,6 +681,18 @@ class View:
         # The first row in view stays if its cell is the same down to that row.
         if start is not None and _same_rows(old, old.starts[top], self._page, start, offset):
             return start + offset
+        # Or the rows below it, such as a long output, if only what is above the view changed.
+        if start is not None:
+            old_last = top == len(old_ids) - 1
+            old_end = len(old.rows) if old_last else old.starts[top + 1] - 1
+            end = self._extent(self._ids.index(old_ids[top]))[1]
+            below = old.rows[self.scroll : old_end]
+            if (
+                below
+                and len(below) < end - start
+                and self._page.rows[end - len(below) : end] == below
+            ):
+                return end - len(below)
         # Otherwise keep the first cell that starts in view.
         for cell_id, row in zip(old_ids[top + 1 :], old.starts[top + 1 :], strict=True):
             if row >= self.scroll + self._pane_rows:
@@ -637,12 +715,52 @@ class View:
         """Fold every code cell, or show all code again."""
         self._hidden = not self._hidden
         self._toggled.clear()
+        self._problem = ""
+        if self._request:
+            self._request.cancel()
+        self._asked.clear()
+        # What is there already has settled.
+        self._unexplained = dict.fromkeys(self._unexplained, -math.inf)
         if self._nb is None or not self._ids:
             return
         line = self._page.starts[self._selected] - self.scroll
         self._page = self._render(self._nb)
         # The selected cell's start stays on its line, or comes into view if it was above.
         self._scroll_to(self._page.starts[self._selected] - max(0, line))
+
+    # Explaining
+
+    def _end_request(self) -> None:
+        if self._request is None or not self._request.done:
+            return
+        if not self._request.cancelled:
+            self._problem = self._request.problem
+            self.changed = True
+        self._request = None
+
+    def _explain(self) -> None:
+        """Ask for the next explanations, if code is hidden and none are on their way."""
+        if not self._ai or not self._hidden or self._request or self._problem or self._note:
+            return
+        settled = time.monotonic() - _SETTLE_SECONDS
+        cells = [
+            cell
+            for cell, since in self._unexplained.items()
+            if since <= settled and cell not in self._asked
+        ]
+        if batch := next(explain.batches(cells), None):
+            self._asked.update(batch)
+            self._request = Request(self.path, batch)
+
+    def _explain_state(self) -> str:
+        """How many explanations are still to come, or why there are none."""
+        if not self._ai or not self._hidden or self._problem:
+            return self._problem
+        if self._note and self._request is None:
+            return ""  # nothing is asked for until the file is good again
+        running = self._request.cells if self._request else frozenset()
+        count = sum(c in running or c not in self._asked for c in self._unexplained)
+        return f"explaining {count} cell{'s' if count > 1 else ''}" if count else ""
 
     # Running
 
@@ -806,7 +924,7 @@ class View:
         name.truncate(max(1, self._columns // 2), overflow="ellipsis")
         number = self._selected + 1 if self._ids else 0
         ended = self._name(self._ended.cell_id) + self._ended.text if self._ended else ""
-        news = [self._run_state(), ended, self._message, self._note]
+        news = [self._run_state(), ended, self._message, self._explain_state(), self._note]
         place, hints = [name.plain, f"cell {number}/{len(self._ids)}"], _HINTS
         if self._sheet:
             # How to leave comes first, and no file name: a pane beside an agent is narrow.
@@ -825,6 +943,11 @@ class View:
             text.append(f" · {hints}")
         text.truncate(self._columns, overflow="ellipsis", pad=True)
         return [Segment(text.plain, _REVERSE)]
+
+
+def _content(nb: NotebookNode) -> list[tuple[str, str, str, list[NotebookNode]]]:
+    """Everything that the pane shows of a notebook, except explanations."""
+    return [(c.id, c.cell_type, c.source, c.get("outputs", [])) for c in nb.cells]
 
 
 def _same_rows(old: Page, old_start: int, new: Page, start: int, offset: int) -> bool:
@@ -863,6 +986,13 @@ def _printable(text: str) -> str:
 def _first_line(text: str) -> str:
     """The first line with text in it, without terminal codes."""
     return next((line.strip() for line in plain(text).splitlines() if line.strip()), "")
+
+
+def _reason(error: Exception, path: Path) -> str:
+    """The first line of an error, without the folder that the pane is about anyway."""
+    folder = os.path.realpath(path.parent)
+    text = str(error).removeprefix(f"{path}: ").replace(f"{folder}/", "")
+    return _first_line(text).removesuffix(":") or type(error).__name__
 
 
 def draw(view: View, images: Images) -> bytes:
@@ -1008,8 +1138,11 @@ class Keys:
         return ["esc"] if held == b"\x1b" and not in_string else []
 
 
-def open(path: Path) -> int:
-    """Show the notebook until the user quits. Return the exit code."""
+def open(path: Path, ai: bool = True) -> int:
+    """Show the notebook until the user quits. Return the exit code.
+
+    Without `ai`, hidden code is never sent to be explained.
+    """
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         print("zoshyt: open needs a terminal", file=sys.stderr)
         return 1
@@ -1017,7 +1150,7 @@ def open(path: Path) -> int:
     images = Images()
     # Signals outermost, so that a second one cannot interrupt restoring the terminal.
     with _signals() as (wake_fd, caught):
-        view = View(path)
+        view = View(path, ai=ai)
         try:
             with _terminal(in_fd, out_fd, images):
                 return _loop(view, images, in_fd, out_fd, wake_fd, caught)

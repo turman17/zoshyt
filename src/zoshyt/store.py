@@ -9,7 +9,7 @@ import fcntl
 import hashlib
 import os
 import unicodedata
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -60,9 +60,22 @@ def cell_at(path: str | Path, nb: NotebookNode, number: int) -> NotebookNode:
     return nb.cells[number - 1]
 
 
-def add_cell(path: str | Path, source: str, *, markdown: bool = False) -> tuple[int, str]:
+def about(cell: NotebookNode) -> str | None:
+    """Return the explanation saved with a cell, unless it describes older code."""
+    ours = cell.metadata.get("zoshyt")
+    if not isinstance(ours, dict) or ours.get("source") != _fingerprint(cell.source):
+        return None
+    text = ours.get("about")
+    return text if isinstance(text, str) and text.strip() else None
+
+
+def add_cell(
+    path: str | Path, source: str, *, markdown: bool = False, about: str | None = None
+) -> tuple[int, str]:
     """Append a cell, creating the notebook if missing. Return its (number, id)."""
     cell = new_markdown_cell(source) if markdown else new_code_cell(source)
+    if about is not None:
+        _set_about(cell, about)
     with _locked(path):
         nb = load(path) if Path(path).exists() else _new_notebook()
         nb.cells.append(cell)
@@ -70,7 +83,7 @@ def add_cell(path: str | Path, source: str, *, markdown: bool = False) -> tuple[
         return len(nb.cells), cell.id
 
 
-def edit_cell(path: str | Path, number: int, source: str) -> str:
+def edit_cell(path: str | Path, number: int, source: str, *, about: str | None = None) -> str:
     """Replace a cell's source, clear its old output and return its id."""
     with _locked(path):
         nb = load(path)
@@ -79,8 +92,27 @@ def edit_cell(path: str | Path, number: int, source: str) -> str:
         if cell.cell_type == "code":
             cell.outputs = []
             cell.execution_count = None
+        if about is not None:
+            _set_about(cell, about)
         _write(path, nb)
         return cell.id
+
+
+def set_abouts(path: str | Path, abouts: Mapping[str, tuple[str, str]]) -> None:
+    """Save explanations, given as {cell id: (the code it describes, text)}, in one write.
+
+    Skips cells that are gone or have other code by now; writes nothing if none are left.
+    """
+    with _locked(path):
+        nb = load(path)
+        found = False
+        for cell in nb.cells:
+            source, text = abouts.get(cell.id, (None, ""))
+            if cell.source == source:
+                _set_about(cell, text)
+                found = True
+        if found:
+            _write(path, nb)
 
 
 def set_outputs(
@@ -106,6 +138,17 @@ def set_outputs(
         cell.outputs = list(outputs)
         cell.execution_count = execution_count
         _write(path, nb)
+
+
+def _set_about(cell: NotebookNode, text: str) -> None:
+    ours = cell.metadata.get("zoshyt")
+    kept = ours if isinstance(ours, dict) else {}
+    cell.metadata["zoshyt"] = {**kept, "about": text, "source": _fingerprint(cell.source)}
+
+
+def _fingerprint(source: str) -> str:
+    # JSON can hold half of a surrogate pair, which plain UTF-8 refuses.
+    return hashlib.sha256(source.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def runtime_path(path: str | Path, suffix: str) -> Path:

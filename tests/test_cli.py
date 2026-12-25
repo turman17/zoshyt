@@ -3,11 +3,28 @@ import pty
 import subprocess
 import sys
 import types
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import pytest
 
 from zoshyt import cli, feed, files, store
+
+FAKES = """
+import subprocess, sys, types
+runs, results = types.ModuleType("zoshyt.runs"), types.ModuleType("zoshyt.results")
+def run(command):
+    done = subprocess.run(command, stdout=subprocess.PIPE)
+    sys.stdout.buffer.write(done.stdout)
+    sys.stdout.flush()
+    values = dict(code=done.returncode, seconds=1.5, interrupted=False, output=done.stdout)
+    return types.SimpleNamespace(**values, missing=0)
+def read(output, code):
+    values = dict(passed=None, failed=None, names=(), more=0, excerpt="")
+    return types.SimpleNamespace(**values)
+runs.run, results.read = run, read
+sys.modules |= {"zoshyt.runs": runs, "zoshyt.results": results}
+"""
 
 ENV = {**os.environ, "PYTHONUTF8": "1"}
 
@@ -354,3 +371,217 @@ def test_watch_needs_a_folder(project: Path, name: str, problem: str) -> None:
     result = zoshyt("watch", name, cwd=project)
     assert (result.returncode, result.stdout) == (1, b"")
     assert result.stderr.decode() == f"zoshyt: {name}: {problem}\n"
+
+
+# test
+
+
+class Fakes:
+    """In place of the modules that run a command and read its output."""
+
+    def __init__(self) -> None:
+        self.commands: list[list[str]] = []
+        self.ran = {
+            "code": 1,
+            "seconds": 45.2,
+            "interrupted": False,
+            "output": b"all of it",
+            "missing": 7,
+        }
+        self.result = {
+            "passed": 1346,
+            "failed": 12,
+            "names": ("test_a", "test_b"),
+            "more": 2,
+            "excerpt": "E  assert 1 == 2",
+        }
+        self.while_running: Callable[[], object] = lambda: None
+
+    def run(self, command: Sequence[str]) -> types.SimpleNamespace:
+        self.commands.append(list(command))
+        self.while_running()
+        return types.SimpleNamespace(**self.ran)
+
+    def read(self, output: bytes, code: int) -> types.SimpleNamespace:
+        assert (output, code) == (self.ran["output"], self.ran["code"])
+        return types.SimpleNamespace(**self.result)
+
+
+@pytest.fixture
+def fakes(project: Path, monkeypatch: pytest.MonkeyPatch) -> Fakes:
+    fakes = Fakes()
+    fake_module(monkeypatch, "zoshyt.runs", run=fakes.run)
+    fake_module(monkeypatch, "zoshyt.results", read=fakes.read)
+    monkeypatch.chdir(project / "sub")
+    return fakes
+
+
+def fail_with(error: BaseException) -> Callable[..., object]:
+    def fail(*_: object) -> None:
+        raise error
+
+    return fail
+
+
+def test_a_run_makes_a_card_in_the_project_and_prints_nothing(
+    project: Path, fakes: Fakes, capfd: pytest.CaptureFixture[str]
+) -> None:
+    assert cli.main(["test", "pytest", "-q", "-k", "a b"]) == 1
+    assert capfd.readouterr() == ("", "")
+    assert fakes.commands == [["pytest", "-q", "-k", "a b"]]
+    [card] = feed.load(project)
+    assert card.run == feed.Run(
+        command="pytest -q -k 'a b'",
+        folder="sub",
+        code=1,
+        seconds=45.2,
+        interrupted=False,
+        passed=1346,
+        failed=12,
+        names=("test_a", "test_b"),
+        more=2,
+        excerpt="E  assert 1 == 2",
+        missing=7,
+    )
+    assert feed.run_output(project, card) == b"all of it"
+
+
+@pytest.mark.parametrize(
+    ("args", "command"),
+    [
+        (["pytest", "--help"], ["pytest", "--help"]),
+        (["--", "pytest", "-q"], ["pytest", "-q"]),
+        (["--", "-odd"], ["-odd"]),
+        (["cargo", "test", "--", "--nocapture"], ["cargo", "test", "--", "--nocapture"]),
+        (["--", "npm", "test", "--", "-t", "a"], ["npm", "test", "--", "-t", "a"]),
+        (["zoshyt", "test", "-h"], ["zoshyt", "test", "-h"]),
+        (["a", ""], ["a", ""]),
+    ],
+)
+def test_everything_after_test_belongs_to_the_command(
+    fakes: Fakes, args: list[str], command: list[str]
+) -> None:
+    cli.main(["test", *args])
+    assert fakes.commands == [command]
+
+
+@pytest.mark.parametrize("args", [[], ["--"], ["-q", "pytest"]])
+def test_test_needs_a_command(
+    project: Path, fakes: Fakes, args: list[str], capfd: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as exit_:
+        cli.main(["test", *args])
+    assert exit_.value.code == 2
+    assert "usage: zoshyt" in capfd.readouterr().err
+    assert fakes.commands == []
+    assert feed.load(project) == []
+
+
+@pytest.mark.parametrize("option", ["-h", "--help"])
+def test_test_has_help(fakes: Fakes, option: str, capfd: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as exit_:
+        cli.main(["test", option])
+    assert exit_.value.code == 0
+    assert "usage: zoshyt test" in capfd.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("error", "code", "message"),
+    [
+        (FileNotFoundError(2, "No such file or directory"), 127, "command not found"),
+        (PermissionError(13, "Permission denied"), 126, "cannot be started: Permission denied"),
+        (OSError(8, "Exec format error"), 126, "cannot be started: Exec format error"),
+    ],
+)
+def test_a_command_that_cannot_be_started_makes_no_card(
+    project: Path,
+    fakes: Fakes,
+    capfd: pytest.CaptureFixture[str],
+    error: OSError,
+    code: int,
+    message: str,
+) -> None:
+    fakes.while_running = fail_with(error)
+    assert cli.main(["test", "pyt\x1b[31mst", "-q"]) == code
+    assert capfd.readouterr() == ("", f"zoshyt: pytst: {message}\n")
+    assert feed.load(project) == []
+
+
+def test_a_script_without_its_interpreter_is_not_called_missing(
+    fakes: Fakes, capfd: pytest.CaptureFixture[str]
+) -> None:
+    Path("run.sh").write_text("#!/gone\n")
+    fakes.while_running = fail_with(FileNotFoundError(2, "No such file or directory"))
+    assert cli.main(["test", "./run.sh"]) == 127
+    message = "cannot be started: its interpreter is missing"
+    assert capfd.readouterr().err == f"zoshyt: ./run.sh: {message}\n"
+
+
+@pytest.mark.parametrize("code", [0, 1, 5, 130])
+def test_a_feed_that_cannot_be_used_is_one_warning(
+    project: Path, fakes: Fakes, capfd: pytest.CaptureFixture[str], code: int
+) -> None:
+    (project / ".zoshyt").write_text("in the way")
+    fakes.ran["code"] = code
+    assert cli.main(["test", "a"]) == code
+    out, err = capfd.readouterr()
+    assert out == ""
+    assert err.startswith("zoshyt: no card for this run: ")
+    assert "not a folder" in err
+    assert err.count("\n") == 1
+
+
+@pytest.mark.parametrize(
+    "error", [OSError(28, "No space left"), ValueError("a\nb"), RecursionError("deep")]
+)
+def test_no_problem_with_the_card_changes_the_exit_code(
+    project: Path,
+    fakes: Fakes,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+    error: Exception,
+) -> None:
+    fake_module(monkeypatch, "zoshyt.results", read=fail_with(error))
+    fakes.ran["code"] = 0
+    assert cli.main(["test", "a"]) == 0
+    assert capfd.readouterr().err.count("\n") == 1
+
+
+def test_a_folder_that_the_command_deleted_is_a_warning(
+    fakes: Fakes, capfd: pytest.CaptureFixture[str]
+) -> None:
+    fakes.while_running = Path.cwd().rmdir
+    assert cli.main(["test", "a"]) == 1
+    assert capfd.readouterr().err.count("\n") == 1
+
+
+def test_ctrl_c_while_the_card_is_saved_keeps_the_exit_code(
+    fakes: Fakes, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(feed, "add_run", fail_with(KeyboardInterrupt()))
+    assert cli.main(["test", "a"]) == 1
+    assert capfd.readouterr() == ("", "")
+
+
+def test_a_warning_that_nobody_reads_keeps_the_exit_code(project: Path) -> None:
+    (project / ".zoshyt").write_text("in the way")
+    code = f"{FAKES}\nfrom zoshyt.cli import main; sys.exit(main())"
+    argv = [sys.executable, "-c", code, "test", "sh", "-c", "exit 5"]
+    reader, writer = os.pipe()
+    os.close(reader)
+    with open(writer, "wb") as closed:
+        done = subprocess.run(argv, env=ENV, cwd=project, stderr=closed, timeout=60)
+    assert done.returncode == 5
+
+
+def test_test_loads_neither_jupyter_nor_rich(project: Path) -> None:
+    code = (
+        f"{FAKES}\nfrom zoshyt.cli import main; code = main()\n"
+        "print([m for m in ('nbformat', 'jupyter_core', 'jupyter_client', 'rich', 'PIL')"
+        " if m in sys.modules]); sys.exit(code)"
+    )
+    argv = [sys.executable, "-c", code, "test", "sh", "-c", "echo hi; exit 3"]
+    done = subprocess.run(argv, capture_output=True, env=ENV, cwd=project, timeout=60)
+    assert (done.returncode, done.stdout, done.stderr) == (3, b"hi\n[]\n", b"")
+    [card] = feed.load(project)
+    assert (card.run.command, card.run.folder) == ("sh -c 'echo hi; exit 3'", ".")

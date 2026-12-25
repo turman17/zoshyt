@@ -424,6 +424,100 @@ def test_show_selected_prints_a_count(project: Path, watch: Publisher) -> None:
     assert zoshyt("show", project, "--selected") == (0, "34 files changed\n", "")
 
 
+def run_of(command: str = "pytest -q", **changes: object) -> feed.Run:
+    values = {
+        "folder": ".",
+        "code": 1,
+        "seconds": 45.2,
+        "interrupted": False,
+        "passed": 1346,
+        "failed": 2,
+        "names": ("tests/test_a.py::test_x", "test_β"),
+        "more": 0,
+        "excerpt": "\x1b[31mE  assert 1 == 2\x1b[0m\r\nend\n",
+        "missing": 0,
+    }
+    return feed.Run(command, **{**values, **changes})
+
+
+def show_run(project: Path, watch: Publisher, run: feed.Run) -> list[str]:
+    """Return the lines that are printed for a run, without the last one, the output's path."""
+    card = feed.add_run(project, run, b"all")
+    watch.set(card.id)
+    code, out, err = zoshyt("show", project, "--selected")
+    assert (code, err) == (0, "")
+    assert not set("\x1b\r\x07") & set(out)
+    [saved] = project.resolve().glob(f".zoshyt/{card.id}-*.out")
+    *lines, last = out.splitlines()
+    assert last.startswith(f"[whole output: {saved}")
+    return [*lines, last.removeprefix(f"[whole output: {saved}")]
+
+
+def test_show_selected_prints_a_failed_run(project: Path, watch: Publisher) -> None:
+    assert show_run(project, watch, run_of(more=3)) == [
+        "pytest -q",
+        "✗ failed · 2 of 1,348 tests · 45 s",
+        "- tests/test_a.py::test_x",
+        "- test_β",
+        "- … 3 more",
+        "--- output",
+        "E  assert 1 == 2",
+        "end",
+        "]",
+    ]
+
+
+def test_show_selected_prints_a_passed_run(project: Path, watch: Publisher) -> None:
+    run = run_of(folder="sub", code=0, passed=1348, failed=0, names=(), excerpt="")
+    lines = ["pytest -q  (in sub)", "✓ passed · 1,348 tests · 45 s", "]"]
+    assert show_run(project, watch, run) == lines
+
+
+@pytest.mark.parametrize(
+    ("changes", "line"),
+    [
+        ({"passed": None, "failed": None}, "✗ failed · 45 s"),
+        ({"passed": None, "failed": 1}, "✗ failed · 45 s"),
+        ({"passed": 0, "failed": 1}, "✗ failed · 1 of 1 test · 45 s"),
+        ({"code": 0, "passed": 1, "failed": 0, "seconds": 0.04}, "✓ passed · 1 test · 0.0 s"),
+        ({"code": 0, "passed": 0, "failed": 0, "seconds": 9.96}, "✓ passed · 0 tests · 10 s"),
+        ({"interrupted": True, "code": 130}, "✗ interrupted · 45 s"),
+        ({"interrupted": True, "code": 0}, "✗ interrupted · 45 s"),
+        ({"passed": None, "seconds": 59.7}, "✗ failed · 1 min 0 s"),
+        ({"passed": None, "seconds": 3725}, "✗ failed · 62 min 5 s"),
+    ],
+)
+def test_the_result_of_a_run_is_one_line(
+    project: Path, watch: Publisher, changes: dict[str, object], line: str
+) -> None:
+    assert show_run(project, watch, run_of(**changes))[1] == line
+
+
+def test_show_selected_says_how_much_of_the_output_is_missing(
+    project: Path, watch: Publisher
+) -> None:
+    last = show_run(project, watch, run_of(missing=1234567))[-1]
+    assert last == "; 1,234,567 bytes in the middle were not kept]"
+
+
+def test_show_selected_cleans_the_text_of_a_run(project: Path, watch: Publisher) -> None:
+    run = run_of("a\x1b[31m b\x07 '1\n2'", names=("x\ny \x1b[1mz \udce9",), excerpt="\n")
+    lines = show_run(project, watch, run)
+    assert lines[:2] == ["a b '1", "2'"]
+    assert lines[3:] == ["- x y z \\udce9", "]"]
+
+
+def test_show_selected_prints_a_run_without_its_output(project: Path, watch: Publisher) -> None:
+    card = feed.add_run(project, run_of(), b"all")
+    watch.set(card.id)
+    [saved] = project.glob(".zoshyt/*.out")
+    saved.unlink()
+    saved.symlink_to("/etc/hosts")
+    code, out, _ = zoshyt("show", project, "--selected")
+    assert code == 0
+    assert out.endswith("end\n[the whole output is no longer there]\n")
+
+
 def test_show_selected_survives_a_note_that_is_not_unicode(project: Path, watch: Publisher) -> None:
     watch.set(feed.add_note(project, "a \ud800").id)
     assert zoshyt("show", project, "--selected") == (0, "a \\ud800\n", "")

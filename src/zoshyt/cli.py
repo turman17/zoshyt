@@ -6,8 +6,10 @@ Modules that load Jupyter or the viewer are imported only by the command that ne
 import argparse
 import importlib
 import os
+import shlex
 import sys
 from collections.abc import Sequence
+from contextlib import suppress
 from pathlib import Path
 from types import ModuleType
 from typing import NoReturn
@@ -31,6 +33,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         args = parser.parse_args(argv)
         if args.command == "add" and args.markdown and args.about is not None:
             parser.error("argument --about: not allowed with argument --markdown")
+        if args.command == "test":
+            command = args.argv[1:] if args.argv[:1] == ["--"] else args.argv
+            if not command:
+                parser.error("test: a command is required, such as `zoshyt test pytest -q`")
+            return _test(command)
         from zoshyt.feed import FeedError
 
         errors = (_CliError, FeedError, OSError)
@@ -117,6 +124,52 @@ def _post(paths: list[Path]) -> int:
     for path, stamp, real in checked:
         feed.add_file(root, path, stamp, again=True, real=real)
     return 0
+
+
+def _test(command: list[str]) -> int:
+    """Run the command as if it was started without zoshyt, then add a card with its result."""
+    # Before the run, which can replace the installed zoshyt.
+    from zoshyt import feed, results, runs
+
+    try:
+        ran = runs.run(command)
+    except FileNotFoundError:  # the codes are those of a shell
+        exists = os.path.exists(command[0])
+        problem = "cannot be started: its interpreter is missing" if exists else "command not found"
+        _warn(f"{command[0]}: {problem}")
+        return 127
+    except OSError as e:
+        _warn(f"{command[0]}: cannot be started: {e.strerror}")
+        return 126
+    try:
+        folder = Path.cwd()
+        result = results.read(ran.output, ran.code)
+        run = feed.Run(
+            command=shlex.join(command),
+            folder=str(folder),
+            code=ran.code,
+            seconds=ran.seconds,
+            interrupted=ran.interrupted,
+            passed=result.passed,
+            failed=result.failed,
+            names=tuple(result.names),
+            more=result.more,
+            excerpt=result.excerpt,
+            missing=ran.missing,
+        )
+        feed.add_run(feed.project_root(folder), run, ran.output)
+    except KeyboardInterrupt:
+        pass
+    except Exception as e:  # whatever it is, the result of the command counts
+        _warn(f"no card for this run: {e or type(e).__name__}")
+    return ran.code
+
+
+def _warn(message: str) -> None:
+    """Print one line. A closed stderr is no error, not even when Python flushes it at the end."""
+    line = f"zoshyt: {' '.join(plain(message).split())}\n"
+    with suppress(OSError):
+        os.write(2, line.encode(errors="backslashreplace"))
 
 
 def _watch(folder: Path) -> int:
@@ -211,4 +264,8 @@ def _parser() -> argparse.ArgumentParser:
 
     post = bare("post", "Show images and Markdown files, or a Markdown note from stdin, in watch.")
     post.add_argument("files", type=Path, nargs="*", metavar="file", help="default: read a note")
+
+    test = bare("test", "Run a command, such as tests, and show its result in watch.")
+    # With this, options of the command are not taken for ours.
+    test.add_argument("argv", nargs=argparse.REMAINDER, metavar="command", help="and its options")
     return parser

@@ -11,6 +11,8 @@ Zoshyt (зошит, "notebook") is a terminal notebook pane that sits beside a c
 - `src/zoshyt/cli.py`: commands; imports heavy modules only when needed
 - `src/zoshyt/commands.py`: `run`, `show` and `stop`, as plain text for the agent
 - `src/zoshyt/feed.py`: the cards of a project; the only module that touches `.zoshyt/`
+- `src/zoshyt/runs.py`: runs the command of `zoshyt test`, passes its output on and keeps a copy
+- `src/zoshyt/results.py`: test counts, failed names and the part to show, from a command's output
 - `src/zoshyt/files.py`: finds new and changed images and Markdown files for the feed
 - `src/zoshyt/pictures.py`: images, SVG and formulas to PNG, in a helper process
 - `src/zoshyt/formula.py`: finds formulas in Markdown; readable text for those inside a sentence

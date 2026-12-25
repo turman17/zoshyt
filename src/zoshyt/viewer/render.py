@@ -23,6 +23,7 @@ from rich.syntax import Syntax
 from rich.text import Text
 from rich.theme import Theme
 
+from zoshyt import store
 from zoshyt.table import Table, parse_table
 from zoshyt.viewer.kitty import png_size
 from zoshyt.viewer.layout import CellSize, Size, fit_image
@@ -32,6 +33,8 @@ Row = list[Segment]
 # This theme uses the terminal's own colours and background.
 _CODE_THEME = "ansi_dark"
 _DIM = Style(dim=True)
+# Explanations stand for code: unlike notes and output, and in no colour that code has.
+_ABOUT = Style(color="green", italic=True)
 _TAB = 8
 # Below this text width, the number column costs more than it helps.
 _MIN_TEXT_WIDTH = 10
@@ -128,11 +131,20 @@ class _Settings(NamedTuple):
     shade: str | None
 
 
+class _Content(NamedTuple):
+    """Everything in a cell that its rows show."""
+
+    kind: str
+    source: str
+    outputs: list[NotebookNode]
+    about: str | None  # the explanation, if it is shown in place of the code
+
+
 class _Rendered(NamedTuple):
     """A cached cell. The rows of plots and outputs are relative to the cell."""
 
     settings: _Settings
-    content: tuple[str, str, list[NotebookNode]]
+    content: _Content
     rows: list[Row]
     plots: list[Plot]
     outputs: list[Output]
@@ -157,7 +169,8 @@ class Renderer:
         """Lay out the notebook for a pane `width` columns wide, cell numbers included.
 
         `cell` is None if the terminal cannot show images. `folded` has the ids of the cells
-        whose code is shown as one line. `shade` is the background colour of code, if any.
+        whose code is shown as its explanation, or as one line if it has none. `shade` is the
+        background colour of code, if any.
         """
         width = max(1, width)
         gutter = max(3, len(str(len(nb.cells)))) + 1
@@ -167,7 +180,9 @@ class Renderer:
         cells = {}
         for number, node in enumerate(nb.cells, 1):
             settings = _Settings(gutter, width - gutter, pane_rows, cell, node.id in folded, shade)
-            content = (node.cell_type, node.source, node.get("outputs", []))
+            hidden = settings.folded and node.cell_type == "code"
+            about = store.about(node) if hidden else None
+            content = _Content(node.cell_type, node.source, node.get("outputs", []), about)
             done = self._cells.get(node.id)
             if done is None or done.settings != settings or done.content != content:
                 done = _render_cell(node.id, content, settings)
@@ -209,15 +224,13 @@ def to_ansi(row: Row) -> str:
     )
 
 
-def _render_cell(
-    cell_id: str, content: tuple[str, str, list[NotebookNode]], settings: _Settings
-) -> _Rendered:
-    kind, source, outputs = content
+def _render_cell(cell_id: str, content: _Content, settings: _Settings) -> _Rendered:
+    kind, source, outputs, about = content
     width = settings.width
     if kind == "markdown":
         rows = _markdown(source, width)
     elif kind == "code":
-        rows = _code(source, width, settings.folded)
+        rows = _about(about or "", width) or _code(source, width, settings.folded)
         if settings.shade:
             rows = [_shaded(row, width, Style(bgcolor=settings.shade)) for row in rows]
     else:
@@ -447,6 +460,12 @@ def _code(source: str, width: int, folded: bool) -> list[Row]:
         text.truncate(max(0, width - label.cell_len), overflow="ellipsis")
         return _cut(text.append_text(label), width)
     return rows
+
+
+def _about(text: str, width: int) -> list[Row]:
+    """Show an explanation as one paragraph; no rows if nothing is left of it."""
+    text = " ".join(_clean(text).split())
+    return _wrap(Text.styled(text, _ABOUT), width) if text else []
 
 
 def _code_line(line: Text, width: int) -> list[Row]:

@@ -86,6 +86,37 @@ while the code stays hidden. The code goes as it is, including any passwords or 
 but only the first 8,000 characters of each cell. Outputs are never sent. `zoshyt open FILE
 --no-ai` turns these requests off.
 
+### Watch a project
+
+`zoshyt watch` shows what your agent makes in a project, not only in a notebook: images, documents
+and short notes, newest at the bottom. Scrolling, selecting and `z` work as in a notebook.
+
+```sh
+zoshyt watch
+```
+
+Images (PNG, JPEG, GIF, WebP, SVG) and Markdown files appear by themselves when they are created or
+changed while the pane is open. These do not:
+
+- files and folders that git ignores, and hidden ones
+- files in submodules and in other repositories inside the project
+- more than 10 files at once, such as after a branch switch: they make one line, `34 files changed`
+
+`zoshyt post` shows any image or Markdown file, also one of these, or a note. It works with the pane
+closed too:
+
+```sh
+zoshyt post build/plot.png
+echo 'Trying a **smaller** step: the loss jumps.' | zoshyt post
+```
+
+A formula alone on a line, between `$$` or `$`, is drawn. Inside a sentence it becomes readable text
+such as `x²`, or stays as it is written.
+
+The last 200 cards are kept in `.zoshyt/` in the project. Git ignores that folder without a change
+to your `.gitignore`. Nothing leaves your computer: watching uses no AI and no network, and links to
+images on the web stay links.
+
 ### Commands
 
 Cells are numbered from 1. Cell source is read from stdin.
@@ -100,12 +131,15 @@ Cells are numbered from 1. Cell source is read from stdin.
 | `zoshyt show FILE [N]` | print source and output; save plots as PNG files and print their paths |
 | `zoshyt show FILE --selected` | the same for the cell selected in the open pane, the one with the bar |
 | `zoshyt stop FILE` | end the kernel |
+| `zoshyt watch [FOLDER]` | show new images, documents and notes of a project; without FOLDER, of the current one |
+| `zoshyt post [FILE…]` | show images or Markdown files there; without FILE, a Markdown note from stdin |
+| `zoshyt show FOLDER --selected` | print the card selected in the watch pane: a note's text, or the path of a file |
 
 A styled table is printed as text. If it has more than 60 rows, only the first and last 30 are.
 
 A cell that fails makes the command exit with status 1, an interrupted one with 130. `--selected`
-exits with 1 if the notebook is not open in a pane. With several panes, the one where the selection
-moved last counts.
+exits with 1 if the notebook or folder is not open in a pane. With several panes, the one where the
+selection moved last counts.
 
 ## Tell your agent
 
@@ -129,6 +163,25 @@ I watch `notes.ipynb` in a zoshyt pane. Use these commands and do not edit the f
 - When I say "this cell", "this chart" or "this table", I mean the cell selected in my pane. Run
   `zoshyt show notes.ipynb --selected` first: it prints that cell with its number and plots.
 - Variables persist between cells. `zoshyt run notes.ipynb --all` starts afresh.
+````
+
+And this for `zoshyt watch`:
+
+````markdown
+## Watch pane
+I watch this project in a zoshyt pane. New images and Markdown files appear there by themselves.
+- Post a short note when you try something, and when you decide: what, why, and the result. Put a
+  formula where it helps, between `$$` on lines of its own:
+  ```sh
+  zoshyt post <<'EOF'
+  Trying ridge regression, because the features are correlated:
+
+  $$\hat\beta = (X^T X + \lambda I)^{-1} X^T y$$
+  EOF
+  ```
+- Show an image or a Markdown file that git ignores: `zoshyt post build/plot.png`.
+- When I say "this image", "this card" or "this note", run `zoshyt show --selected .` first: it
+  prints the text of the note, or the path of the file to open.
 ````
 
 ## Known limits

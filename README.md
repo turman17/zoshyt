@@ -89,6 +89,25 @@ From a clone of this repository: `uv tool install .`
    echo 'print("hello")' | zoshyt add notes.ipynb --run
    ```
 
+### In Herdr
+
+[Herdr](https://herdr.dev) can open the pane for you. With zoshyt installed, add its plugin:
+
+```sh
+herdr plugin install turman17/zoshyt
+```
+
+Then bind a key in Herdr's config. It opens `zoshyt watch` to the right of the focused pane, in the
+folder of that pane, and `q` closes it:
+
+```toml
+[[keys.command]]
+key = "prefix+y"
+type = "plugin_action"
+command = "turman17.zoshyt.watch"
+description = "zoshyt: watch this project"
+```
+
 ## Tell your agent
 
 Paste this into your project's `AGENTS.md`:

@@ -27,6 +27,7 @@ Zoshyt (зошит, "notebook") is a terminal notebook pane that sits beside a c
 - `src/zoshyt/viewer/texts.py`: lays out Markdown with its pictures, formulas and diagrams, for both views
 - `src/zoshyt/viewer/watch.py`: the pane of `zoshyt watch`
 - `src/zoshyt/viewer/{render,layout,kitty}.py`: cells to styled rows, plot sizes, Kitty graphics
+- `herdr-plugin.toml`, `herdr/`: the Herdr plugin, which opens `zoshyt watch` beside an agent
 - `tests/test_e2e.py`: the installed program with a real kernel in a pseudo-terminal
 
 ## Commands

@@ -1,6 +1,6 @@
 [project]
 name = "zoshyt"
-version = "0.1.0"
+version = "0.1.1"
 description = "A terminal notebook pane that sits beside a coding agent"
 readme = "README.md"
 license = "MIT"

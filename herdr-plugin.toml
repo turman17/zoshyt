@@ -1,0 +1,12 @@
+id = "turman17.zoshyt"
+name = "Zoshyt"
+version = "0.1.1"
+min_herdr_version = "0.9.5"
+description = "See the plots, diagrams, notes and test results of your coding agent in a pane beside it"
+platforms = ["linux", "macos"]
+
+[[actions]]
+id = "watch"
+title = "Zoshyt: watch this project"
+contexts = ["workspace"]
+command = ["sh", "herdr/open.sh"]

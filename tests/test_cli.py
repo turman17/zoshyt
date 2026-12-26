@@ -5,6 +5,7 @@ import subprocess
 import sys
 import types
 from collections.abc import Callable
+from importlib.metadata import version
 from pathlib import Path
 
 import pytest
@@ -59,6 +60,12 @@ def test_store_error_is_one_line_without_traceback(path: Path) -> None:
     assert result.returncode == 1
     assert result.stderr.startswith(b"zoshyt: ")
     assert b"Traceback" not in result.stderr
+
+
+def test_version_is_the_one_of_the_package() -> None:
+    result = zoshyt("--version")
+    assert result.returncode == 0
+    assert result.stdout.decode() == f"zoshyt {version('zoshyt')}\n"
 
 
 def test_missing_folder_is_a_clear_error(tmp_path: Path) -> None:

@@ -2,6 +2,11 @@
 name = "zoshyt"
 version = "0.1.0"
 description = "A terminal notebook pane that sits beside a coding agent"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Turman" }]
+keywords = ["claude-code", "coding-agent", "jupyter", "kitty-graphics", "mermaid", "terminal", "tui"]
 requires-python = ">=3.12"
 dependencies = [
     "jupyter-client>=8.10.0",
@@ -14,12 +19,21 @@ dependencies = [
     "ziamath>=0.13",
 ]
 
+[project.urls]
+Homepage = "https://github.com/turman17/zoshyt"
+Issues = "https://github.com/turman17/zoshyt/issues"
+
 [project.scripts]
 zoshyt = "zoshyt.cli:main"
 
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.sdist]
+# requirements.lock is written by scripts/release.sh, for the Homebrew formula.
+include = ["/src", "/requirements.lock"]
+artifacts = ["/requirements.lock"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

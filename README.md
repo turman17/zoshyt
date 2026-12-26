@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://zoshyt.dev"><img src="docs/assets/banner.png" alt="Зoshyt logo, a spiral notebook with a terminal prompt on its cover, and the words: a live notebook in your terminal, beside your coding agent" width="800"></a>
+  <a href="https://zoshyt.dev"><img src="https://raw.githubusercontent.com/turman17/zoshyt/main/docs/assets/banner.png" alt="Зoshyt logo, a spiral notebook with a terminal prompt on its cover, and the words: a live notebook in your terminal, beside your coding agent" width="800"></a>
 </p>
 
 # zoshyt
@@ -7,7 +7,7 @@
 [![Release](https://img.shields.io/github/v/release/turman17/zoshyt?label=release&color=E07800&labelColor=2B2B2B)](https://github.com/turman17/zoshyt/releases)
 [![Downloads](https://img.shields.io/github/downloads/turman17/zoshyt/total?color=E07800&labelColor=2B2B2B)](https://github.com/turman17/zoshyt/releases)
 [![Stars](https://img.shields.io/github/stars/turman17/zoshyt?style=flat&color=E07800&labelColor=2B2B2B)](https://github.com/turman17/zoshyt/stargazers)
-[![License](https://img.shields.io/github/license/turman17/zoshyt?color=E07800&labelColor=2B2B2B)](LICENSE)
+[![License](https://img.shields.io/github/license/turman17/zoshyt?color=E07800&labelColor=2B2B2B)](https://github.com/turman17/zoshyt/blob/main/LICENSE)
 
 **See what your coding agent makes, right in your terminal.**
 
@@ -18,35 +18,36 @@ open a single file.
 **Website, docs and guides: [zoshyt.dev](https://zoshyt.dev)**
 
 ```sh
-brew trust turman17/tap        # once; recent Homebrew asks before using a third-party tap
+brew update && brew trust turman17/tap   # once; Homebrew asks before using a third-party tap
 brew install turman17/tap/zoshyt
 zoshyt watch                   # in your project, in a pane beside your agent
 ```
 
-No Homebrew? See [Install](#install).
+No Homebrew? With [uv](https://docs.astral.sh/uv/), `uvx zoshyt watch` shows the pane without
+installing anything. For your agent to use it, [install it](#install).
 
 <p align="center">
-  <a href="docs/assets/demo.mp4"><img src="docs/assets/demo.gif" alt="A short tour: a prompt to Claude Code, a note with a diagram and a formula, a test card that turns from red to green, a notebook with a table and plots, a plot opened with z, and code replaced by plain words with c" width="100%"></a>
+  <a href="https://github.com/turman17/zoshyt/blob/main/docs/assets/demo.mp4"><img src="https://raw.githubusercontent.com/turman17/zoshyt/main/docs/assets/demo.gif" alt="A short tour: a prompt to Claude Code, a note with a diagram and a formula, a test card that turns from red to green, a notebook with a table and plots, a plot opened with z, and code replaced by plain words with c" width="100%"></a>
 </p>
 
 <p align="center"><sub>Real Claude Code sessions in a made-up project, edited for time.
-<a href="docs/assets/demo.mp4">Watch it with sound.</a></sub></p>
+<a href="https://github.com/turman17/zoshyt/blob/main/docs/assets/demo.mp4">Watch it with sound.</a></sub></p>
 
 It has two views:
 
 | | |
 |---|---|
 | **`zoshyt watch`** is a feed of a project: new images, diagrams, documents, notes and test results. | **`zoshyt open notes.ipynb`** is a live Jupyter notebook. The agent adds and runs cells, and you both share one Python kernel. |
-| <img src="docs/assets/feed.png" alt="The feed with a note: a diagram, a formula and text"> | <img src="docs/assets/notebook.png" alt="A notebook with code and a plot"> |
+| <img src="https://raw.githubusercontent.com/turman17/zoshyt/main/docs/assets/feed.png" alt="The feed with a note: a diagram, a formula and text"> | <img src="https://raw.githubusercontent.com/turman17/zoshyt/main/docs/assets/notebook.png" alt="A notebook with code and a plot"> |
 | **Test results**: which tests failed and why, until they are green. | **Explanations**: press `c` to read what the code does in plain words. |
-| <img src="docs/assets/tests.png" alt="A red card with two failed tests and the output of the first"> | <img src="docs/assets/explanations.png" alt="The same notebook with sentences in place of the code"> |
+| <img src="https://raw.githubusercontent.com/turman17/zoshyt/main/docs/assets/tests.png" alt="A red card with two failed tests and the output of the first"> | <img src="https://raw.githubusercontent.com/turman17/zoshyt/main/docs/assets/explanations.png" alt="The same notebook with sentences in place of the code"> |
 
 Press `z` to open a plot, diagram, table or long text over the whole pane.
 
 ## Needs
 
-- macOS or Linux. On Linux the tests ran on Debian 12, but nobody has looked at the pictures in a
-  terminal there yet: reports are welcome.
+- macOS or Linux. On Linux it was checked on Debian, with the pictures in kitty: reports about other
+  systems and terminals are welcome.
 - A terminal with the Kitty graphics protocol to see plots. Elsewhere a plot is a one-line
   placeholder.
 - Python with `ipykernel` in your project. Cells run in the nearest `.venv` at or above the
@@ -58,14 +59,14 @@ Press `z` to open a plot, diagram, table or long text over the whole pane.
 With [Homebrew](https://brew.sh):
 
 ```sh
-brew trust turman17/tap        # once; recent Homebrew asks before using a third-party tap
+brew update && brew trust turman17/tap   # once; Homebrew asks before using a third-party tap
 brew install turman17/tap/zoshyt
 ```
 
 With [uv](https://docs.astral.sh/uv/), which also gets Python if you have none:
 
 ```sh
-uv tool install git+https://github.com/turman17/zoshyt
+uv tool install zoshyt
 ```
 
 From a clone of this repository: `uv tool install .`
@@ -117,6 +118,21 @@ description = "zoshyt: watch this project"
 
 ## Tell your agent
 
+### Claude Code
+
+The plugin teaches Claude the commands, so there is nothing to paste:
+
+```sh
+claude plugin marketplace add turman17/zoshyt
+claude plugin install zoshyt@zoshyt
+```
+
+Type `/zoshyt:watch` the first time in a project. Claude posts a first note, and from that card on it
+knows about the pane whenever a session starts there. For a notebook, type `/zoshyt:notebook`. The plugin is
+[text and one small script](https://github.com/turman17/zoshyt/tree/main/claude-plugin).
+
+### Other agents
+
 Paste this into your project's `AGENTS.md`:
 
 ````markdown
@@ -158,9 +174,9 @@ I watch this project in a zoshyt pane. New images, Markdown files and Mermaid fi
 - Where a picture explains better than words, such as a flow, a design or a plan, put a `mermaid`
   code block in the note.
 - Show an image, a diagram or a Markdown file that git ignores: `zoshyt post build/plot.png`.
-- Put `zoshyt test` in front of every command that runs tests, a linter or a build, such as
-  `zoshyt test pytest -q`. Its output and exit code stay the same, and I see the result. With `&&`
-  or a pipe: `zoshyt test bash -c '…'`.
+- Put `zoshyt test` in front of commands that run tests, a linter or a build, such as
+  `zoshyt test pytest -q`. It passes on the output and the exit code, and I see the result. With
+  `&&`, a pipe or a variable in front (`CI=1 …`): `zoshyt test bash -c '…'`.
 - When I say "this image", "this card", "this note" or "this failure", run
   `zoshyt show --selected .` first: it prints the text of the note, the path of the file to open, or
   the result of the run with its failures and the path of the whole output.
@@ -350,4 +366,4 @@ cannot be saved, it prints one warning and the code stays that of the command.
 
 ## License
 
-[MIT](LICENSE)
+[MIT](https://github.com/turman17/zoshyt/blob/main/LICENSE)

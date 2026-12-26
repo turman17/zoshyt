@@ -29,6 +29,8 @@ Zoshyt (зошит, "notebook") is a terminal notebook pane that sits beside a c
 - `src/zoshyt/viewer/watch.py`: the pane of `zoshyt watch`
 - `src/zoshyt/viewer/{render,layout,kitty}.py`: cells to styled rows, plot sizes, Kitty graphics
 - `herdr-plugin.toml`, `herdr/`: the Herdr plugin, which opens `zoshyt watch` beside an agent
+- `claude-plugin/`: the Claude Code plugin, two skills and a hook; `.claude-plugin/` lists it. Its skills
+  say the same as the README's "Tell your agent"
 - `tests/test_e2e.py`: the installed program with a real kernel in a pseudo-terminal
 
 ## Commands
@@ -38,6 +40,9 @@ Zoshyt (зошит, "notebook") is a terminal notebook pane that sits beside a c
   ignore SIGINT, which fails the Ctrl+C tests)
 - Release files and the Homebrew formula: `scripts/release.sh` (publishes nothing). The formula goes to
   `Formula/` in `turman17/homebrew-tap`; its template is `scripts/zoshyt.rb.in`
+- A release: raise the version in `pyproject.toml`, `herdr-plugin.toml` and
+  `claude-plugin/.claude-plugin/plugin.json`; run `scripts/release.sh`; publish a GitHub release `vX.Y.Z`
+  with the files of `dist/`; put `dist/zoshyt.rb` in the tap. `.github/workflows/publish.yml` does PyPI
 
 ## Language and tools
 - Python 3.12+, type hints on all functions. Code, docs, commits and CLI text are in English.

@@ -1,0 +1,12 @@
+{
+  "name": "zoshyt",
+  "description": "Zoshyt, a terminal pane that shows what your coding agent makes",
+  "owner": { "name": "Turman", "url": "https://github.com/turman17" },
+  "plugins": [
+    {
+      "name": "zoshyt",
+      "source": "./claude-plugin",
+      "description": "Claude shows its plots, diagrams, notes, test results and notebooks in a Zoshyt pane beside it"
+    }
+  ]
+}

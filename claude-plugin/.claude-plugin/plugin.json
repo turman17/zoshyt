@@ -1,0 +1,11 @@
+{
+  "name": "zoshyt",
+  "displayName": "Zoshyt",
+  "version": "0.1.3",
+  "description": "Claude shows its plots, diagrams, notes, test results and notebooks in a Zoshyt pane beside it",
+  "author": { "name": "Turman", "url": "https://github.com/turman17" },
+  "homepage": "https://zoshyt.dev",
+  "repository": "https://github.com/turman17/zoshyt",
+  "license": "MIT",
+  "keywords": ["terminal", "jupyter", "notebook", "mermaid", "plots", "test-results"]
+}

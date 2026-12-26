@@ -4,10 +4,10 @@
 
 # zoshyt
 
-[![Release](https://badgen.net/github/release/turman17/zoshyt?color=0F766E)](https://github.com/turman17/zoshyt/releases)
-[![Downloads](https://badgen.net/github/assets-dl/turman17/zoshyt?label=latest%20downloads&color=0F766E)](https://github.com/turman17/zoshyt/releases)
-[![Stars](https://badgen.net/github/stars/turman17/zoshyt?color=0F766E)](https://github.com/turman17/zoshyt/stargazers)
-[![License](https://badgen.net/github/license/turman17/zoshyt?color=0F766E)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/turman17/zoshyt?label=release&color=E07800&labelColor=2B2B2B)](https://github.com/turman17/zoshyt/releases)
+[![Downloads](https://img.shields.io/github/downloads/turman17/zoshyt/total?color=E07800&labelColor=2B2B2B)](https://github.com/turman17/zoshyt/releases)
+[![Stars](https://img.shields.io/github/stars/turman17/zoshyt?style=flat&color=E07800&labelColor=2B2B2B)](https://github.com/turman17/zoshyt/stargazers)
+[![License](https://img.shields.io/github/license/turman17/zoshyt?color=E07800&labelColor=2B2B2B)](LICENSE)
 
 **See what your coding agent makes, right in your terminal.**
 

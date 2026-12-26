@@ -177,6 +177,7 @@ class Pane:
         # The row where an opened text is that can change its layout, and what is there.
         self._spot: tuple[int, Spot | None] | None = None
         self._message = ""  # about the last key; the next key clears it
+        self._notice = ""  # about zoshyt itself; the next key clears it too
         self._went_to_end = False  # with G, and not up again since
         self._ids: list[str] = []
         self._page = Page([], [], [], [])
@@ -200,6 +201,10 @@ class Pane:
     def selected(self) -> str | None:
         """The id of the selected item, if there are any."""
         return self._ids[self._selected] if self._ids else None
+
+    def notify(self, text: str) -> None:
+        """Show news about zoshyt itself until the next key."""
+        self._notice, self.changed = text, True
 
     # For subclasses
 
@@ -226,7 +231,7 @@ class Pane:
 
     def _clear_news(self) -> None:
         """Forget what a key or a click makes old."""
-        self._message = ""
+        self._message = self._notice = ""
 
     def _click_number(self) -> None:
         """Handle a click on the number of the item that is now selected."""
@@ -304,7 +309,8 @@ class Pane:
 
     def _state(self) -> tuple[object, ...]:
         """What a key can change; the pane is drawn again if it did."""
-        return self.scroll, self._selected, self._zoom, self._sheet, self._message
+        news = self._message, self._notice
+        return self.scroll, self._selected, self._zoom, self._sheet, news
 
     def _act(self, key: str) -> None:
         """Handle a key while no output is open."""
@@ -665,7 +671,7 @@ class Pane:
             hints = _SHEET_HINTS
         elif self._zoom:
             place, hints = [_PLOT_CLOSE, *place], ""
-        text = _joined([*place, *self._news()])
+        text = _joined([*place, *self._news(), self._notice])
         if (urgent := self._urgent()) and text.cell_len > self._columns:
             text = _joined([*(place[:1] if self.opened else []), *urgent])
         if hints:

@@ -28,7 +28,7 @@ from typing import NamedTuple
 
 from nbformat import NotebookNode
 
-from zoshyt import explain, store
+from zoshyt import explain, store, updates
 from zoshyt.pictures import Pictures
 from zoshyt.selection import Publisher
 from zoshyt.text import plain
@@ -756,7 +756,7 @@ def open_pane(make: Callable[[], Pane], command: str) -> int:
 def _loop(
     view: Pane, images: Images, in_fd: int, out_fd: int, wake_fd: int, caught: set[int]
 ) -> int:
-    keys = Keys()
+    keys, check = Keys(), updates.Check()
     cell, typed = detect_cell_size(in_fd, out_fd)
     background, more = detect_background(in_fd, out_fd)
     typed += more
@@ -780,6 +780,8 @@ def _loop(
             _fit_terminal(view, out_fd, cell or view.cell)
         if time.monotonic() >= next_poll:
             view.poll()
+            if news := check.take():
+                view.notify(news)
             next_poll = time.monotonic() + _POLL_SECONDS
         if view.changed:
             view.changed = False

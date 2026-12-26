@@ -73,6 +73,10 @@ From a clone of this repository: `uv tool install .`
 | Update | `brew upgrade zoshyt` | `uv tool upgrade zoshyt` |
 | Remove | `brew uninstall zoshyt` | `uv tool uninstall zoshyt` |
 
+When a pane opens, it asks GitHub in the background for the number of the newest release, and shows
+one line if yours is older. The request says nothing about you or your project, but like any request
+it shows GitHub your IP address. To switch it off, set `ZOSHYT_NO_UPDATE_CHECK=1`.
+
 ## Start
 
 1. Open a pane beside your agent, in your project:
@@ -288,8 +292,8 @@ If git could see them, because `.zoshyt/.gitignore` was changed or git already t
 #### What is kept
 
 The last 200 cards are kept in `.zoshyt/` in the project. Git ignores that folder without a change
-to your `.gitignore`. Nothing leaves your computer: watching uses no AI and no network, and links to
-images on the web stay links.
+to your `.gitignore`. Nothing in it leaves your computer: watching uses no AI, its only use of the
+network is to [look for a new version](#install), and links to images on the web stay links.
 
 ### Commands
 

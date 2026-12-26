@@ -43,7 +43,8 @@ Press `z` to open a plot, diagram, table or long text over the whole pane.
 
 ## Needs
 
-- macOS or Linux. So far it has only been tested on macOS.
+- macOS or Linux. On Linux the tests ran on Debian 12, but nobody has looked at the pictures in a
+  terminal there yet: reports are welcome.
 - A terminal with the Kitty graphics protocol to see plots. Elsewhere a plot is a one-line
   placeholder.
 - Python with `ipykernel` in your project. Cells run in the nearest `.venv` at or above the

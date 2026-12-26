@@ -27,6 +27,15 @@ class _Parser(argparse.ArgumentParser):
         super().error(plain(message))
 
 
+class _Version(argparse.Action):
+    def __call__(self, parser: argparse.ArgumentParser, *_: object) -> NoReturn:
+        # Imported here: only this option needs it, and it is slow.
+        from importlib.metadata import version
+
+        print(f"zoshyt {version('zoshyt')}")
+        parser.exit()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run one command and return its exit code."""
     try:
@@ -221,6 +230,7 @@ def _parser() -> argparse.ArgumentParser:
     parser = _Parser(
         prog="zoshyt", description="A terminal notebook that sits beside a coding agent."
     )
+    parser.add_argument("--version", action=_Version, nargs=0, help="show the version and exit")
     commands = parser.add_subparsers(dest="command", required=True, metavar="command")
 
     def bare(name: str, text: str) -> argparse.ArgumentParser:

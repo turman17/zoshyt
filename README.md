@@ -4,11 +4,24 @@
 
 # zoshyt
 
+[![Release](https://badgen.net/github/release/turman17/zoshyt?color=0F766E)](https://github.com/turman17/zoshyt/releases)
+[![Downloads](https://badgen.net/github/assets-dl/turman17/zoshyt?label=latest%20downloads&color=0F766E)](https://github.com/turman17/zoshyt/releases)
+[![Stars](https://badgen.net/github/stars/turman17/zoshyt?color=0F766E)](https://github.com/turman17/zoshyt/stargazers)
+[![License](https://badgen.net/github/license/turman17/zoshyt?color=0F766E)](LICENSE)
+
 **See what your coding agent makes, right in your terminal.**
 
 Zoshyt (зошит, "notebook") is a pane that sits beside a coding agent such as Claude Code. Plots,
 diagrams, formulas, notes and test results appear there as the agent works, so you do not have to
 open a single file.
+
+```sh
+brew trust turman17/tap        # once; recent Homebrew asks before using a third-party tap
+brew install turman17/tap/zoshyt
+zoshyt watch                   # in your project, in a pane beside your agent
+```
+
+No Homebrew? See [Install](#install).
 
 <p align="center">
   <a href="docs/assets/demo.mp4"><img src="docs/assets/demo.gif" alt="A short tour: a prompt to Claude Code, a note with a diagram and a formula, a test card that turns from red to green, a notebook with a table and plots, a plot opened with z, and code replaced by plain words with c" width="100%"></a>
@@ -30,7 +43,7 @@ Press `z` to open a plot, diagram, table or long text over the whole pane.
 
 ## Needs
 
-- macOS or Linux, and [uv](https://docs.astral.sh/uv/). So far it has only been tested on macOS.
+- macOS or Linux. So far it has only been tested on macOS.
 - A terminal with the Kitty graphics protocol to see plots. Elsewhere a plot is a one-line
   placeholder.
 - Python with `ipykernel` in your project. Cells run in the nearest `.venv` at or above the
@@ -39,11 +52,25 @@ Press `z` to open a plot, diagram, table or long text over the whole pane.
 
 ## Install
 
+With [Homebrew](https://brew.sh):
+
+```sh
+brew trust turman17/tap        # once; recent Homebrew asks before using a third-party tap
+brew install turman17/tap/zoshyt
+```
+
+With [uv](https://docs.astral.sh/uv/), which also gets Python if you have none:
+
 ```sh
 uv tool install git+https://github.com/turman17/zoshyt
 ```
 
-Or, from a clone of this repository: `uv tool install .`
+From a clone of this repository: `uv tool install .`
+
+| | Homebrew | uv |
+|---|---|---|
+| Update | `brew upgrade zoshyt` | `uv tool upgrade zoshyt` |
+| Remove | `brew uninstall zoshyt` | `uv tool uninstall zoshyt` |
 
 ## Start
 
@@ -293,3 +320,7 @@ cannot be saved, it prints one warning and the code stays that of the command.
 - In notebooks without cell ids (before nbformat 4.5), the selection and folds stay with the position
   when another program moves cells.
 - No editing inside the pane, and no widgets, HTML or LaTeX output. Python kernels only.
+
+## License
+
+[MIT](LICENSE)

@@ -13,5 +13,5 @@ uv build --quiet
 
 sdist=dist/zoshyt-$version.tar.gz
 sha=$(shasum -a 256 "$sdist" | cut -d' ' -f1)
-sed -e "s/@VERSION@/$version/" -e "s/@SHA256@/$sha/" scripts/zoshyt.rb.in >dist/zoshyt.rb
+sed -e "s/@VERSION@/$version/g" -e "s/@SHA256@/$sha/g" scripts/zoshyt.rb.in >dist/zoshyt.rb
 ls -l dist

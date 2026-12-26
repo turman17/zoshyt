@@ -12,6 +12,7 @@ import re
 import unicodedata
 from contextlib import suppress
 from datetime import date
+from functools import cache
 from xml.etree import ElementTree
 
 import merman
@@ -20,7 +21,11 @@ from PIL import Image, ImageColor
 
 LETTER = 16  # pixels: the size of the text in a diagram that does not choose another
 
-_FONTS = "Helvetica, Arial, Liberation Sans, DejaVu Sans, sans-serif"
+# The library that draws text takes only fonts by name: "sans-serif" is Arial for it.
+_FONTS = (
+    "Helvetica, Arial, Liberation Sans, DejaVu Sans, Noto Sans, Ubuntu, Ubuntu Sans, Cantarell, "
+    "Adwaita Sans, sans-serif"
+)
 _RED = "#d04545"
 _SVG = "{http://www.w3.org/2000/svg}"
 _XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
@@ -64,6 +69,8 @@ def to_svg(source: str, colour: str, background: str) -> ElementTree.Element:
     It is transparent, unless the diagram chooses a theme or colours for all of itself: those are
     made for a certain background, so it gets one.
     """
+    if not _has_fonts():
+        raise DiagramError("no usable font is installed, for example DejaVu Sans")
     config: dict[str, object] = {"fontFamily": _FONTS, "gantt": _gantt(source)}
     own = _own_background(source)
     if own is None:
@@ -160,6 +167,15 @@ def _ink(root: ElementTree.Element) -> Image.Image:
     """Return how opaque each pixel of an SVG is."""
     png = resvg_py.svg_to_bytes(svg_string=ElementTree.tostring(root, encoding="unicode"))
     return Image.open(io.BytesIO(png)).convert("RGBA").getchannel("A")
+
+
+@cache
+def _has_fonts() -> bool:
+    """Tell whether text is drawn at all: without a font it is left out silently."""
+    root = ElementTree.Element(f"{_SVG}svg", {"width": "40", "height": "40"})
+    place = {"x": "8", "y": "28", "font-size": "16", "font-family": _FONTS}
+    ElementTree.SubElement(root, f"{_SVG}text", place).text = "x"
+    return _ink(root).getbbox() is not None
 
 
 def _variables(colour: str, background: str) -> dict[str, object]:

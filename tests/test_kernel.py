@@ -490,6 +490,18 @@ def test_stop_clears_the_records_of_a_dead_kernel(path: Path) -> None:
     assert [f.name for f in folder.iterdir() if f.suffix not in (".lock", ".log")] == []
 
 
+def test_reads_a_process_from_proc_without_ps(tmp_path: Path) -> None:
+    ticks = os.sysconf("SC_CLK_TCK")
+    (tmp_path / "stat").write_text("cpu  1 2 3\nbtime 1700000000\nprocesses 9\n")
+    (tmp_path / "7").mkdir()
+    # The name in brackets can hold spaces and brackets itself.
+    fields = ["S", *["0"] * 18, str(60 * ticks), "0", "0"]
+    (tmp_path / "7" / "stat").write_text(f"7 (a) b (c) {' '.join(fields)}\n")
+    (tmp_path / "7" / "cmdline").write_bytes(b"python\0-f\0/run/kernel-1.json\0")
+    assert kernel._from_proc(7, tmp_path) == (1700000060, "python -f /run/kernel-1.json ")
+    assert kernel._from_proc(8, tmp_path) == (0, "")
+
+
 def test_reused_process_id_is_left_alone(path: Path) -> None:
     pid = int(run(path, "import os; print(os.getpid())")[1][0].text)
     os.kill(pid, signal.SIGKILL)
@@ -756,3 +768,19 @@ def test_a_run_stopped_while_it_is_sent_is_interrupted_when_it_starts(shared: Pa
     result = kernel.execute(shared, cell_id, lambda started: started)
     assert result.outcome is kernel.Outcome.INTERRUPTED
     assert time.monotonic() - begun < 30
+
+
+def test_a_run_stopped_before_its_code_begins_is_interrupted(
+    shared: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The kernel can get the signal so early that it sends no error."""
+    add_output = kernel._Run._add_output
+
+    def without_errors(run: kernel._Run, output: NotebookNode) -> None:
+        if output.output_type != "error":
+            add_output(run, output)
+
+    monkeypatch.setattr(kernel._Run, "_add_output", without_errors)
+    cell_id = add(shared, "import time; time.sleep(60)")
+    result = kernel.execute(shared, cell_id, lambda started: started)
+    assert (result.outcome, result.outputs) == (kernel.Outcome.INTERRUPTED, [])

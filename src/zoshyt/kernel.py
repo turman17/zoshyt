@@ -178,6 +178,7 @@ class _Run:
         self.started = False
         self.finished = False
         self.interrupted = False
+        self.signalled = False  # whether `stop` or Ctrl+C reached the kernel at the start
         self.dead = False
         self.reply: dict | None = None
         # Later requests of ours: once one is answered, all output of the cell has arrived.
@@ -260,8 +261,10 @@ class _Run:
         errors = [o.ename for o in self.outputs if o.output_type == "error"]
         if self.interrupted or errors[-1:] == ["KeyboardInterrupt"]:
             return Outcome.INTERRUPTED
-        ok = self.reply is not None and self.reply["content"]["status"] == "ok"
-        return Outcome.OK if ok else Outcome.FAILED
+        if self.reply is not None and self.reply["content"]["status"] == "ok":
+            return Outcome.OK
+        # A signal that comes before the code of the cell begins ends it without an error.
+        return Outcome.INTERRUPTED if self.signalled and not errors else Outcome.FAILED
 
     def _end_if_exiting(self) -> None:
         """After `exit()`, end the kernel now: it would briefly go on accepting cells."""
@@ -327,6 +330,7 @@ class _Run:
                 self.execution_count = content["execution_count"]
                 self.unsaved = True
                 if self.stop(True) or self.interrupted:
+                    self.signalled = True
                     _signal(self.kernel, signal.SIGINT)
             case "clear_output":
                 if content["wait"]:
@@ -612,6 +616,9 @@ def _alive(kernel: _Kernel) -> bool:
 
 def _process(pid: int) -> tuple[int, str]:
     """Return a process's start time and command line, or (0, "") if there is none."""
+    # Linux, where small systems such as containers often have no `ps`.
+    if (proc := Path("/proc")).joinpath("stat").exists():
+        return _from_proc(pid, proc)
     result = subprocess.run(
         ["ps", "-ww", "-o", "lstart=", "-o", "command=", "-p", str(pid)],
         capture_output=True,
@@ -627,6 +634,20 @@ def _process(pid: int) -> tuple[int, str]:
     if not date:
         return 0, ""
     return calendar.timegm(time.strptime(date, "%a %b %d %H:%M:%S %Y")), command
+
+
+def _from_proc(pid: int, proc: Path) -> tuple[int, str]:
+    """Do the same as `_process` with the files of Linux."""
+    try:
+        stat = (proc / str(pid) / "stat").read_text(errors="replace")
+        command = (proc / str(pid) / "cmdline").read_text(errors="replace")
+    except (FileNotFoundError, ProcessLookupError):
+        return 0, ""
+    # The fields after the name, which is in brackets and can hold any character.
+    ticks = int(stat.rpartition(")")[2].split()[19])
+    lines = (proc / "stat").read_text().splitlines()
+    booted = next(int(line.split()[1]) for line in lines if line.startswith("btime "))
+    return booted + ticks // os.sysconf("SC_CLK_TCK"), command.replace("\0", " ")
 
 
 def _signal(kernel: _Kernel, number: signal.Signals) -> None:

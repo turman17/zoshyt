@@ -231,8 +231,9 @@ diagram sets itself are kept.
   state, ER, Gantt and mind map. Others may work.
 - `z` opens the text with its diagram over the whole pane. A small diagram fills it, and a long one
   scrolls.
-- A broken diagram stays as code, with a line that says why. So does one that is too large, or any
-  in a terminal without images, but without that line.
+- A broken diagram stays as code, with a line that says why. So does one that is too large, and any
+  on a Linux system without fonts: install some, such as `fonts-dejavu-core`. In a terminal without
+  images all diagrams stay as code, without that line.
 
 #### Test results
 

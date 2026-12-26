@@ -768,3 +768,19 @@ def test_a_run_stopped_while_it_is_sent_is_interrupted_when_it_starts(shared: Pa
     result = kernel.execute(shared, cell_id, lambda started: started)
     assert result.outcome is kernel.Outcome.INTERRUPTED
     assert time.monotonic() - begun < 30
+
+
+def test_a_run_stopped_before_its_code_begins_is_interrupted(
+    shared: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The kernel can get the signal so early that it sends no error."""
+    add_output = kernel._Run._add_output
+
+    def without_errors(run: kernel._Run, output: NotebookNode) -> None:
+        if output.output_type != "error":
+            add_output(run, output)
+
+    monkeypatch.setattr(kernel._Run, "_add_output", without_errors)
+    cell_id = add(shared, "import time; time.sleep(60)")
+    result = kernel.execute(shared, cell_id, lambda started: started)
+    assert (result.outcome, result.outputs) == (kernel.Outcome.INTERRUPTED, [])

@@ -492,4 +492,9 @@ def test_no_diagram_without_its_words(monkeypatch: pytest.MonkeyPatch) -> None:
             to_svg("flowchart LR\n a --> b", *DARK)
     finally:
         diagram._has_fonts.cache_clear()
-    assert str(caught.value) == "no fonts are installed on this system"
+    assert str(caught.value) == "no usable font is installed, for example DejaVu Sans"
+
+
+@pytest.mark.parametrize("font", ["DejaVu Sans", "Liberation Sans", "Noto Sans", "Cantarell"])
+def test_the_usual_fonts_of_linux_are_tried(font: str) -> None:
+    assert font in diagram._FONTS.split(", ")

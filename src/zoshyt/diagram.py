@@ -21,7 +21,11 @@ from PIL import Image, ImageColor
 
 LETTER = 16  # pixels: the size of the text in a diagram that does not choose another
 
-_FONTS = "Helvetica, Arial, Liberation Sans, DejaVu Sans, sans-serif"
+# The library that draws text takes only fonts by name: "sans-serif" is Arial for it.
+_FONTS = (
+    "Helvetica, Arial, Liberation Sans, DejaVu Sans, Noto Sans, Ubuntu, Ubuntu Sans, Cantarell, "
+    "Adwaita Sans, sans-serif"
+)
 _RED = "#d04545"
 _SVG = "{http://www.w3.org/2000/svg}"
 _XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
@@ -66,7 +70,7 @@ def to_svg(source: str, colour: str, background: str) -> ElementTree.Element:
     made for a certain background, so it gets one.
     """
     if not _has_fonts():
-        raise DiagramError("no fonts are installed on this system")
+        raise DiagramError("no usable font is installed, for example DejaVu Sans")
     config: dict[str, object] = {"fontFamily": _FONTS, "gantt": _gantt(source)}
     own = _own_background(source)
     if own is None:

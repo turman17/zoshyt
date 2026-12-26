@@ -20,6 +20,7 @@ Zoshyt (зошит, "notebook") is a terminal notebook pane that sits beside a c
 - `src/zoshyt/selection.py`: which cell or card is selected in an open pane, for `show --selected`
 - `src/zoshyt/table.py`: the table in a cell's HTML output, for the pane and `show`
 - `src/zoshyt/explain.py`: explains code cells in plain words; the only module that knows `claude`
+- `src/zoshyt/updates.py`: asks GitHub for a newer release when a pane opens
 - `src/zoshyt/kernel.py`: start, reuse, interrupt and stop the kernel; run cells and save outputs
 - `src/zoshyt/viewer/pane.py`: what all panes share: position, selection, opened outputs, drawing
 - `src/zoshyt/viewer/app.py`: the notebook pane, the loop, and running cells in the background

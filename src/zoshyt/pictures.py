@@ -1,4 +1,4 @@
-"""Turn image files, SVG and formulas into PNG, in a helper process.
+"""Turn image files, SVG, formulas and diagrams into PNG, in a helper process.
 
 The pane never waits for a picture, and one that takes too long is given up by ending the helper:
 the libraries cannot be interrupted in any other way. They are imported only in the helper, so the
@@ -34,9 +34,14 @@ MAX_SIDE = (
     2000  # pixels of a picture, without padding; the terminal holds it with 4 bytes per pixel
 )
 MAX_FORMULA = 4000  # characters
+MAX_DIAGRAM = 100_000  # characters
 _MAX_FILE = 50_000_000
 _MAX_SVG = 10_000_000
 _MAX_PIXELS = 100_000_000
+# Of a diagram. It may be long and narrow, but terminals refuse images with a longer side.
+_MAX_DIAGRAM_PIXELS = 4_000_000
+_MAX_DIAGRAM_SIDE = 10_000
+_DIAGRAM_SCALE = 2.0  # to stay sharp when it is shown larger
 # What is kept, and also how many requests may wait.
 _MAX_KEPT = 1000
 _MAX_KEPT_BYTES = 128_000_000
@@ -55,6 +60,7 @@ class Picture:
     png: bytes
     width: int
     height: int
+    scale: float = 1.0  # pixels of the PNG for each pixel of the size it is meant to have
 
 
 @dataclass(frozen=True)
@@ -113,6 +119,16 @@ class Pictures:
         if len(source) > MAX_FORMULA:
             return PictureError("the formula is too long")
         return self._ask((("formula", source, colour, height, cell), None))
+
+    def diagram(self, source: str, colour: str, background: str, height: int) -> Result | None:
+        """Return a Mermaid diagram in shades between two colours such as `#dddddd`.
+
+        `height` is the size of its letters in pixels. The picture has `scale` times the size that
+        follows from it. It is transparent, unless the diagram chooses a theme of its own.
+        """
+        if len(source) > MAX_DIAGRAM:
+            return PictureError("the diagram is too large")
+        return self._ask((("diagram", source, colour, background, height), None))
 
     def poll(self) -> bool:
         """Return whether a picture has become ready since the last call."""
@@ -261,11 +277,11 @@ def _exchange(helper: subprocess.Popen[bytes], request: _Request) -> Result:
     answer = json.loads(helper.stdout.readline())
     if isinstance(answer, str):
         return PictureError(answer)
-    width, height, length = answer
+    width, height, scale, length = answer
     png = helper.stdout.read(length)
     if len(png) < length:
         raise ValueError("the answer is cut off")
-    return Picture(png, width, height)
+    return Picture(png, width, height, scale)
 
 
 # From here on: the helper process.
@@ -281,16 +297,17 @@ def main() -> None:
     answers = os.fdopen(os.dup(1), "wb")
     with open(os.devnull, "wb") as nothing:
         os.dup2(nothing.fileno(), 1)  # a library that prints must not disturb the answers
+    draw = {"image": _file, "formula": _formula, "diagram": _diagram}
     for line in sys.stdin.buffer:
         kind, *arguments = json.loads(line)
         try:
-            picture = _formula(*arguments) if kind == "formula" else _file(*arguments)
+            picture = draw[kind](*arguments)
         except _Refused as e:
             answers.write(json.dumps(str(e)).encode() + b"\n")
         except Exception:  # whatever a library raises on bad input
             answers.write(json.dumps("cannot be drawn").encode() + b"\n")
         else:
-            header = [picture.width, picture.height, len(picture.png)]
+            header = [picture.width, picture.height, picture.scale, len(picture.png)]
             answers.write(json.dumps(header).encode() + b"\n" + picture.png)
         answers.flush()
 
@@ -384,11 +401,14 @@ def _svg_file(data: bytes) -> Picture:
     return _svg(root)
 
 
-def _svg(root: ElementTree.Element, system_fonts: bool = True) -> Picture:
+def _svg(
+    root: ElementTree.Element, system_fonts: bool = True, scale: float | None = None
+) -> Picture:
+    """Draw an SVG in its own size within the limit, or with `scale` pixels for each unit."""
     import resvg_py
 
     _keep_inside(root)
-    width, height = _set_size(root)
+    width, height = _set_size(root, scale)
     # Written anew from the checked elements: the library sees no entities or other surprises.
     text = ElementTree.tostring(root, encoding="unicode")
     try:
@@ -434,8 +454,8 @@ def _embedded(address: str) -> tuple[bytes, int] | None:
     return data, image.width * image.height
 
 
-def _set_size(root: ElementTree.Element) -> tuple[int, int]:
-    """Give the SVG a size in whole pixels within the limit, and return it."""
+def _set_size(root: ElementTree.Element, scale: float | None) -> tuple[int, int]:
+    """Give the SVG a size in whole pixels, and return it: see `_svg`."""
     view = _view_box(root.get("viewBox", ""))
     width, height = _length(root.get("width")), _length(root.get("height"))
     # Where the SVG does not say, the shape of the view, else what browsers use.
@@ -448,8 +468,11 @@ def _set_size(root: ElementTree.Element) -> tuple[int, int]:
         height = width * shape[1] / shape[0] if view else shape[1]
     if view is None:
         root.set("viewBox", f"0 0 {width} {height}")
-    scale = min(1.0, MAX_SIDE / max(width, height))
-    size = max(1, round(width * scale)), max(1, round(height * scale))
+    if scale is None:
+        scale = min(1.0, MAX_SIDE / max(width, height))
+        size = max(1, round(width * scale)), max(1, round(height * scale))
+    else:  # rounding up could go above the limit of the caller
+        size = max(1, int(width * scale)), max(1, int(height * scale))
     root.set("width", str(size[0]))
     root.set("height", str(size[1]))
     return size
@@ -493,6 +516,27 @@ def _formula(source: str, colour: str, height: int, cell: tuple[int, int] | None
         raise _Refused("the formula has characters that cannot be drawn")
     picture = _svg(root, system_fonts=False)
     return _pad(picture, *cell) if cell else picture
+
+
+def _diagram(source: str, colour: str, background: str, height: int) -> Picture:
+    from zoshyt import diagram
+
+    try:
+        root = diagram.to_svg(source, colour, background)
+    except diagram.DiagramError as e:
+        raise _Refused(str(e)) from e
+    view = _view_box(root.get("viewBox", ""))
+    if view is None or max(view) <= 16:  # only the margins
+        raise _Refused("the diagram is empty")
+    own = height / diagram.LETTER
+    wide, high = view[0] * own, view[1] * own
+    scale = min(
+        _DIAGRAM_SCALE,
+        math.sqrt(_MAX_DIAGRAM_PIXELS / (wide * high)),
+        _MAX_DIAGRAM_SIDE / max(wide, high),
+    )
+    drawn = _svg(root, scale=own * scale)
+    return Picture(drawn.png, drawn.width, drawn.height, scale)
 
 
 def _pad(picture: Picture, cell_width: int, cell_height: int) -> Picture:

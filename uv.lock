@@ -675,6 +675,18 @@ wheels = [
 ]
 
 [[package]]
+name = "merman"
+version = "0.13.1"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/32/4f/80a3d98a28ff9f2990dbb8cbea32d154482397e5a746e1020d47de239ec4/merman-0.13.1-py3-none-macosx_10_13_x86_64.whl", hash = "sha256:d6a5db58027eb6dd51f7fda2c3f0dda112e33fa53893bdbf2abeae368442a514", size = 17052884, upload-time = "2026-12-19T21:37:29.889Z" },
+    { url = "https://files.pythonhosted.org/packages/0c/80/d6da10c5474129b4c1cba30a26f7b094cdfcbd02c0d7275c7406408b4721/merman-0.13.1-py3-none-macosx_11_0_arm64.whl", hash = "sha256:388c558b778d4040871bbbaf571c3263ea798f60c46bfb1e1b33c4f3e7a8cac8", size = 16063253, upload-time = "2026-12-19T21:37:33.426Z" },
+    { url = "https://files.pythonhosted.org/packages/66/0e/a0e94993fad9c7ad9327b033c1f330cf6e712e61c57cc373cdeaf4a5eee0/merman-0.13.1-py3-none-manylinux_2_28_aarch64.whl", hash = "sha256:232e75776e27bf9ac02fd148ebebf0f746b7568031fa32d5842833b80affce5a", size = 16178408, upload-time = "2026-12-19T21:37:37.107Z" },
+    { url = "https://files.pythonhosted.org/packages/6c/f7/51e9646e313b163b07f9dd8b9575617fceb294697b3b5800bc852a4966ac/merman-0.13.1-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:05dc3f6ee9630d239a83f2167591c12d920c9f8f90d3f0ba6bd737d3c7f2429e", size = 17796081, upload-time = "2026-12-19T21:37:40.865Z" },
+    { url = "https://files.pythonhosted.org/packages/22/e4/abe479932e7e88206ee10262540eebfb35d587728f0bb612ea9edb70b84b/merman-0.13.1-py3-none-win_amd64.whl", hash = "sha256:e11a4b5428197ca07ef0388080f93ef456374d1634f7851a040cb0e9a69edf1e", size = 17859392, upload-time = "2026-12-19T21:37:44.467Z" },
+]
+
+[[package]]
 name = "nbformat"
 version = "5.11.1"
 source = { registry = "https://pypi.org/simple" }
@@ -1442,6 +1454,7 @@ source = { editable = "." }
 dependencies = [
     { name = "jupyter-client" },
     { name = "jupyter-core" },
+    { name = "merman" },
     { name = "nbformat" },
     { name = "pillow" },
     { name = "resvg-py" },
@@ -1461,6 +1474,7 @@ dev = [
 requires-dist = [
     { name = "jupyter-client", specifier = ">=8.10.0" },
     { name = "jupyter-core", specifier = ">=5.9.1" },
+    { name = "merman", specifier = "==0.13.1" },
     { name = "nbformat", specifier = ">=5.11.1" },
     { name = "pillow", specifier = ">=13.0.0" },
     { name = "resvg-py", specifier = ">=0.6.0" },

@@ -25,7 +25,7 @@ from zoshyt import explain, kernel, selection, store
 from zoshyt.explain import ExplainError
 from zoshyt.pictures import Picture, PictureError
 from zoshyt.store import NotebookError
-from zoshyt.viewer import app
+from zoshyt.viewer import app, texts
 from zoshyt.viewer.app import Click, Keys, View, draw
 from zoshyt.viewer.kitty import Images
 from zoshyt.viewer.layout import CellSize, Size, Slice
@@ -1988,7 +1988,7 @@ def test_an_opened_output_stays_open_when_explanations_arrive(
 
 
 class FakePictures:
-    """Has only the formulas that a test puts there."""
+    """Has only the formulas and diagrams that a test puts there."""
 
     def __init__(self) -> None:
         self.there: dict[str, Picture | PictureError] = {}
@@ -2001,9 +2001,19 @@ class FakePictures:
         self.new = True
         return png
 
+    def draw(self, source: str, width: int, height: int) -> bytes:
+        """Add a diagram of this own size."""
+        png = _png(2 * width, 2 * height)
+        self.there[source] = Picture(png, 2 * width, 2 * height, 2.0)
+        self.new = True
+        return png
+
     def formula(self, source: str, *_: object) -> Picture | PictureError | None:
         self.asked.add(source)
         return self.there.get(source)
+
+    def diagram(self, source: str, *_: object) -> Picture | PictureError | None:
+        return self.formula(source)
 
     def poll(self) -> bool:
         new, self.new = self.new, False
@@ -2141,6 +2151,185 @@ def test_a_run_and_a_formula_that_arrive_together_keep_the_place(
     _save(path, _words("m", text), _printed("p", _numbered(20)))
     view.poll()
     assert _text(view)[0] == top
+
+
+# Diagrams
+
+FLOW = "graph LR\n  a --> b\n"
+FENCE = f"```mermaid\n{FLOW}```"
+
+
+def test_a_diagram_in_a_cell_is_drawn_in_its_place(path: Path, formulas: FakePictures) -> None:
+    _save(path, _words("m", f"Before\n\n{FENCE}\n\nafter"), _code("c"))
+    view = _open(path)
+    assert "drawing…" in _text(view)[2]
+    png = formulas.draw(FLOW, 200, 60)
+    view.poll()
+    assert view.plots() == [(png, 4, Slice(2, 20, 3, 0, 400, 120))]
+    assert "after" in _text(view)[6]
+
+
+def test_a_diagram_far_away_is_drawn_when_it_comes_near(path: Path, formulas: FakePictures) -> None:
+    far = [_code(f"c{i}", 9) for i in range(4)]
+    _save(path, _words("a", "words"), *far, _words("b", FENCE))
+    view = _open(path)
+    assert formulas.asked == set()
+    _press(view, "G")
+    assert formulas.asked == {FLOW}
+
+
+def test_only_markdown_cells_have_diagrams(path: Path, formulas: FakePictures) -> None:
+    shown = new_code_cell("x")
+    shown.outputs = [new_output("display_data", {"text/markdown": FENCE})]
+    _save(path, new_code_cell(FENCE), shown, _words("m", "say `mermaid`\n\n```\nmermaid\n```"))
+    view = _open(path, lines=30)
+    assert formulas.asked == set()
+    assert not any(output.openable for output in view._page.outputs)
+
+
+def test_a_broken_diagram_is_code_and_does_not_open(path: Path, formulas: FakePictures) -> None:
+    _save(path, _words("m", FENCE))
+    formulas.there[FLOW] = PictureError("line 2: no")
+    view = _open(path)
+    text = [line.rstrip()[4:].strip() for line in _text(view)]
+    assert text[:3] == ["graph LR", "a --> b", "[line 2: no]"]
+    _press(view, "z")
+    assert not view.opened
+    assert "graph LR" in _text(_open(path, cell=None))[0]
+
+
+def test_z_and_a_click_open_a_cell_with_a_diagram(path: Path, formulas: FakePictures) -> None:
+    formulas.draw(FLOW, 100, 50)
+    formulas.add("x", 2)
+    _save(path, _words("f", "$$x$$"), _words("m", f"{FENCE}\n\n![a plot](a.png)\n\nend"))
+    view = _open(path, lines=21)
+    view.click(0, 6)  # a cell with only a formula
+    assert not view.opened
+    _press(view, "z")
+    assert view.opened
+    assert view.selected == "m"
+    ((_, column, part),) = view.plots()
+    assert (column, part.columns) == (0, 60)  # as wide as the pane
+    shown = [line.strip() for line in _text(view)]
+    assert shown[part.rows : part.rows + 4] == ["", "🌆 a plot", "", "end"]  # only named
+    _press(view, "esc")
+    assert not view.opened
+    view.click(3, 6)
+    assert view.opened
+
+
+def test_a_diagram_with_no_room_is_there_once_the_pane_is_wider(
+    path: Path, formulas: FakePictures
+) -> None:
+    formulas.draw(FLOW, 100, 50)
+    _save(path, _words("m", ">>> " + FENCE.replace("\n", "\n>>> ")))
+    view = _open(path, columns=20)
+    view.resize(64, 11, CELL)
+    assert view.plots()
+
+
+def test_the_pictures_of_one_cell_have_a_limit(
+    path: Path, formulas: FakePictures, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sources = [f"graph LR\n  a --> b{i}\n" for i in range(4)]
+    pngs = [formulas.draw(source, 100, 20) for source in sources]
+    monkeypatch.setattr(texts, "MAX_OPENED", 2 * len(pngs[0]) + 1)
+    _save(path, _words("m", "\n\n".join(f"```mermaid\n{s}```" for s in sources)))
+    view = _open(path, lines=30)
+    assert view.pngs() == pngs[:2]
+    assert len(view._formulas._held) == 2
+    shown = " ".join(_text(view))
+    assert "b2" in shown
+    assert "b3" in shown
+    view.changed = False
+    view.poll()
+    assert not view.changed
+
+
+def test_a_long_diagram_keeps_its_size_and_scrolls(path: Path, formulas: FakePictures) -> None:
+    formulas.draw(FLOW, 200, 1000)  # 20 columns and 50 rows
+    _save(path, _words("m", FENCE))
+    view = _open(path)
+    assert view.plots()[0][2].rows == 6  # 60 % of the pane
+    _press(view, "z")
+    assert view.plots()[0][2][:5] == (0, 20, 10, 0, 400)
+    _press(view, "pagedown")
+    assert view.plots()[0][2].y == 9 * 40
+    assert "lines 10–19/50" in _text(view)[-1]
+
+
+def test_an_opened_cell_follows_the_file_and_the_size(path: Path, formulas: FakePictures) -> None:
+    def cell(last: str, source: str = FLOW) -> NotebookNode:
+        lines = "\n\n".join(f"line {i}" for i in range(30))
+        return _words("m", f"one\n\n```mermaid\n{source}```\n\n{lines}\n\n{last}")
+
+    formulas.draw(FLOW, 200, 100)
+    _save(path, cell("end"))
+    view = _open(path)
+    _press(view, "z", *["down"] * 50)
+    if not _text(view)[0].strip():  # between two lines
+        _press(view, "down")
+    top = _text(view)[0].rstrip()
+    assert "line" in top
+    for columns in (40, 90, 60):
+        view.resize(columns, 11, CELL)
+        assert _text(view)[0].rstrip() == top
+    _save(path, _code("new"), cell("the last"))
+    view.poll()
+    assert _text(view)[0].rstrip() == top
+    _press(view, "G")
+    assert "the last" in _text(view)[-2]
+    _press(view, "g")
+    assert "one" in _text(view)[0]
+    # A new version of the diagram, first being drawn, then broken, then there.
+    _save(path, cell("end", "graph TD\n"))
+    view.poll()
+    assert "drawing…" in _text(view)[2]
+    formulas.there["graph TD\n"] = PictureError("line 1: no")
+    formulas.new = True
+    view.poll()
+    assert view.opened
+    assert "[line 1: no]" in _text(view)[3]
+    png = formulas.draw("graph RL\n", 200, 100)
+    _save(path, cell("end", "graph RL\n"))
+    view.poll()
+    assert view.plots()[0][0] == png
+    assert png in view.pngs()
+
+
+@pytest.mark.parametrize(
+    "after",
+    [[], [_words("m", "words")], [_printed("m", _numbered(50))]],
+    ids=["deleted", "words", "code"],
+)
+def test_an_opened_cell_closes_when_its_diagram_is_gone(
+    path: Path, formulas: FakePictures, after: list[NotebookNode]
+) -> None:
+    formulas.draw(FLOW, 200, 100)
+    _save(path, _words("m", FENCE), _code("c"))
+    view = _open(path)
+    _press(view, "z")
+    assert view.opened
+    _save(path, *after, _code("c"))
+    view.poll()
+    assert not view.opened
+
+
+def test_a_real_diagram_in_a_notebook(path: Path) -> None:
+    _save(path, _words("m", f"Before\n\n{FENCE}\n\nafter"), _code("c"))
+    view = _open(path, lines=30)
+    try:
+        deadline = time.monotonic() + 30
+        while not view.plots():
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+            view.poll()
+        small = view.plots()[0][2]
+        assert small.columns < 56
+        _press(view, "z")
+        assert view.plots()[0][2].columns > small.columns
+    finally:
+        view.close()
 
 
 _START = """
@@ -2624,3 +2813,35 @@ def test_the_text_colour_can_always_be_read(
     colour: tuple[int, int, int] | None, background: tuple[int, int, int] | None, used: str
 ) -> None:
     assert app._text_colour(colour, background) == used
+
+
+@pytest.mark.parametrize(
+    ("background", "colour", "used"),
+    [
+        ((1, 2, 255), "#dddddd", "#0102ff"),
+        (None, "#dddddd", "#000000"),
+        (None, "#222222", "#ffffff"),
+    ],
+)
+def test_an_unknown_background_is_unlike_the_text(
+    background: tuple[int, int, int] | None, colour: str, used: str
+) -> None:
+    assert app._background(background, colour) == used
+
+
+def test_the_background_reaches_the_formulas(path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _save(path, _words("m", "$$x^2$$"))
+    seen = []
+    real = app.Formulas.lay_out
+
+    def lay_out(*args: object) -> object:
+        seen.append(args[-1])
+        return real(*args)
+
+    monkeypatch.setattr(app.Formulas, "lay_out", lay_out)
+    view = app.View(path)
+    view.background = "#123456"
+    view.resize(60, 20, None)
+    view.poll()
+    view.close()
+    assert set(seen) == {"#123456"}

@@ -12,11 +12,14 @@ import zlib
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
+import nbformat
 import pytest
+from nbformat.v4 import new_markdown_cell, new_notebook
 
 from zoshyt import feed, files, selection
 from zoshyt.feed import Card, Run
 from zoshyt.pictures import Picture, PictureError
+from zoshyt.pictures import Pictures as RealPictures
 from zoshyt.viewer import cards as card_layout
 from zoshyt.viewer import watch
 from zoshyt.viewer.layout import CellSize
@@ -43,6 +46,7 @@ class Pictures:
     def __init__(self) -> None:
         self.there: dict[str, Picture | PictureError] = {}
         self.asked: set[str] = set()
+        self.backgrounds: set[str] = set()
         self.new = False
 
     def add(self, name: str, width: int = 400, height: int = 200) -> None:
@@ -54,6 +58,12 @@ class Pictures:
         return self.there.get(path.name)
 
     def formula(self, source: str, *_: object) -> Picture | PictureError | None:
+        return self.there.get(source)
+
+    def diagram(
+        self, source: str, colour: str, background: str, height: int
+    ) -> Picture | PictureError | None:
+        self.backgrounds.add(background)
         return self.there.get(source)
 
     def poll(self) -> bool:
@@ -139,7 +149,7 @@ def _add(root: Path, name: str, content: str | bytes) -> None:
 def test_an_empty_feed_says_what_will_appear(root: Path, show: Callable[..., FeedView]) -> None:
     view = show()
     text = " ".join(_text(view))
-    assert "Images and Markdown files appear" in text
+    assert "Images, diagrams and Markdown files appear" in text
     assert "`zoshyt post`" in text
     assert "project · card 0/0 · z open" in _text(view)[-1]
     _press(view, "j", "G", "z", "up", "x")
@@ -369,6 +379,224 @@ def test_an_opened_image_stays_until_its_new_version_is_drawn(
     pictures.add("a.png", 300, 300)
     view.poll()
     assert [plot[0] for plot in view.plots()] == [pictures.there["a.png"].png]
+
+
+# Diagrams
+
+
+def test_a_diagram_that_arrives_keeps_the_place_and_opens(
+    root: Path, pictures: Pictures, show: Callable[..., FeedView]
+) -> None:
+    source = "graph LR\n  a --> b\n"
+    _add(root, "plan.md", f"start\n\n```mermaid\n{source}```\n\nbetween\n\nend")
+    _notes(root, *"abcdef")
+    view = show()
+    _press(view, "g", *["down"] * 5)
+    assert "between" in _text(view)[0]
+    pictures.there[source] = Picture(_png(400, 240), 400, 240, 2.0)  # 20 columns and 6 rows
+    pictures.new = True
+    _settle(view)
+    assert "between" in _text(view)[0]
+    _press(view, "g")
+    assert [part.columns for _, _, part in view.plots()] == [20]
+    _press(view, "z")
+    assert view.opened
+    assert view.plots()[0][2].columns > 20
+    assert pictures.backgrounds == {view.background}
+
+
+def test_a_changed_diagram_file_stays_open(
+    root: Path, pictures: Pictures, show: Callable[..., FeedView]
+) -> None:
+    for source, width in (("graph LR\n", 200), ("graph TD\n", 300)):
+        pictures.there[source] = Picture(_png(width, 100), width, 100)
+    _add(root, "a.mmd", "graph LR\n")
+    view = show()
+    _press(view, "z")
+    assert view.plots()[0][0] == pictures.there["graph LR\n"].png
+    _add(root, "a.mmd", "graph TD\n")
+    _settle(view)
+    assert view.opened
+    assert view.plots()[0][0] == pictures.there["graph TD\n"].png
+
+
+@pytest.mark.parametrize("name", ["a.mmd", "plan.md"])
+def test_an_opened_picture_whose_file_is_gone_fits_the_pane(
+    root: Path, pictures: Pictures, show: Callable[..., FeedView], name: str
+) -> None:
+    source = "graph LR\n"
+    pictures.there[source] = Picture(_png(400, 200), 400, 200)
+    pictures.add("b.png", 1200, 400)
+    (root / "b.png").write_bytes(_png(1200, 400))
+    _add(root, name, source if name == "a.mmd" else "> ![](b.png)")
+    view = show(columns=90, lines=31)
+    _press(view, "z")
+    ((_, column, wide),) = view.plots()
+    (root / name).unlink()
+    view.poll()
+    view.resize(30, 31, CELL)
+    assert "old out" in _text(view)[-1]
+    ((_, column, part),) = view.plots()
+    assert column + part.columns == 30
+    assert part.rows == round(wide.rows * part.columns / wide.columns)
+    view.resize(90, 31, CELL)
+    assert view.plots()[0][2] == wide
+
+
+def _growing(root: Path, pictures: Pictures) -> Callable[[], None]:
+    """A note that fits until its diagram is there, which the returned function does."""
+    source = "graph LR\n"
+    items = "\n".join(f"- item {i}" for i in range(6))
+    feed.add_note(root, f"# Top\n\n```mermaid\n{source}```\n\n{items}")
+
+    def arrive() -> None:
+        pictures.there[source] = Picture(_png(400, 140), 400, 140)
+        pictures.new = True
+
+    return arrive
+
+
+def test_a_picture_in_a_feed_that_fitted_does_not_move_the_reader(
+    root: Path,
+    pictures: Pictures,
+    show: Callable[..., FeedView],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    arrive = _growing(root, pictures)
+    view = show(lines=13)
+    top = _text(view)[:2]
+    arrive()
+    _settle(view)
+    assert view.plots()
+    assert _text(view)[:2] == top
+    monkeypatch.setattr(card_layout, "_WAIT_SECONDS", 0)  # the text comes after the resize
+    view.resize(61, 13, CELL)
+    _until(view, lambda: view._cards._texts[view.selected].key[2] == 57)
+    assert view.scroll == 0
+    # The reader did not leave the end, so what is new is still followed.
+    _notes(root, "new")
+    _settle(view)
+    assert "new0" in _text(view)[-2]
+
+
+@pytest.mark.parametrize(
+    ("below", "scroll"),
+    [("end", 2), ("- a\n- b\n- c\n- d", 3)],
+    ids=["to the end", "to the title"],
+)
+def test_a_feed_that_fitted_scrolls_to_a_new_picture_but_not_past_its_title(
+    root: Path, pictures: Pictures, show: Callable[..., FeedView], below: str, scroll: int
+) -> None:
+    source = "graph LR\n"
+    _notes(root, "a", lines=1)  # with the blank row, 3 rows
+    feed.add_note(root, f"```mermaid\n{source}```\n\n{below}")
+    view = show()
+    assert view.scroll == view._max_scroll() == 0
+    pictures.there[source] = Picture(_png(400, 1000), 400, 1000)
+    pictures.new = True
+    _settle(view)
+    assert view.scroll == scroll
+    assert view.selected == view._ids[-1]
+    _notes(root, "new")
+    _settle(view)
+    assert "new0" in _text(view)[-2]
+
+
+def test_two_pictures_that_arrive_one_by_one_do_not_hide_the_title(
+    root: Path, pictures: Pictures, show: Callable[..., FeedView]
+) -> None:
+    sources = ["graph LR\n", "graph TD\n"]
+    _notes(root, "a", lines=1)
+    feed.add_note(root, "\n\n".join(f"```mermaid\n{source}```" for source in sources))
+    view = show()
+    for source in sources:
+        pictures.there[source] = Picture(_png(200, 1000), 200, 1000)
+        pictures.new = True
+        _settle(view)
+    assert view._max_scroll() > 3
+    assert view.scroll == view._page.starts[-1] == 3
+
+
+def test_a_reader_at_an_older_card_is_not_moved_by_a_picture(
+    root: Path, pictures: Pictures, show: Callable[..., FeedView]
+) -> None:
+    _notes(root, "a", lines=1)
+    _add(root, "a.jpg", b"x")
+    view = show(lines=8)
+    _press(view, "k")
+    pictures.add("a.jpg", 600, 400)
+    _settle(view)
+    assert view._max_scroll() > 0
+    assert view.scroll == 0
+    assert view.selected == view._ids[0]
+
+
+def test_after_such_a_picture_a_reader_who_moves_is_not_followed(
+    root: Path, pictures: Pictures, show: Callable[..., FeedView]
+) -> None:
+    arrive = _growing(root, pictures)
+    view = show(lines=13)
+    arrive()
+    _settle(view)
+    _press(view, "down")
+    _notes(root, "new")
+    _settle(view)
+    assert view.scroll == 1
+
+
+def test_a_picture_in_a_feed_that_fitted_is_followed_after_g(
+    root: Path, pictures: Pictures, show: Callable[..., FeedView]
+) -> None:
+    arrive = _growing(root, pictures)
+    view = show(lines=13)
+    _press(view, "G")
+    arrive()
+    _settle(view)
+    assert "item 5" in _text(view)[-2]
+
+
+def test_a_real_diagram_in_the_feed(
+    root: Path, show: Callable[..., FeedView], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(watch, "Pictures", RealPictures)
+    _add(root, "a.mmd", "graph LR\n  a --> b\n")
+    feed.add_note(root, "```mermaid\ngraph LR\n  a --> \n```")
+    view = show(lines=30)
+    _until(view, lambda: bool(view.plots()) and "[line " in " ".join(_text(view)))
+    small = view.plots()[0][2]
+    _press(view, "k", "z")
+    assert view.plots()[0][2].columns > small.columns
+
+
+_WITHOUT = """
+import sys, time
+from pathlib import Path
+from zoshyt.viewer.app import View
+from zoshyt.viewer.layout import CellSize
+from zoshyt.viewer.watch import FeedView
+for view in (FeedView(Path(sys.argv[1])), View(Path(sys.argv[2]))):
+    view.resize(60, 30, CellSize(10, 20))
+    deadline = time.monotonic() + 20
+    while not any("the end" in line for line in view.lines()):
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+        view.poll()
+    pictures = view._pictures if isinstance(view, FeedView) else view._formulas._pictures
+    assert pictures.helper_pid is None and pictures._thread is None
+    view.close()
+assert not {"merman", "zoshyt.diagram", "PIL"} & set(sys.modules)
+"""
+
+
+def test_without_diagrams_no_helper_starts_and_nothing_new_is_loaded(root: Path) -> None:
+    text = "# About mermaid\n\n```python\nmermaid\n```\n\nthe end"
+    feed.add_note(root, text)
+    book = root / "a.ipynb"
+    nbformat.write(new_notebook(cells=[new_markdown_cell(text)]), book)
+    done = subprocess.run(
+        [sys.executable, "-c", _WITHOUT, str(root), str(book)], capture_output=True, text=True
+    )
+    assert done.returncode == 0, done.stderr
 
 
 # Runs

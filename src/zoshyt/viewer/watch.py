@@ -29,7 +29,8 @@ _FIRST_CARDS = 3
 _LAST_ROW = sys.maxsize
 _EMPTY = (
     "Nothing here yet.",
-    "Images and Markdown files appear when they are created or changed in this folder: {folder}",
+    "Images, diagrams and Markdown files appear when they are created or changed in this folder: "
+    "{folder}",
     "The agent, or you, can add notes and files with `zoshyt post`.",
 )
 
@@ -52,8 +53,8 @@ class FeedView(Pane):
         self._problem = ""  # with the feed
         self._shown_problems: list[str] = []
         self._near: set[str] = set()  # the cards that have their pictures
-        # The row where an opened document is, and what is there.
-        self._spot: tuple[int, Spot | None] | None = None
+        # Whether pictures made a feed grow that had fitted, and the reader did not move since.
+        self._has_grown = False
         self._publisher: Publisher | None = None
         self._pictures = Pictures()
         self._cards = Cards(self._root, self._pictures)
@@ -77,7 +78,9 @@ class FeedView(Pane):
 
     def poll(self) -> None:
         """Take in a changed feed, and texts and pictures that are ready."""
-        if self._reload() or self._cards.poll():
+        if self._reload():
+            self._update(is_new=True)
+        elif self._cards.poll():
             self._update()
         if (problems := self._problems()) != self._shown_problems:
             self._shown_problems = problems
@@ -88,7 +91,10 @@ class FeedView(Pane):
         self._load_near()
 
     def press(self, key: str) -> None:
+        before = self.scroll
         super().press(key)
+        if self.scroll != before:
+            self._has_grown = False
         self._load_near()
 
     def click(self, row: int, column: int) -> None:
@@ -116,22 +122,49 @@ class FeedView(Pane):
         """Whether to follow new cards: not if the reader scrolled up or selected an older one."""
         return super()._at_bottom() and self._selected >= len(self._ids) - 1
 
-    def _update(self) -> None:
-        """Show the feed as it is now, at the same place or at its end."""
+    def _update(self, *, is_new: bool = False) -> None:
+        """Show the feed as it is now, at the same place or at its end.
+
+        A feed that `is_new` is also followed after pictures made it grow; see `_show_last`.
+        """
         ids = [card.id for card in self._feed]
-        follow = self._at_bottom()
+        follow = self._at_bottom() or (is_new and self._is_growing())
         self._near = self._in_reach()
         if follow:
             self._near.update(ids[-_FIRST_CARDS:])
-        self._take(ids, follow=follow, moved=_moved(self._ids, ids))
+        only_drawn = self._cards.only_drawn and follow and not self._stays_at_end()
+        if not is_new and (self._is_growing() or only_drawn):
+            self._show_last()
+        else:
+            self._has_grown = False
+            self._take(ids, follow=follow, moved=_moved(self._ids, ids))
         self._load_near()
+
+    def _is_growing(self) -> bool:
+        """Whether the reader is still where `_show_last` went, at the last card."""
+        is_last = self._selected == len(self._ids) - 1
+        return self._has_grown and is_last and not self._went_to_end
+
+    def _show_last(self) -> None:
+        """Lay out a feed that fitted until its pictures came, and scroll down to its last card.
+
+        Not past the start of that card: the reader may be there, and has not asked for the end.
+        """
+        self._take(self._ids, follow=False)
+        self._has_grown = True
+        if self._ids and not self.opened:
+            self.scroll = max(self.scroll, min(self._max_scroll(), self._page.starts[-1]))
 
     def _load_near(self) -> None:
         """Get the pictures of the cards that came near the view, and let go of others."""
         near = self._in_reach()
         if near != self._near:
             self._near = near
-            self._take(self._ids, follow=self._at_bottom())
+            follow = self._stays_at_end()
+            if self._is_growing() or (self._at_bottom() and not follow):
+                self._show_last()
+            else:
+                self._take(self._ids, follow=follow)
 
     def _take(self, ids: list[str], *, follow: bool, moved: Collection[str] = ()) -> None:
         chosen = self.selected
@@ -143,7 +176,13 @@ class FeedView(Pane):
     def _lay_out(self) -> Page:
         self._note_top()
         page = self._cards.page(  # also without cards, to let go of the last ones
-            self._feed, self._columns, self._pane_rows, self.cell, self.text_colour, self._near
+            self._feed,
+            self._columns,
+            self._pane_rows,
+            self.cell,
+            self.text_colour,
+            self._near,
+            background=self.background,
         )
         return page if self._feed else self._empty_page()
 
@@ -165,7 +204,6 @@ class FeedView(Pane):
     # Opened cards
 
     def _open(self, output: Output) -> None:
-        self._spot = None
         super()._open(output)
         card = next((card for card in self._feed if card.id == output.cell_id), None)
         if self._sheet and card and card.run and has_failed(card.run):
@@ -184,22 +222,19 @@ class FeedView(Pane):
     def _full(self, output: Output) -> Full:
         return self._cards.full(output)
 
+    def _opened_spot(self, row: int) -> Spot | None:
+        return self._cards.spot(row)
+
+    def _opened_row(self, spot: Spot) -> int:
+        return self._cards.row_of(spot)
+
     def _may_return(self, sheet: Sheet) -> bool:
         """Keep a document open while its file is missing: it may be about to be replaced."""
         return True
 
     def _find_opened(self, sheet: Sheet) -> Sheet | None:
-        if self._spot is None or self._spot[0] != sheet.row:
-            last = max(0, len(sheet.full.body) - 1)
-            self._spot = sheet.row, self._cards.spot(min(max(0, sheet.row), last))
-        spot = self._spot[1]
-        found = super()._find_opened(sheet)
-        if found is None or found.old:
-            return found
-        full = self._cards.full(found.output)  # it may have other pictures or another width
-        row = self._cards.row_of(spot) if spot else found.row
-        self._spot = row, spot  # used again until the reader moves, or every resize adds an error
-        return self._at_rest(found._replace(full=full, row=row))
+        found = self._find_text(sheet)
+        return found if found is None or found.old else self._at_rest(found)
 
     def _find_zoomed(self, zoom: Zoom) -> Zoom | None:
         """Keep the last picture until the new version of it is drawn."""

@@ -35,7 +35,7 @@ from zoshyt.text import plain
 from zoshyt.viewer.kitty import Images, detect_background, detect_cell_size, detect_text_colour
 from zoshyt.viewer.layout import CellSize
 from zoshyt.viewer.pane import Pane, Sheet
-from zoshyt.viewer.render import Page, Renderer, join_streams
+from zoshyt.viewer.render import Document, Full, Output, Page, Renderer, join_streams
 from zoshyt.viewer.texts import Formulas, Spot
 
 _POLL_SECONDS = 0.25
@@ -244,7 +244,7 @@ class View(Pane):
     _ITEM = "cell"
     _HINTS = "z open  c code  j/k cell  q quit  r run  ⏎ fold  i interrupt  ↑↓ scroll  g/G ends"
     _NOTHING = "no plot or shortened output in view"
-    needs_text_colour = True  # for formulas, which can also arrive later
+    needs_text_colour = True  # for formulas and diagrams, which can arrive later
 
     def __init__(self, path: Path, *, ai: bool = True) -> None:
         super().__init__(path.name)
@@ -265,7 +265,7 @@ class View(Pane):
         self._stamp: tuple[int, int, int] | None = None
         self._nb: NotebookNode | None = None
         self._formulas = Formulas(Pictures())  # which starts no helper until one is drawn
-        self._near: set[str] = set()  # the cells whose formulas are drawn
+        self._near: set[str] = set()  # the cells whose pictures are drawn
         self._renderer = Renderer(self._formulas)
 
     def close(self) -> None:
@@ -402,20 +402,12 @@ class View(Pane):
             folded,
             shade=self.shade,
             text_colour=self.text_colour,
+            background=self.background,
             near=self._near,
         )
 
-    def _stays_at_end(self) -> bool:
-        """Whether to stay at the end when the same cells get other heights.
-
-        A notebook that fits is at its bottom too, but must not jump there when it grows, unless
-        the user went there.
-        """
-        at_end = self._at_bottom() and self._selected == len(self._ids) - 1
-        return at_end and (self._max_scroll() > 0 or self._went_to_end)
-
     def _refresh(self) -> None:
-        """Lay out the same cells with other formulas, keeping the place and the selection."""
+        """Lay out the same cells with other pictures, keeping the place and the selection."""
         if self._nb is None:
             return
         chosen = self._selected
@@ -424,9 +416,9 @@ class View(Pane):
         self.changed = True
 
     def _load_near(self) -> None:
-        """Get the formulas that came near the view, and let go of others."""
-        with_formulas = self._formulas.cells
-        near = self._in_reach() & with_formulas if with_formulas else set()
+        """Get the pictures that came near the view, and let go of others."""
+        with_pictures = self._formulas.cells
+        near = self._in_reach() & with_pictures if with_pictures else set()
         if near != self._near:
             self._near = near
             self._refresh()
@@ -529,6 +521,22 @@ class View(Pane):
         return f"running {self._name(self._runs[0])}{waiting}"
 
     # Opened outputs
+
+    def _full(self, output: Output) -> Full:
+        if isinstance(output.content, Document):
+            return self._formulas.full(output.cell_id, self._columns)
+        return super()._full(output)
+
+    def _opened_spot(self, row: int) -> Spot | None:
+        return self._formulas.spot(row)
+
+    def _opened_row(self, spot: Spot) -> int:
+        return self._formulas.row_of(spot)
+
+    def _find_opened(self, sheet: Sheet) -> Sheet | None:
+        if isinstance(sheet.output.content, Document):
+            return self._find_text(sheet)
+        return super()._find_opened(sheet)
 
     def _source(self, item_id: str) -> str:
         return self._nb.cells[self._ids.index(item_id)].source
@@ -757,6 +765,7 @@ def _loop(
         colour, more = detect_text_colour(in_fd, out_fd)
         typed += more
         view.text_colour = _text_colour(colour, background)
+        view.background = _background(background, view.text_colour)
     _fit_terminal(view, out_fd, cell)
     next_poll = 0.0
     while True:
@@ -813,6 +822,18 @@ def _text_colour(
     if colour is None:
         is_light = background is not None and sum(background) >= 3 * 128
         return "#222222" if is_light else "#dddddd"
+    return _hex(colour)
+
+
+def _background(background: tuple[int, int, int] | None, text_colour: str) -> str:
+    """The terminal's background, or one on which its text can be read."""
+    if background is None:
+        is_light = sum(bytes.fromhex(text_colour[1:])) >= 3 * 128
+        return "#000000" if is_light else "#ffffff"
+    return _hex(background)
+
+
+def _hex(colour: tuple[int, int, int]) -> str:
     return "#" + "".join(f"{part:02x}" for part in colour)
 
 

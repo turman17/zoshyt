@@ -23,8 +23,8 @@ brew install turman17/tap/zoshyt
 zoshyt watch                   # in your project, in a pane beside your agent
 ```
 
-No Homebrew? With [uv](https://docs.astral.sh/uv/), `uvx zoshyt watch` tries it without installing
-anything. Or see [Install](#install).
+No Homebrew? With [uv](https://docs.astral.sh/uv/), `uvx zoshyt watch` shows the pane without
+installing anything. For your agent to use it, [install it](#install).
 
 <p align="center">
   <a href="https://github.com/turman17/zoshyt/blob/main/docs/assets/demo.mp4"><img src="https://raw.githubusercontent.com/turman17/zoshyt/main/docs/assets/demo.gif" alt="A short tour: a prompt to Claude Code, a note with a diagram and a formula, a test card that turns from red to green, a notebook with a table and plots, a plot opened with z, and code replaced by plain words with c" width="100%"></a>
@@ -46,8 +46,8 @@ Press `z` to open a plot, diagram, table or long text over the whole pane.
 
 ## Needs
 
-- macOS or Linux. On Linux the tests ran on Debian 12, but nobody has looked at the pictures in a
-  terminal there yet: reports are welcome.
+- macOS or Linux. On Linux it was checked on Debian, with the pictures in kitty: reports about other
+  systems and terminals are welcome.
 - A terminal with the Kitty graphics protocol to see plots. Elsewhere a plot is a one-line
   placeholder.
 - Python with `ipykernel` in your project. Cells run in the nearest `.venv` at or above the
@@ -127,8 +127,8 @@ claude plugin marketplace add turman17/zoshyt
 claude plugin install zoshyt@zoshyt
 ```
 
-Type `/zoshyt:watch` the first time in a project. After that, Claude knows about the pane whenever a
-session starts there. For a notebook, type `/zoshyt:notebook`. The plugin is
+Type `/zoshyt:watch` the first time in a project. Claude posts a first note, and from that card on it
+knows about the pane whenever a session starts there. For a notebook, type `/zoshyt:notebook`. The plugin is
 [text and one small script](https://github.com/turman17/zoshyt/tree/main/claude-plugin).
 
 ### Other agents
@@ -174,9 +174,9 @@ I watch this project in a zoshyt pane. New images, Markdown files and Mermaid fi
 - Where a picture explains better than words, such as a flow, a design or a plan, put a `mermaid`
   code block in the note.
 - Show an image, a diagram or a Markdown file that git ignores: `zoshyt post build/plot.png`.
-- Put `zoshyt test` in front of every command that runs tests, a linter or a build, such as
-  `zoshyt test pytest -q`. Its output and exit code stay the same, and I see the result. With `&&`
-  or a pipe: `zoshyt test bash -c '…'`.
+- Put `zoshyt test` in front of commands that run tests, a linter or a build, such as
+  `zoshyt test pytest -q`. It passes on the output and the exit code, and I see the result. With
+  `&&`, a pipe or a variable in front (`CI=1 …`): `zoshyt test bash -c '…'`.
 - When I say "this image", "this card", "this note" or "this failure", run
   `zoshyt show --selected .` first: it prints the text of the note, the path of the file to open, or
   the result of the run with its failures and the path of the whole output.

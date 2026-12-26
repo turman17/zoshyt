@@ -24,8 +24,8 @@ def start_session(folder: Path, *, installed: bool = True) -> str:
             "PATH": f"{programs}:/usr/bin:/bin",
             "HOME": str(folder.parent),
             "CLAUDE_PLUGIN_ROOT": str(PLUGIN),
-            "CLAUDE_PROJECT_DIR": str(folder),
         },
+        cwd=folder,
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
@@ -76,6 +76,22 @@ def test_other_projects_stay_silent(project: Path) -> None:
 def test_a_feed_above_the_git_root_does_not_count(project: Path) -> None:
     (project.parent / ".zoshyt").mkdir()
     assert start_session(project) == ""
+
+
+def test_a_link_into_the_project_finds_its_feed(project: Path) -> None:
+    (project / ".zoshyt").mkdir()
+    (project / "src").mkdir()
+    link = project.parent / "link"
+    link.symlink_to(project / "src")
+    assert "zoshyt test" in start_session(link)
+
+
+def test_a_feed_in_the_home_folder_counts_only_there(tmp_path: Path) -> None:
+    home = tmp_path / "home"  # `start_session` takes the parent of the folder as home
+    folder = home / "notes"
+    folder.mkdir(parents=True)
+    (home / ".zoshyt").mkdir()
+    assert start_session(folder) == ""
 
 
 def test_without_the_program_the_hook_is_silent(project: Path) -> None:

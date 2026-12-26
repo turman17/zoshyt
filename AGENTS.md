@@ -40,7 +40,9 @@ Zoshyt (зошит, "notebook") is a terminal notebook pane that sits beside a c
   ignore SIGINT, which fails the Ctrl+C tests)
 - Release files and the Homebrew formula: `scripts/release.sh` (publishes nothing). The formula goes to
   `Formula/` in `turman17/homebrew-tap`; its template is `scripts/zoshyt.rb.in`
-- PyPI: `.github/workflows/publish.yml` runs when a GitHub release is published
+- A release: raise the version in `pyproject.toml`, `herdr-plugin.toml` and
+  `claude-plugin/.claude-plugin/plugin.json`; run `scripts/release.sh`; publish a GitHub release `vX.Y.Z`
+  with the files of `dist/`; put `dist/zoshyt.rb` in the tap. `.github/workflows/publish.yml` does PyPI
 
 ## Language and tools
 - Python 3.12+, type hints on all functions. Code, docs, commits and CLI text are in English.

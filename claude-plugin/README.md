@@ -17,11 +17,11 @@ Claude to use it, so you do not have to paste instructions into every project.
 ## Use
 
 Open a pane beside Claude with `zoshyt watch`, and type `/zoshyt:watch` the first time in a project.
-After that, Claude knows about the pane at the start of every session in this project. For a
-notebook, open it with `zoshyt open notes.ipynb` and type `/zoshyt:notebook`.
+Claude then posts a first note, and from that card on it knows about the pane at the start of every
+session in this project. To stop that, delete the folder `.zoshyt`. For a notebook, open it with `zoshyt open notes.ipynb` and type `/zoshyt:notebook`.
 
 ## What it contains
 
 - Two skills, `watch` and `notebook`: text that explains the commands of Zoshyt to Claude.
 - One hook that runs when a session starts. It looks for the folder `.zoshyt` in your project, and
-  prints a few lines for Claude if there is one. It writes nothing and uses no network.
+  prints a few lines for Claude if there is one, whether or not a pane is open. It writes nothing and uses no network.

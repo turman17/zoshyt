@@ -27,8 +27,9 @@ directly.
   plots.
 - Variables persist between cells. `zoshyt run notes.ipynb --all` starts afresh.
 
-Cells run in the nearest `.venv`, which needs `ipykernel`. If it is missing, ask before you add it,
-for example with `uv add --dev ipykernel`.
+Cells run in the nearest `.venv` at or above the notebook, which needs `ipykernel`; without a
+`.venv`, on the Jupyter kernel named in the notebook. Only if a run fails because `ipykernel` is
+missing, offer to add it, for example with `uv add --dev ipykernel`.
 
 You cannot open the pane yourself: it needs a terminal of its own. If the user has none open, tell
 them to run `zoshyt open notes.ipynb` in a pane beside you. If `zoshyt` is not installed, point them

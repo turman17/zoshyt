@@ -311,7 +311,14 @@ def is_idle(message: dict) -> bool:
 
 
 def test_waiting_run_uses_the_code_as_it_is_when_its_turn_comes(shared: Path) -> None:
-    first = in_thread(shared, add(shared, "import time; time.sleep(0.8)"))
+    marker = shared.with_name("first.started")
+    first = in_thread(
+        shared,
+        add(
+            shared, f"import pathlib, time\npathlib.Path({str(marker)!r}).touch(); time.sleep(0.8)"
+        ),
+    )
+    wait_for(marker.exists)  # else the second run may be the first to get the kernel
     number, cell_id = store.add_cell(shared, "print('old')")
     second = in_thread(shared, cell_id)
     time.sleep(0.3)

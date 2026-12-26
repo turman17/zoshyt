@@ -9,7 +9,9 @@ import sys
 import time
 from collections import Counter
 from collections.abc import Iterator
+from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 from xml.etree import ElementTree
 
 import pytest
@@ -478,3 +480,21 @@ def test_a_reason_is_short_and_safe_to_print() -> None:
         to_svg("gantt\n dateFormat YYYY-MM-DD\n a: x, \x1b[31m" + "y" * 500 + ", z", *DARK)
     assert str(caught.value).isprintable()
     assert len(str(caught.value)) <= diagram._MAX_REASON
+
+
+def test_no_diagram_without_its_words(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A small Linux system can have no fonts. Boxes without words would look like a mistake."""
+    draw = partial(resvg_py.svg_to_bytes, skip_system_fonts=True)
+    monkeypatch.setattr(diagram, "resvg_py", SimpleNamespace(svg_to_bytes=draw))
+    diagram._has_fonts.cache_clear()
+    try:
+        with pytest.raises(DiagramError) as caught:
+            to_svg("flowchart LR\n a --> b", *DARK)
+    finally:
+        diagram._has_fonts.cache_clear()
+    assert str(caught.value) == "no usable font is installed, for example DejaVu Sans"
+
+
+@pytest.mark.parametrize("font", ["DejaVu Sans", "Liberation Sans", "Noto Sans", "Cantarell"])
+def test_the_usual_fonts_of_linux_are_tried(font: str) -> None:
+    assert font in diagram._FONTS.split(", ")

@@ -43,7 +43,8 @@ Press `z` to open a plot, diagram, table or long text over the whole pane.
 
 ## Needs
 
-- macOS or Linux. So far it has only been tested on macOS.
+- macOS or Linux. On Linux the tests ran on Debian 12, but nobody has looked at the pictures in a
+  terminal there yet: reports are welcome.
 - A terminal with the Kitty graphics protocol to see plots. Elsewhere a plot is a one-line
   placeholder.
 - Python with `ipykernel` in your project. Cells run in the nearest `.venv` at or above the
@@ -250,8 +251,9 @@ diagram sets itself are kept.
   state, ER, Gantt and mind map. Others may work.
 - `z` opens the text with its diagram over the whole pane. A small diagram fills it, and a long one
   scrolls.
-- A broken diagram stays as code, with a line that says why. So does one that is too large, or any
-  in a terminal without images, but without that line.
+- A broken diagram stays as code, with a line that says why. So does one that is too large, and any
+  on a Linux system without a common font such as DejaVu Sans, Liberation Sans or Noto Sans. In a terminal without
+  images all diagrams stay as code, without that line.
 
 #### Test results
 

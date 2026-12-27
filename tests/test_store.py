@@ -381,3 +381,68 @@ def test_about_has_no_codes_and_keeps_its_lines(path: Path) -> None:
     assert text is not None
     assert text.split() == ["Sets", "x.", "Then", "y.", "End."]
     assert "\u202e" not in text and "\x1b" not in text
+
+
+def test_replace_source_follows_a_moved_cell_and_clears_its_output(path: Path) -> None:
+    store.add_cell(path, "other")
+    _, cell_id = store.add_cell(path, "old", about="Old.")
+    store.set_outputs(path, cell_id, [new_output("stream", text="1\n")], 3, source="old")
+    nb = store.load(path)
+    nb.cells.insert(0, nb.cells.pop())
+    nbformat.write(nb, path)
+
+    assert store.replace_source(path, cell_id, "new", expected="old")
+    first, second = store.load(path).cells
+    assert (first.id, first.source, first.outputs) == (cell_id, "new", [])
+    assert first.execution_count is None
+    assert store.about(first) is None  # it was about the old code
+    assert second.source == "other"
+
+
+def test_replace_source_works_on_markdown(path: Path) -> None:
+    _, cell_id = store.add_cell(path, "# Old", markdown=True)
+    assert store.replace_source(path, cell_id, "# New", expected="# Old")
+    assert store.load(path).cells[0].source == "# New"
+
+
+@pytest.mark.parametrize("gone", [False, True])
+def test_replace_source_leaves_a_cell_that_changed_or_is_gone(path: Path, gone: bool) -> None:
+    _, cell_id = store.add_cell(path, "old")
+    store.add_cell(path, "other")
+    if gone:
+        nb = store.load(path)
+        del nb.cells[0]
+        nbformat.write(nb, path)
+    else:
+        store.edit_cell(path, 1, "by the agent")
+    before = path.read_bytes()
+    assert not store.replace_source(path, cell_id, "mine", expected="old")
+    assert path.read_bytes() == before
+
+
+def test_replace_source_keeps_the_output_of_the_same_change_by_another(path: Path) -> None:
+    _, cell_id = store.add_cell(path, "old")
+    store.edit_cell(path, 1, "new")
+    store.set_outputs(path, cell_id, [new_output("stream", text="1\n")], 1, source="new")
+    before = path.read_bytes()
+    assert store.replace_source(path, cell_id, "new", expected="old")
+    assert path.read_bytes() == before
+
+
+def test_replace_source_keeps_a_change_by_another_program(
+    path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, cell_id = store.add_cell(path, "old")
+    edit_before_replacing(path, monkeypatch, 1)
+    assert store.replace_source(path, cell_id, "new", expected="old")
+    assert [c.source for c in store.load(path).cells] == ["new", "new 0"]
+
+
+def test_replace_source_gives_up_on_a_file_that_keeps_changing(
+    path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, cell_id = store.add_cell(path, "old")
+    added = edit_before_replacing(path, monkeypatch, 100)
+    with pytest.raises(store.NotebookError, match="keeps changing"):
+        store.replace_source(path, cell_id, "new", expected="old")
+    assert [c.source for c in store.load(path).cells] == ["old", *added]

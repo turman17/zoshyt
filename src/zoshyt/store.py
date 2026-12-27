@@ -21,7 +21,7 @@ from nbformat.v4 import new_code_cell, new_markdown_cell, new_notebook
 
 from zoshyt.text import plain
 
-# How often explanations are tried to be saved while another program changes the file.
+# How often a change is tried to be saved while another program changes the file.
 _TRIES = 5
 _DIRECTIONS = re.compile(r"[\u202a-\u202e\u2066-\u2069]")  # they reorder the text around them
 
@@ -105,14 +105,33 @@ def edit_cell(path: str | Path, number: int, source: str, *, about: str | None =
     with _locked(path):
         nb = load(path)
         cell = cell_at(path, nb, number)
-        cell.source = source
-        if cell.cell_type == "code":
-            cell.outputs = []
-            cell.execution_count = None
+        _set_source(cell, source)
         if about is not None:
             _set_about(cell, about)
         _write(path, nb)
         return cell.id
+
+
+def replace_source(path: str | Path, cell_id: str, source: str, *, expected: str) -> bool:
+    """Replace the source of the cell with this id, wherever it is now, and clear its old output.
+
+    Returns False and writes nothing if the cell is gone or no longer has the `expected` source.
+    The caller had that for a while, so like `set_abouts` this never undoes a write by a program
+    that does not use our lock.
+    """
+    with _locked(path):
+        for _ in range(_TRIES):
+            stamp = _stamp(path)
+            nb = load(path)
+            cell = next((c for c in nb.cells if c.id == cell_id), None)
+            if cell is None or cell.source not in (expected, source):
+                return False
+            if cell.source == source:
+                return True  # somebody made the same change, and may have run it
+            _set_source(cell, source)
+            if _write(path, nb, stamp):
+                return True
+    raise NotebookError(f"{path}: keeps changing; the cell is not saved")
 
 
 def set_abouts(path: str | Path, abouts: Mapping[str, tuple[str, str]]) -> set[str]:
@@ -158,6 +177,13 @@ def set_outputs(
         cell.outputs = list(outputs)
         cell.execution_count = execution_count
         _write(path, nb)
+
+
+def _set_source(cell: NotebookNode, source: str) -> None:
+    cell.source = source
+    if cell.cell_type == "code":
+        cell.outputs = []
+        cell.execution_count = None
 
 
 def _set_about(cell: NotebookNode, text: str) -> None:

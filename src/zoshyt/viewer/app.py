@@ -27,6 +27,8 @@ from types import FrameType
 from typing import NamedTuple
 
 from nbformat import NotebookNode
+from rich.segment import Segment
+from rich.style import Style
 
 from zoshyt import explain, store, updates
 from zoshyt.pictures import Pictures
@@ -35,7 +37,7 @@ from zoshyt.text import plain
 from zoshyt.viewer.kitty import Images, detect_background, detect_cell_size, detect_text_colour
 from zoshyt.viewer.layout import CellSize
 from zoshyt.viewer.pane import Pane, Sheet
-from zoshyt.viewer.render import Document, Full, Output, Page, Renderer, join_streams
+from zoshyt.viewer.render import Document, Full, Output, Page, Renderer, Row, join_streams, to_ansi
 from zoshyt.viewer.texts import Formulas, Found, Key, Spot, ask
 
 _POLL_SECONDS = 0.25
@@ -55,7 +57,15 @@ _QUIT_SECONDS = 1.0
 # Then mouse buttons and wheel (1000), with coordinates as decimal numbers (1006).
 _ENTER = b"\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?1000h\x1b[?1006h"
 _LEAVE = b"\x1b[?1006l\x1b[?1000l\x1b[?2026l\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l"
+# Beside the running cell; each part is shown for `_TICK_SECONDS`.
+SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+_TICK_SECONDS = 0.1
 _QUIT_SIGNALS = {signal.SIGINT, signal.SIGTERM, signal.SIGHUP}
+
+
+_WAITING, _RUNNING = Style(color="yellow"), Style(color="yellow", bold=True)
+_DONE = "✓", Style(color="green", bold=True)
+_FAILED = "✗", Style(color="red", bold=True)
 
 
 class Click(NamedTuple):
@@ -70,6 +80,7 @@ class Report(NamedTuple):
 
     cell_id: str | None
     text: str
+    mark: tuple[str, Style] | None = None  # to show beside the cell
 
 
 class Job:
@@ -154,7 +165,7 @@ class Runner:
             with self._lock:
                 if job in self._jobs:
                     self._jobs.remove(job)
-                    self._reports.put(Report(job.cell_id, ended))
+                    self._reports.put(Report(job.cell_id, *ended))
 
     def _stop(self, job: Job, started: bool) -> bool:
         """Note how far a run is, and return whether to stop it; see `kernel.execute`."""
@@ -164,26 +175,27 @@ class Runner:
             job.sent, job.started = True, started
             return job.stopped
 
-    def _execute(self, job: Job) -> str:
-        """Run a cell and return how it ended, to be read after its number."""
+    def _execute(self, job: Job) -> tuple[str, tuple[str, Style] | None]:
+        """Run a cell and return how it ended, to be read after its number, and its mark."""
         cell_id = job.cell_id
         try:
             from zoshyt import kernel  # here, because it takes long to load
 
             result = kernel.execute(self._path, cell_id, partial(self._stop, job))
         except Exception as e:  # a traceback would end up in the middle of the pane
-            return f": {_reason(e, self._path).replace(f'cell {cell_id}', 'the cell')}"
+            return f": {_reason(e, self._path).replace(f'cell {cell_id}', 'the cell')}", _FAILED
         match result.outcome:
             case kernel.Outcome.OK:
-                return " done"
+                return " done", _DONE
             case kernel.Outcome.FAILED:
                 errors = [o for o in result.outputs if o.output_type == "error"]
                 if not errors:
-                    return " failed"
+                    return " failed", _FAILED
                 value = _first_line(errors[-1].evalue)
-                return f" failed: {_first_line(errors[-1].ename)}" + (f": {value}" if value else "")
+                name = _first_line(errors[-1].ename)
+                return f" failed: {name}" + (f": {value}" if value else ""), _FAILED
             case _:
-                return " was interrupted"
+                return " was interrupted", None
 
     def _interrupt(self) -> None:
         try:
@@ -255,6 +267,7 @@ class View(Pane):
         self._ended: Report | None = None  # the last run; the next key clears it
         self._runner = Runner(path)
         self._publisher: Publisher | None = None
+        self._step = 0  # of the mark beside the running cell
         self._runs: list[str] = []  # cells to run, by id; the first one is running
         self._ai = ai
         # Code without an explanation, as (cell id, code), and since when it is like that.
@@ -525,6 +538,48 @@ class View(Pane):
         waiting = f", {len(self._runs) - 1} waiting" if len(self._runs) > 1 else ""
         return f"running {self._name(self._runs[0])}{waiting}"
 
+    def tick(self, now: float) -> tuple[int, str] | None:
+        """The number of the running cell, with its mark one step further."""
+        self._step = round(now / _TICK_SECONDS) % len(SPINNER)
+        if self.opened or not self._runs or not self._number_width():
+            return None
+        row = self._first_row(self._runs[0])
+        if row is None:
+            return None
+        return row, to_ansi(self._mark(self._page.rows[self.scroll :][: self._pane_rows])[row][:2])
+
+    def _first_row(self, cell_id: str) -> int | None:
+        """The row of the pane where a cell starts, if that is in view."""
+        if cell_id not in self._ids:
+            return None
+        row = self._page.starts[self._ids.index(cell_id)] - self.scroll
+        return row if 0 <= row < self._pane_rows else None
+
+    def _mark(self, rows: list[Row]) -> list[Row]:
+        """Also show in the number column which cell runs, which wait, and how the last ended."""
+        rows = super()._mark(rows)
+        if not self._number_width():
+            return rows
+        marks = {cell_id: ("*", _WAITING) for cell_id in self._runs}
+        if self._runs:
+            marks[self._runs[0]] = SPINNER[self._step], _RUNNING
+        if self._ended and self._ended.cell_id not in marks and self._ended.mark:
+            marks[self._ended.cell_id] = self._ended.mark
+        for cell_id, (mark, style) in marks.items():
+            row = self._first_row(cell_id)
+            if row is None or row >= len(rows):
+                continue
+            label, *rest = rows[row]
+            text = label.text
+            # Beside the number, or in its place if it is too long for that.
+            at = 0 if text.startswith(" ") else len(text) - 2
+            rows[row] = [
+                Segment(" " * at + mark, style),
+                Segment(text[at + 1 :], label.style),
+                *rest,
+            ]
+        return rows
+
     # Opened outputs
 
     def _full(self, output: Output) -> Full:
@@ -792,7 +847,12 @@ def _loop(
             view.changed = False
             view.publish()
             _write(out_fd, draw(view, images))
+        moving = view.tick(time.monotonic())
+        if moving:
+            _write(out_fd, f"\x1b[{moving[0] + 1};1H\x1b[0m{moving[1]}".encode())
         wait = _ESCAPE_SECONDS if keys.pending else max(0.0, next_poll - time.monotonic())
+        if moving:
+            wait = min(wait, _TICK_SECONDS)
         ready = select.select([in_fd, wake_fd], [], [], 0 if typed else wait)[0]
         events: list[str | Click] = []
         if wake_fd in ready:

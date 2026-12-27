@@ -1397,6 +1397,68 @@ def test_r_runs_the_selected_cell_without_blocking(ten: Path, fake: FakeKernel) 
     assert "done" not in _text(view)[-1]
 
 
+def _first_rows(view: View) -> dict[int, str]:
+    """The number column beside the first row of the cells in view, without the number."""
+    labels = [line[:4] for line in _text(view)[:-1]]
+    return {
+        int(digits): label.replace(digits, "").strip(" ▌")
+        for label in labels
+        if (digits := "".join(filter(str.isdigit, label)))
+    }
+
+
+def test_a_mark_turns_beside_the_running_cell(path: Path, fake: FakeKernel) -> None:
+    _save(path, *(_code(f"c{i}", 1) for i in range(3)))
+    view = _open(path)
+    assert view.tick(0.0) is None
+    _press(view, "r", "j", "r")
+    marks = {view.tick(i / 10) for i in range(10)}
+    assert len(marks) == 10
+    assert {row for row, _ in marks} == {0}
+    shown = _first_rows(view)
+    assert shown[1] in app.SPINNER
+    assert (shown[2], shown[3]) == ("*", "")  # as a cell that waits has in Jupyter
+    fake.finish(kernel.Outcome.OK)
+    _status_with(view, "cell 1 done")
+    shown = _first_rows(view)
+    assert shown[1] == "✓"
+    assert shown[2] in app.SPINNER
+    fake.finish(kernel.Outcome.FAILED, _error("ValueError", "no"))
+    _status_with(view, "cell 2 failed")
+    assert _first_rows(view) == {1: "", 2: "✗", 3: ""}
+    assert view.tick(0.0) is None
+    _press(view, "j")
+    assert set(_first_rows(view).values()) == {""}
+
+
+def test_the_mark_is_drawn_only_where_the_running_cell_is(ten: Path, fake: FakeKernel) -> None:
+    view = _open(ten)
+    _press(view, "r", "G")
+    assert view.tick(0.0) is None  # out of view
+    _press(view, "g")
+    row, text = view.tick(0.0)
+    assert row == 0
+    assert text in view.lines()[0]
+    view.resize(12, 11, CELL)  # too narrow for the number column
+    assert view.tick(0.0) is None
+
+
+def test_the_mark_takes_the_place_of_a_long_number(path: Path, fake: FakeKernel) -> None:
+    _save(path, *(_code(f"c{i}", 1) for i in range(100)))
+    view = _open(path, lines=500)
+    _press(view, "G", "r")
+    line = next(line for line in _text(view) if "c99_0" in line)
+    assert line[0:2].strip() == "" and line[2] in app.SPINNER
+
+
+def test_no_mark_is_drawn_over_an_opened_output(path: Path, fake: FakeKernel) -> None:
+    _save(path, _plot("p", _png()))
+    view = _open(path)
+    _press(view, "r", "z")
+    assert view.opened
+    assert view.tick(0.0) is None
+
+
 def test_the_running_cell_is_named_by_its_current_number(ten: Path, fake: FakeKernel) -> None:
     view = _open(ten, columns=100)
     _press(view, "r")

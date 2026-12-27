@@ -214,6 +214,13 @@ class Pane:
         """Show news about zoshyt itself until the next key."""
         self._notice, self.changed = text, True
 
+    def tick(self, now: float) -> tuple[int, str] | None:
+        """The start of the one line that moves by itself, as its number and text, if any.
+
+        `now` is in seconds. The loop draws only this between two frames.
+        """
+        return None
+
     # For subclasses
 
     def poll(self) -> None:

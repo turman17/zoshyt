@@ -195,7 +195,7 @@ A notebook is a standard `.ipynb` file, and all commands share one live Python k
 | `j` / `k` | next / previous cell |
 | `↑` `↓` `PgUp` `PgDn` | scroll |
 | `g` / `G` | top / bottom |
-| `r` | run the selected cell; further cells wait their turn |
+| `r` | run the selected cell; further cells wait their turn. A mark turns beside the running cell, `*` is beside those that wait, and `✓` or `✗` shows how the last one ended until the next key |
 | `i` | cancel your first `r` that has not begun; otherwise interrupt the running cell, also one that a command started |
 | `enter` | show the selected cell's explanation in place of its code, or the code again; asks the AI only while `c` hides the code |
 | `c` | show [explanations](#explanations) in place of all code; again to show the code. New cells follow, and `enter` still works on one cell |

@@ -3066,8 +3066,35 @@ def test_where_a_text_was_kept_fits_a_narrow_pane_and_stays_until_a_key(
     view.click(0, 10)
     view.resize(44, 11, CELL)
     assert where in _text(view)[-1]
+    view.resize(24, 11, CELL)  # the folder is enough to find it
+    assert "/tmp/zoshyt-abcdefgh" in _text(view)[-1]
     _press(view, "j")
     assert "your text" not in _text(view)[-1]
+
+
+@pytest.mark.parametrize("deleted", [False, True])
+def test_a_text_never_replaces_a_twin_in_a_notebook_without_ids(
+    path: Path, drafts: Path, deleted: bool
+) -> None:
+    """There an id is only a place, so after a deletion the next cell has it."""
+
+    def save(*sources: str) -> None:
+        nb = new_notebook(cells=[new_code_cell(source) for source in sources])
+        nb.nbformat_minor = 4
+        for cell in nb.cells:
+            del cell["id"]
+        nbformat.write(nb, path)
+
+    save("same", "same", "other")
+    view = _open(path)
+    _press(view, "e")
+    assert view.edit
+    view.edit.draft.file.write_text("mine\n")
+    if deleted:
+        save("same", "other")
+    view.finish_edit("")
+    assert _sources(path) == (["same", "other"] if deleted else ["mine", "same", "other"])
+    assert len(list(drafts.glob("*/cell-1.py"))) == deleted
 
 
 def test_changes_to_other_cells_meanwhile_are_kept(path: Path, drafts: Path) -> None:
@@ -3145,7 +3172,7 @@ def test_e_says_why_there_is_nothing_to_edit(
 
 # A program that does what it is told, a line at a time, and like vim has its own screen.
 _EDITOR = """
-import os, signal, sys
+import os, signal, sys, tty
 signal.signal(signal.SIGINT, lambda *_: print("GOT-INT", flush=True))
 signal.signal(signal.SIGCONT, lambda *_: print("GOT-CONT", flush=True))
 with open(sys.argv[1]) as file:
@@ -3155,6 +3182,8 @@ for line in sys.stdin:
     if word == "write":
         with open(sys.argv[1], "w") as file:
             file.write(rest + "\\n")
+    elif word == "raw":
+        tty.setraw(0)
     elif word == "exit":
         print("EXITING", flush=True)
         sys.exit(int(rest))
@@ -3219,6 +3248,21 @@ def test_ctrl_c_and_ctrl_z_reach_only_the_editor(
     assert _sources(ten)[0] == "c0_0\nc0_1\nc0_2"
     pane.send(b"\x03")
     assert pane.wait_exit() == 130  # the keys are the pane's again
+
+
+def test_an_editor_that_leaves_the_terminal_in_a_mess_does_not_break_the_keys(
+    ten: Path, start: Callable[..., Pane], edit_setup: str
+) -> None:
+    pane = start(ten, edit_setup)
+    pane.wait_for(b"cell 1/10")
+    pane.send(b"e")
+    pane.wait_for(b"EDITING")
+    pane.send(b"raw\n")
+    pane.wait_for(b"DID raw")
+    pane.send(b"exit 1\n")
+    pane.wait_for(b"the editor ended with")
+    pane.send(b"\x03")
+    assert pane.wait_exit() == 130
 
 
 def test_the_pane_is_silent_while_the_editor_is_open_and_runs_go_on(

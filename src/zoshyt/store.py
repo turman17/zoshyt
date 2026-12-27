@@ -23,6 +23,7 @@ from zoshyt.text import plain
 
 # How often a change is tried to be saved while another program changes the file.
 _TRIES = 5
+_DERIVED_ID = re.compile(r"cell-\d+x*")  # as `_fill_cell_ids` makes them
 _DIRECTIONS = re.compile(r"[\u202a-\u202e\u2066-\u2069]")  # they reorder the text around them
 
 
@@ -112,10 +113,14 @@ def edit_cell(path: str | Path, number: int, source: str, *, about: str | None =
         return cell.id
 
 
-def replace_source(path: str | Path, cell_id: str, source: str, *, expected: str) -> bool:
+def replace_source(
+    path: str | Path, cell_id: str, source: str, *, expected: str, among: Sequence[str] = ()
+) -> bool:
     """Replace the source of the cell with this id, wherever it is now, and clear its old output.
 
     Returns False and writes nothing if the cell is gone or no longer has the `expected` source.
+    `among` is the source of every cell when the caller got that one. An id that was missing in the
+    file is only a place there: if several cells had this source, nothing may have changed since.
     The caller had that for a while, so like `set_abouts` this never undoes a write by a program
     that does not use our lock.
     """
@@ -125,6 +130,9 @@ def replace_source(path: str | Path, cell_id: str, source: str, *, expected: str
             nb = load(path)
             cell = next((c for c in nb.cells if c.id == cell_id), None)
             if cell is None or cell.source not in (expected, source):
+                return False
+            is_place = _DERIVED_ID.fullmatch(cell_id) and among.count(expected) > 1
+            if is_place and [c.source for c in nb.cells] != list(among):
                 return False
             if cell.source == source:
                 return True  # somebody made the same change, and may have run it

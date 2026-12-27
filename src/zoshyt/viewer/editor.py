@@ -124,6 +124,8 @@ def _wait(pid: int, stopped: Callable[[], bool]) -> int:
     while True:
         found, status = os.waitpid(pid, os.WNOHANG | os.WUNTRACED)
         if found and not os.WIFSTOPPED(status):
+            if deadline is not None or stopped():
+                _end_rest(pid, deadline)
             return os.waitstatus_to_exitcode(status)
         if found:
             # Ctrl+Z, or it wanted to read before it had the terminal. No shell is there to
@@ -137,6 +139,22 @@ def _wait(pid: int, stopped: Callable[[], bool]) -> int:
         time.sleep(_LOOK_SECONDS)
 
 
-def _signal(group: int, number: int) -> None:
-    with suppress(ProcessLookupError, PermissionError):  # it has just ended
+def _end_rest(group: int, deadline: float | None) -> None:
+    """Wait for what the editor started: that may be the real editor, which still saves a text."""
+    if deadline is None:  # the editor ended by itself, such as when its terminal was closed
+        deadline = time.monotonic() + _END_SECONDS
+        _signal(group, signal.SIGTERM)
+    while _signal(group, 0):
+        if time.monotonic() > deadline:
+            _signal(group, signal.SIGKILL)
+            return
+        time.sleep(_LOOK_SECONDS)
+
+
+def _signal(group: int, number: int) -> bool:
+    """Send a signal, or with 0 none. Return False if everything in the group has ended."""
+    try:
         os.killpg(group, number)
+    except (ProcessLookupError, PermissionError):
+        return False
+    return True

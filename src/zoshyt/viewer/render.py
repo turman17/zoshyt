@@ -380,9 +380,12 @@ def more_row(count: int, what: str, width: int) -> list[Row]:
 def external_row(picture: External, width: int, *, first: bool = True) -> list[Row]:
     """The line that stands for a picture. `z` opens the `first` one of an item, a click any."""
     viewer = external.viewer()
-    how = f" · {'z' if first else 'a click'} opens it in {viewer}" if viewer else ""
+    key = "z" if first else "a click"
+    how = f" · {key} opens it in {viewer}" if viewer else ""
+    if width < cell_len(how) + 10:
+        how = how.replace(" opens it in ", ": ")
     name = Text(one_line(picture.name))  # a long one must not push out how to open it
-    name.truncate(max(8, width - cell_len(how) - 2), overflow="ellipsis")
+    name.truncate(max(4, width - cell_len(how) - 2), overflow="ellipsis")
     text = f"[{name.plain}{how} · to see it here, use kitty or Ghostty]"
     return cut_row(Text.styled(text, DIM), width)
 

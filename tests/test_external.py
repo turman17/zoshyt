@@ -225,6 +225,14 @@ def test_with_images_nothing_changes(
     assert opened == []
 
 
+def test_a_narrow_pane_still_shows_the_key(
+    root: Path, show: Callable[..., FeedView], opened: list[bytes]
+) -> None:
+    feed.add_note(root, f"```mermaid\n{FLOW}```")
+    text = "\n".join(_text(show(columns=26)))
+    assert "z: Preview" in text
+
+
 def test_a_long_name_does_not_hide_the_key(
     root: Path, show: Callable[..., FeedView], opened: list[bytes]
 ) -> None:

@@ -94,6 +94,7 @@ class Edit(NamedTuple):
 
     cell_id: str
     source: str
+    among: list[str]  # the texts of all cells then
     argv: list[str]
     draft: Draft
 
@@ -626,7 +627,8 @@ class View(Pane):
         except EditorError as e:
             self._message = str(e)
             return
-        self.edit = Edit(cell.id, cell.source, argv, draft)
+        sources = [c.source for c in self._nb.cells]
+        self.edit = Edit(cell.id, cell.source, sources, argv, draft)
 
     def finish_edit(self, problem: str) -> None:
         """Save what was written in the editor, or say where it is kept if that cannot be.
@@ -635,7 +637,7 @@ class View(Pane):
         """
         if self.edit is None:
             return
-        (cell_id, source, _, draft), self.edit = self.edit, None
+        (cell_id, source, among, _, draft), self.edit = self.edit, None
         self._take_reports()  # of runs that ended meanwhile, which would replace the message
         done = ""
         try:
@@ -643,7 +645,7 @@ class View(Pane):
                 text = draft.text()
                 if text == source:
                     done = "not changed"
-                elif store.replace_source(self.path, cell_id, text, expected=source):
+                elif store.replace_source(self.path, cell_id, text, expected=source, among=among):
                     done = "saved"
         except EditorError as e:
             problem = str(e)
@@ -706,7 +708,11 @@ class View(Pane):
     def _urgent(self) -> list[str]:
         """In a narrow pane, a text to rescue and how the run ended matter more than the place."""
         if self._kept:
-            return [self._kept, self._message, self._end_state()]
+            where = self._kept
+            short = re.sub(r"/cell-\d+\.\w+$", "", where.removeprefix("your text: "))
+            if len(where) >= self._columns > len(short):
+                where = short  # the folder is enough to find it
+            return [where, self._message, self._end_state()]
         return [self._end_state(), self._run_state()] if self._ended else []
 
 
@@ -978,6 +984,7 @@ def _run_editor(
 
     If the pane has to end meanwhile, so does the editor, and `_terminal` does the rest.
     """
+    ours = termios.tcgetattr(in_fd)
     _write(out_fd, images.clear() + _LEAVE)  # so every image is sent again afterwards
     termios.tcsetattr(in_fd, termios.TCSADRAIN, saved)
     try:
@@ -989,7 +996,7 @@ def _run_editor(
     with suppress(OSError):  # the terminal may be gone
         _write(out_fd, _AFTER_EDITOR)
     if not caught & _QUIT_SIGNALS:
-        tty.setcbreak(in_fd)
+        termios.tcsetattr(in_fd, termios.TCSAFLUSH, ours)  # whatever the editor left behind
         _write(out_fd, _ENTER)
     return problem
 

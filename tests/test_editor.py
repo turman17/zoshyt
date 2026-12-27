@@ -185,3 +185,30 @@ def test_the_editor_ends_with_the_pane(
     ended = editor.run(_python(code), file, no_terminal, file.exists)
     assert ended == -(signal.SIGKILL if stubborn else signal.SIGTERM)
     assert time.monotonic() - began < 20
+
+
+@pytest.mark.parametrize("stubborn", [False, True])
+def test_what_the_editor_started_gets_time_to_save_too(
+    tmp_path: Path, no_terminal: int, monkeypatch: pytest.MonkeyPatch, stubborn: bool
+) -> None:
+    """Some editors are a small program that starts the real one, and ends at once."""
+    monkeypatch.setattr(editor, "_END_SECONDS", 1.0)
+    file, saved, late = (tmp_path / name for name in ("text", "saved", "late"))
+    child = (
+        "import pathlib, signal, sys, time\n"
+        "def end(*_):\n"
+        "    time.sleep(0.2)\n"
+        f"    pathlib.Path({str(saved)!r}).touch()\n"
+        f"    time.sleep({30 if stubborn else 0})\n"
+        f"    pathlib.Path({str(late)!r}).touch()\n"
+        "    sys.exit()\n"
+        "signal.signal(signal.SIGTERM, end)\n"
+        "pathlib.Path(sys.argv[1]).touch()\n"
+        "time.sleep(60)\n"
+    )
+    code = f"import subprocess, sys; subprocess.run([sys.executable, '-c', {child!r}, sys.argv[1]])"
+    began = time.monotonic()
+    assert editor.run(_python(code), file, no_terminal, file.exists) == -signal.SIGTERM
+    assert saved.exists()
+    assert late.exists() != stubborn
+    assert time.monotonic() - began < 20

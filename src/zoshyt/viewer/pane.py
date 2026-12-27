@@ -141,6 +141,8 @@ class Sheet(NamedTuple):
 
     def external_at(self, row: int, columns: int, rows: int) -> External | None:
         """The picture to open elsewhere that is on this row of the pane."""
+        if row >= rows:
+            return None  # the status line
         row += self.within(columns, rows).row  # a text with pictures has no head
         return next((picture for place, picture in self.full.external if row in place), None)
 

@@ -21,7 +21,7 @@ from zoshyt.viewer.cards import Cards, has_failed
 from zoshyt.viewer.layout import CellSize
 from zoshyt.viewer.pane import Pane, Sheet, Zoom
 from zoshyt.viewer.render import DIM, Full, Output, Page, clean, wrap
-from zoshyt.viewer.texts import Spot
+from zoshyt.viewer.texts import Found, Key, Spot, ask
 
 # How many of the newest cards get their pictures before it is known what is in view.
 _FIRST_CARDS = 3
@@ -82,6 +82,7 @@ class FeedView(Pane):
             self._update(is_new=True)
         elif self._cards.poll():
             self._update()
+        self._show_external()
         if (problems := self._problems()) != self._shown_problems:
             self._shown_problems = problems
             self.changed = True
@@ -202,6 +203,9 @@ class FeedView(Pane):
         return Page(rows[:-1], [], [], [])
 
     # Opened cards
+
+    def _draw(self, key: Key) -> Found | None:
+        return ask(self._pictures, key)
 
     def _open(self, output: Output) -> None:
         super()._open(output)

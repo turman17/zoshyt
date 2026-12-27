@@ -48,8 +48,9 @@ Press `z` to open a plot, diagram, table or long text over the whole pane.
 
 - macOS or Linux. On Linux it was checked on Debian, with the pictures in kitty: reports about other
   systems and terminals are welcome.
-- A terminal with the Kitty graphics protocol to see plots. Elsewhere a plot is a one-line
-  placeholder.
+- A terminal with the Kitty graphics protocol, such as kitty or Ghostty, to see pictures in the pane.
+  Elsewhere, as in the Terminal of macOS, a picture is one line, and `z` or a click opens it in
+  Preview, or on Linux in your image viewer. Over SSH there is only the line.
 - Python with `ipykernel` in your project. Cells run in the nearest `.venv` at or above the
   notebook: `uv add --dev ipykernel`, or `uv pip install ipykernel`. Without a `.venv`, zoshyt uses
   the Jupyter kernel named in the notebook.
@@ -275,7 +276,7 @@ diagram sets itself are kept.
   scrolls.
 - A broken diagram stays as code, with a line that says why. So does one that is too large, and any
   on a Linux system without a common font such as DejaVu Sans, Liberation Sans or Noto Sans. In a terminal without
-  images all diagrams stay as code, without that line.
+  images all diagrams stay as code, and `z` opens the picture in your image viewer.
 
 #### Test results
 

@@ -26,6 +26,7 @@ Zoshyt (зошит, "notebook") is a terminal notebook pane that sits beside a c
 - `src/zoshyt/viewer/app.py`: the notebook pane, the loop, and running cells in the background
 - `src/zoshyt/viewer/cards.py`: cards of the feed to styled rows and pictures
 - `src/zoshyt/viewer/texts.py`: lays out Markdown with its pictures, formulas and diagrams, for both views
+- `src/zoshyt/viewer/external.py`: opens pictures in Preview where the terminal cannot show them
 - `src/zoshyt/viewer/watch.py`: the pane of `zoshyt watch`
 - `src/zoshyt/viewer/{render,layout,kitty}.py`: cells to styled rows, plot sizes, Kitty graphics
 - `herdr-plugin.toml`, `herdr/`: the Herdr plugin, which opens `zoshyt watch` beside an agent

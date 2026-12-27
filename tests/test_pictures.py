@@ -374,6 +374,15 @@ def test_rounding_does_not_go_above_the_limit(drawn: Pictures) -> None:
         assert 3_980_000 < made.width * made.height <= 4_000_000
 
 
+def test_a_solid_diagram_has_its_background(drawn: Pictures) -> None:
+    result = wait(lambda: drawn.diagram(DIAGRAM, "#222222", "#ffffff", 16, solid=True))
+    assert isinstance(result, Picture)
+    image = Image.open(io.BytesIO(result.png))
+    assert image.mode == "RGB"
+    assert image.size == (result.width, result.height)
+    assert image.getpixel((0, 0)) == (255, 255, 255)
+
+
 def test_colours_tell_diagrams_apart(drawn: Pictures) -> None:
     assert diagram(drawn).png != diagram(drawn, background="#0000aa").png
 

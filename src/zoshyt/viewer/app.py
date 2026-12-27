@@ -36,7 +36,7 @@ from zoshyt.viewer.kitty import Images, detect_background, detect_cell_size, det
 from zoshyt.viewer.layout import CellSize
 from zoshyt.viewer.pane import Pane, Sheet
 from zoshyt.viewer.render import Document, Full, Output, Page, Renderer, join_streams
-from zoshyt.viewer.texts import Formulas, Spot
+from zoshyt.viewer.texts import Formulas, Found, Key, Spot, ask
 
 _POLL_SECONDS = 0.25
 # How long the rest of an escape sequence may take to arrive.
@@ -264,7 +264,8 @@ class View(Pane):
         self._problem = ""  # why no more is asked for; stays until code is shown or hidden
         self._stamp: tuple[int, int, int] | None = None
         self._nb: NotebookNode | None = None
-        self._formulas = Formulas(Pictures())  # which starts no helper until one is drawn
+        self._pictures = Pictures()  # which starts no helper until one is drawn
+        self._formulas = Formulas(self._pictures)
         self._near: set[str] = set()  # the cells whose pictures are drawn
         self._renderer = Renderer(self._formulas)
 
@@ -300,6 +301,7 @@ class View(Pane):
             self.changed = True
         if self._formulas.poll():
             self._refresh()  # before the file is read: what is new there may be followed
+        self._show_external()
         self._end_request()  # before the file is read, which then has the new explanations
         self._reload()
         self._load_near()
@@ -378,6 +380,9 @@ class View(Pane):
 
     def _click_number(self) -> None:
         self._fold()
+
+    def _draw(self, key: Key) -> Found | None:
+        return ask(self._pictures, key)
 
     def _state(self) -> tuple[object, ...]:
         folding = self._hidden, len(self._toggled)

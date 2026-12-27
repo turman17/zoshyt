@@ -26,6 +26,7 @@ from rich.theme import Theme
 
 from zoshyt import store
 from zoshyt.table import Table, parse_table
+from zoshyt.viewer import external
 from zoshyt.viewer.kitty import png_size
 from zoshyt.viewer.layout import CellSize, Size, fit_image
 
@@ -91,6 +92,13 @@ class Document(str):
     """The source of a Markdown cell with a diagram, which opens like the output of other cells."""
 
 
+class External(NamedTuple):
+    """A picture for the image viewer, as the terminal cannot show it."""
+
+    name: str  # what the page calls it
+    what: bytes | tuple[object, ...]  # the PNG, or what `Pictures` is asked for
+
+
 class Output(NamedTuple):
     """A plot, table or text on the page. `open_full` lays out the last two in full.
 
@@ -104,7 +112,8 @@ class Output(NamedTuple):
     number: int  # its place among all outputs of the cell, where pieces of a stream are one
     rows: range  # on the page
     columns: range
-    content: bytes | Table | str  # the PNG, the table, or the text with its control codes
+    # The PNG, the table, the text with its control codes, or a picture to open elsewhere.
+    content: bytes | Table | str | External
     openable: bool
 
 
@@ -125,6 +134,7 @@ class Full(NamedTuple):
 
     A document can have `images`, whose rows count from the start of the body, where they are
     blank. It has no head. Images do not move sideways, so they should fit the pane.
+    `external` has the rows of those that the terminal cannot show.
     """
 
     head: list[Row]
@@ -133,6 +143,7 @@ class Full(NamedTuple):
     above: int
     count: int  # rows of the table, or lines of the text
     images: Sequence[Plot] = ()
+    external: Sequence[tuple[range, External]] = ()
 
 
 class _Settings(NamedTuple):
@@ -276,9 +287,13 @@ def _render_cell(cell_id: str, content: _Content, settings: _Settings) -> _Rende
     if laid and laid.has_diagram:
         place = range(code_rows - 1), range(settings.gutter, settings.gutter + width)
         shown.append(Output(cell_id, 0, *place, Document(source), laid.has_image))
+    if laid:
+        for number, (place, picture) in enumerate(laid.external, 1):
+            columns = range(settings.gutter, settings.gutter + width)
+            shown.append(Output(cell_id, number, place, columns, picture, True))
     for number, output in enumerate(join_streams(outputs)):
         start, right = len(rows), settings.gutter + width
-        full: bytes | Table | str | None = None
+        full: bytes | Table | str | External | None = None
         openable = False
         if output.output_type == "stream":
             full = output.text
@@ -290,6 +305,10 @@ def _render_cell(cell_id: str, content: _Content, settings: _Settings) -> _Rende
             plot = _plot(output.data["image/png"], settings)
             if isinstance(plot, Text):
                 new = cut_row(plot, width)
+            elif isinstance(plot, External):
+                new = external_row(plot, width, first=not any(o.openable for o in shown))
+                if external.viewer():
+                    full, openable = plot, True
             else:
                 plots.append(plot._replace(row=start))
                 new = [[] for _ in range(plot.size.rows)]
@@ -321,15 +340,15 @@ def join_streams(outputs: Iterable[NotebookNode]) -> list[NotebookNode]:
     return joined
 
 
-def _plot(data: str, settings: _Settings) -> Plot | Text:
-    """Return the plot with row 0, or the placeholder to show instead."""
+def _plot(data: str, settings: _Settings) -> Plot | External | Text:
+    """Return the plot with row 0, or what to show instead."""
     try:
         png = base64.b64decode(data)
         pixels = png_size(png)
     except ValueError:
         return Text.styled("[plot: not a valid PNG]", DIM)
     if settings.cell is None:
-        return Text.styled(f"[plot {pixels.width}×{pixels.height}]", DIM)
+        return External(f"plot {pixels.width}×{pixels.height}", png)
     size = fit_image(pixels, settings.width, settings.pane_rows, settings.cell)
     return Plot(png, 0, settings.gutter, size)
 
@@ -356,6 +375,16 @@ def more_row(count: int, what: str, width: int) -> list[Row]:
     """The line that stands for what is left out."""
     note = f"… {count} more {what}{'s' if count > 1 else ''} · z opens"
     return cut_row(Text.styled(note, DIM), width)
+
+
+def external_row(picture: External, width: int, *, first: bool = True) -> list[Row]:
+    """The line that stands for a picture. `z` opens the `first` one of an item, a click any."""
+    viewer = external.viewer()
+    how = f" · {'z' if first else 'a click'} opens it in {viewer}" if viewer else ""
+    name = Text(one_line(picture.name))  # a long one must not push out how to open it
+    name.truncate(max(8, width - cell_len(how) - 2), overflow="ellipsis")
+    text = f"[{name.plain}{how} · to see it here, use kitty or Ghostty]"
+    return cut_row(Text.styled(text, DIM), width)
 
 
 # Text

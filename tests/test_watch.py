@@ -61,7 +61,7 @@ class Pictures:
         return self.there.get(source)
 
     def diagram(
-        self, source: str, colour: str, background: str, height: int
+        self, source: str, colour: str, background: str, height: int, solid: bool = False
     ) -> Picture | PictureError | None:
         self.backgrounds.add(background)
         return self.there.get(source)

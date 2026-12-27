@@ -17,7 +17,7 @@ from zoshyt import store
 from zoshyt.table import Table
 from zoshyt.viewer import render
 from zoshyt.viewer.layout import CellSize, Size
-from zoshyt.viewer.render import Page, Plot, Renderer, open_full, to_ansi
+from zoshyt.viewer.render import Full, Page, Plot, Renderer, open_full, to_ansi
 from zoshyt.viewer.texts import Laid
 
 CELL = CellSize(width=10, height=20)
@@ -718,7 +718,7 @@ def test_full_text_has_one_row_for_each_line() -> None:
 
 
 def test_opened_empty_text_has_no_rows() -> None:
-    assert open_full("") == ([], [], 0, 0, 0, ())
+    assert open_full("") == Full([], [], 0, 0, 0)
 
 
 @pytest.mark.parametrize("width", [1, 5, 14, 20])
@@ -825,7 +825,7 @@ def test_plot_height_is_capped_by_the_pane() -> None:
 
 def test_plot_is_a_one_line_placeholder_without_image_support() -> None:
     shown = page(code("x", plot(png(400, 200))), cell=None)
-    assert body(shown)[2:] == ["[plot 400×200]"]
+    assert body(shown)[2:] == ["[plot 400×200 · to see it here, use kit…"]
     assert shown.plots == []
 
 

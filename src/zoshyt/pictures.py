@@ -120,15 +120,18 @@ class Pictures:
             return PictureError("the formula is too long")
         return self._ask((("formula", source, colour, height, cell), None))
 
-    def diagram(self, source: str, colour: str, background: str, height: int) -> Result | None:
+    def diagram(
+        self, source: str, colour: str, background: str, height: int, solid: bool = False
+    ) -> Result | None:
         """Return a Mermaid diagram in shades between two colours such as `#dddddd`.
 
         `height` is the size of its letters in pixels. The picture has `scale` times the size that
-        follows from it. It is transparent, unless the diagram chooses a theme of its own.
+        follows from it. It is transparent, unless it is to be `solid` or the diagram chooses a
+        theme of its own.
         """
         if len(source) > MAX_DIAGRAM:
             return PictureError("the diagram is too large")
-        return self._ask((("diagram", source, colour, background, height), None))
+        return self._ask((("diagram", source, colour, background, height, solid), None))
 
     def poll(self) -> bool:
         """Return whether a picture has become ready since the last call."""
@@ -518,7 +521,7 @@ def _formula(source: str, colour: str, height: int, cell: tuple[int, int] | None
     return _pad(picture, *cell) if cell else picture
 
 
-def _diagram(source: str, colour: str, background: str, height: int) -> Picture:
+def _diagram(source: str, colour: str, background: str, height: int, solid: bool) -> Picture:
     from zoshyt import diagram
 
     try:
@@ -536,7 +539,19 @@ def _diagram(source: str, colour: str, background: str, height: int) -> Picture:
         _MAX_DIAGRAM_SIDE / max(wide, high),
     )
     drawn = _svg(root, scale=own * scale)
-    return Picture(drawn.png, drawn.width, drawn.height, scale)
+    png = _on(background, drawn.png) if solid else drawn.png
+    return Picture(png, drawn.width, drawn.height, scale)
+
+
+def _on(background: str, png: bytes) -> bytes:
+    """Fill what is transparent."""
+    from PIL import Image
+
+    drawn = Image.open(io.BytesIO(png)).convert("RGBA")
+    filled = Image.alpha_composite(Image.new("RGBA", drawn.size, background), drawn)
+    result = io.BytesIO()
+    filled.convert("RGB").save(result, "PNG")
+    return result.getvalue()
 
 
 def _pad(picture: Picture, cell_width: int, cell_height: int) -> Picture:

@@ -61,7 +61,7 @@ class Pictures:
         return self.there.get(source)
 
     def diagram(
-        self, source: str, colour: str, background: str, height: int
+        self, source: str, colour: str, background: str, height: int, solid: bool = False
     ) -> Picture | PictureError | None:
         self.backgrounds.add(background)
         return self.there.get(source)
@@ -127,8 +127,12 @@ def _text(view: FeedView) -> list[str]:
 
 
 def _press(view: FeedView, *keys: str) -> None:
+    """Press keys. "row" is none: it scrolls the page by one row, to test places exactly."""
     for key in keys:
-        view.press(key)
+        if key == "row":
+            view._scroll_to(view.scroll + 1)
+        else:
+            view.press(key)
 
 
 def _notes(root: Path, *names: str, lines: int = 2) -> None:
@@ -225,7 +229,7 @@ def test_the_view_does_not_go_along_with_a_card_at_its_top(
     _add(root, "plan.md", "old\n\nold")
     _notes(root, *"abcdefgh")
     view = show()
-    _press(view, "g", "down")
+    _press(view, "g", "row")
     row = next(i for i, line in enumerate(_text(view)) if "a0" in line)
     _add(root, "plan.md", "new\n\nnew")
     _settle(view)
@@ -240,7 +244,7 @@ def test_the_view_goes_along_with_a_card_that_fills_it(
     _add(root, "plan.md", lines)
     _notes(root, *"abcd")
     view = show()
-    _press(view, "g", *["down"] * 5)
+    _press(view, "g", *["row"] * 5)
     before = _text(view)[:-1]
     _add(root, "plan.md", lines + "\n- one more")
     _settle(view)
@@ -272,9 +276,9 @@ def test_pictures_that_arrive_keep_the_place(
     _add(root, "a.jpg", b"x")
     _notes(root, *"bcdefgh")
     view = show()
-    _press(view, "g", "down", "down", "down", "down")  # the place of the picture is at the top
+    _press(view, "g", "row", "row", "row", "row")  # the place of the picture is at the top
     row = next(i for i, line in enumerate(_text(view)) if "b0" in line)
-    _press(view, "down")
+    _press(view, "row")
     pictures.add("a.jpg", 600, 400)
     _settle(view)
     assert "b0" in _text(view)[row - 1]
@@ -391,7 +395,7 @@ def test_a_diagram_that_arrives_keeps_the_place_and_opens(
     _add(root, "plan.md", f"start\n\n```mermaid\n{source}```\n\nbetween\n\nend")
     _notes(root, *"abcdef")
     view = show()
-    _press(view, "g", *["down"] * 5)
+    _press(view, "g", *["row"] * 5)
     assert "between" in _text(view)[0]
     pictures.there[source] = Picture(_png(400, 240), 400, 240, 2.0)  # 20 columns and 6 rows
     pictures.new = True
@@ -538,10 +542,10 @@ def test_after_such_a_picture_a_reader_who_moves_is_not_followed(
     view = show(lines=13)
     arrive()
     _settle(view)
-    _press(view, "down")
+    _press(view, "wheeldown")
     _notes(root, "new")
     _settle(view)
-    assert view.scroll == 1
+    assert view.scroll == 3
 
 
 def test_a_picture_in_a_feed_that_fitted_is_followed_after_g(
@@ -932,7 +936,7 @@ def test_pictures_above_and_below_the_top_row_keep_it(
     _add(root, "plan.md", text)
     _notes(root, *"abcdef")
     view = show()
-    _press(view, "g", *["down"] * 9)
+    _press(view, "g", *["row"] * 9)
     assert "between 1" in _text(view)[0]
     pictures.add("a.jpg", 200, 100)
     pictures.add("b.jpg", 200, 100)
@@ -953,7 +957,7 @@ def test_a_row_that_is_left_out_now_becomes_the_last_line(
     _add(root, "plan.md", f"![](a.jpg)\n\n{lines}\n\n![](b.jpg)\n\nend")
     _notes(root, *"abcdef")
     view = show()
-    _press(view, "g", *["down"] * 28)
+    _press(view, "g", *["row"] * 28)
     assert "line 23" in _text(view)[0]
     pictures.add("a.jpg", 600, 600)
     pictures.add("b.jpg", 600, 600)

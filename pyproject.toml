@@ -1,6 +1,6 @@
 [project]
 name = "zoshyt"
-version = "0.1.3"
+version = "0.1.4"
 description = "See what your coding agent makes: a terminal pane with its plots, diagrams, notes, test results and live Jupyter notebooks"
 readme = "README.md"
 license = "MIT"

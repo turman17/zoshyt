@@ -21,14 +21,17 @@ from rich.text import Text
 from zoshyt.feed import Stamp
 from zoshyt.formula import Formula, split
 from zoshyt.pictures import Picture, PictureError, Pictures
+from zoshyt.viewer import external
 from zoshyt.viewer.layout import MAX_PLOT_HEIGHT, CellSize, ImageSize, Size, fit_image
 from zoshyt.viewer.render import (
     DIM,
+    External,
     Full,
     Plot,
     Row,
     clean,
     cut_row,
+    external_row,
     markdown_rows,
     more_row,
     one_line,
@@ -43,6 +46,9 @@ _PICTURE_ROWS = 15
 _ENLARGED = 1.5
 # The size of the letters in a formula, as a part of the height of a row.
 _FORMULA_FONT = 0.9
+# A diagram for the image viewer: its colours, whatever those of the terminal are, and the size
+# of its letters in pixels.
+_EXTERNAL_DIAGRAM = "#222222", "#ffffff", 16
 _MAX_SIZES = 5000
 # An opened text and a cell have all their pictures at once; after this many bytes, the rest are
 # left out.
@@ -159,6 +165,7 @@ class Laid(NamedTuple):
     has_image: bool
     places: list[range]  # the rows of each picture, or of what is shown instead
     has_diagram: bool = False  # also one that is not drawn
+    external: tuple[tuple[range, External], ...] = ()  # the rows of pictures to open elsewhere
 
 
 class Sizes:
@@ -180,6 +187,11 @@ class Sizes:
 
     def set(self, key: Key, size: ImageSize) -> None:
         self._sizes[key[1]] = size
+
+
+def ask(pictures: Pictures, key: Key) -> Found | None:
+    kind, *arguments = key
+    return getattr(pictures, kind)(*arguments)
 
 
 class Look:
@@ -209,8 +221,7 @@ class Look:
         if found is None and self._near:
             if self._left is not None and self._left <= 0:
                 return PictureError("too many images in one document")
-            kind, *arguments = key
-            found = getattr(self._pictures, kind)(*arguments)
+            found = ask(self._pictures, key)
         if isinstance(found, Picture) and self._left is not None and key not in self._used:
             if len(found.png) > self._left:
                 self._left = 0  # the rest are left out too
@@ -233,14 +244,16 @@ def lay_out(
     text: Formatted,
     frame: Frame,
     look: Look,
-    image_in: Callable[[Image, int, int], Plot | list[Row]] | None = None,
+    image_in: Callable[[Image, int, int], Plot | External | list[Row]] | None = None,
     limit: int | None = None,
     *,
     opened: bool = False,
+    by_click: bool = False,
 ) -> Laid:
     """Put the pictures of a text in place. With a limit, leave out the rows after it.
 
     In an `opened` text, a small diagram fills the pane, and a long one has its own size.
+    `by_click` says that `z` opens or closes the text itself, and not a picture in it.
 
     `image_in` returns an image of the text at row and column 0, or the rows to show instead, for
     a pane of so many rows and a room of so many columns. A text without images needs none.
@@ -248,6 +261,7 @@ def lay_out(
     rows: list[Row] = []
     plots: list[Plot] = []
     places: list[range] = []
+    outside: list[tuple[range, External]] = []
     images = at = 0
     has_diagram = any(isinstance(place.what, Diagram) for place in text.places)
     pane_rows = frame.pane_rows
@@ -278,6 +292,12 @@ def lay_out(
             if shown.reason:
                 why = note(f"[{shown.reason}]", max(1, frame.width - column))
                 rows += _beside(left, column, [[], *why])[-len(why) :]
+        elif isinstance(shown, External):
+            rows += code
+            line = external_row(shown, room, first=not (outside or opened or by_click))
+            rows += _beside(left, column, [[], *line])[1:] if code else [[*left, *line[0]]]
+            if external.viewer():
+                outside.append((range(start, len(rows)), shown))
         else:
             if isinstance(shown, Plot):
                 images += not isinstance(what, Formula)
@@ -288,7 +308,9 @@ def lay_out(
         at = row + 1
     rows += text.rows[at:]
     if limit is None or len(rows) <= limit:
-        return Laid(rows, plots, False, images > 0, places, has_diagram)
+        return Laid(rows, plots, False, images > 0, places, has_diagram, tuple(outside))
+    if outside and not by_click:
+        return lay_out(text, frame, look, image_in, limit, by_click=True)
     cut = limit - 1
     for plot in plots:
         if plot.row < cut < plot.row + plot.size.rows:
@@ -296,7 +318,8 @@ def lay_out(
     kept = [plot for plot in plots if plot.row < cut]
     code_rows = sum(max(0, len(place.code) - 1) for place in text.places[len(places) :])
     more = more_row(len(rows) - cut + code_rows, "line", frame.width)
-    return Laid(rows[:cut] + more, kept, True, images > 0, places, has_diagram)
+    whole = tuple(found for found in outside if found[0].stop <= cut)
+    return Laid(rows[:cut] + more, kept, True, images > 0, places, has_diagram, whole)
 
 
 # Pictures
@@ -304,11 +327,11 @@ def lay_out(
 
 def picture(
     look: Look, key: Key, frame: Frame, pane_rows: int, name: str, room: int
-) -> Plot | list[Row]:
-    """The image at row and column 0, or the rows to show instead."""
+) -> Plot | External | list[Row]:
+    """The image at row and column 0, or what to show instead."""
     before = f"{name}: " if name else ""
     if frame.cell is None:
-        return note(f"[{before}this terminal cannot show images]", room)
+        return External(name or "image", key)
     found = look.at(key)
     if isinstance(found, PictureError):
         return note(f"[{before}{found.reason}]", room)
@@ -352,10 +375,10 @@ def _formula_size(pixels: ImageSize, room: int, max_rows: int, cell: CellSize) -
 
 def _diagram(
     look: Look, diagram: Diagram, frame: Frame, max_rows: int, room: int, opened: bool
-) -> Plot | list[Row] | PictureError:
+) -> Plot | External | list[Row] | PictureError:
     """The diagram, or an error if its code is to be shown, with the reason if it is broken."""
     if frame.cell is None:
-        return PictureError("")
+        return external_diagram(diagram.source) if external.viewer() else PictureError("")
     height = max(1, round(frame.cell.height * _FORMULA_FONT))
     key = ("diagram", diagram.source, frame.colour, frame.background, height)
     found = look.at(key)
@@ -370,6 +393,10 @@ def _diagram(
         long = fit_image(own, room, frame.pane_rows, frame.cell, max_height=None, enlarge_to=0)
         size = max(whole, long)
     return Plot(found.png, 0, 0, size) if found else _held_place(size, room)
+
+
+def external_diagram(source: str) -> External:
+    return External("diagram", ("diagram", source, *_EXTERNAL_DIAGRAM, True))
 
 
 def _own_size(key: Key, found: Picture) -> ImageSize:
@@ -576,7 +603,8 @@ class Formulas:
         look = Look(self._pictures, self._sizes, True, held, self._opened, MAX_OPENED)
         laid = lay_out(done.text, frame, look, opened=True)
         self._places = done.text, laid.places
-        return Full([], laid.rows, done.text.width, 0, len(laid.rows), laid.plots)
+        size = done.text.width, 0, len(laid.rows)
+        return Full([], laid.rows, *size, laid.plots, laid.external)
 
     def spot(self, row: int) -> Spot | None:
         """What is on this row of the cell that `full` returned last."""

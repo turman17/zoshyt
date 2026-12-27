@@ -13,10 +13,12 @@ from rich.segment import Segment
 from rich.style import Style
 from rich.text import Text
 
+from zoshyt.pictures import PictureError
+from zoshyt.viewer import external
 from zoshyt.viewer.kitty import png_size
 from zoshyt.viewer.layout import CellSize, Size, Slice, fit_image, visible_slice
-from zoshyt.viewer.render import Full, Output, Page, Plot, Row, Table, open_full, to_ansi
-from zoshyt.viewer.texts import Spot
+from zoshyt.viewer.render import External, Full, Output, Page, Plot, Row, Table, open_full, to_ansi
+from zoshyt.viewer.texts import Found, Key, Spot
 
 _WHEEL_ROWS = 3
 # How far a key moves an opened table or text sideways.
@@ -137,6 +139,11 @@ class Sheet(NamedTuple):
         images = [_narrowed(image, columns) for image in self.full.images if image.column < columns]
         return _in_view(images, self.within(columns, rows).row, rows)
 
+    def external_at(self, row: int, columns: int, rows: int) -> External | None:
+        """The picture to open elsewhere that is on this row of the pane."""
+        row += self.within(columns, rows).row  # a text with pictures has no head
+        return next((picture for place, picture in self.full.external if row in place), None)
+
     def place(self, columns: int, rows: int) -> list[str]:
         """What is in view, for the status line."""
         shown = self.within(columns, rows)
@@ -163,7 +170,7 @@ class Pane:
     # What the status line calls an item, the keys it lists, and its answer if `z` finds nothing.
     # A narrow pane shows only the first keys.
     _ITEM = "item"
-    _HINTS = "z open  j/k item  q quit  ↑↓ scroll  g/G ends"
+    _HINTS = "z open  ↑↓ item  q quit  g/G ends"
     _NOTHING = "nothing to open in view"
     needs_text_colour = False  # whether to ask the terminal for `text_colour`, which takes time
 
@@ -176,6 +183,7 @@ class Pane:
         self._sheet: Sheet | None = None  # or a table or text; never both
         # The row where an opened text is that can change its layout, and what is there.
         self._spot: tuple[int, Spot | None] | None = None
+        self._external: External | None = None  # to be opened elsewhere once it is drawn
         self._message = ""  # about the last key; the next key clears it
         self._notice = ""  # about zoshyt itself; the next key clears it too
         self._went_to_end = False  # with G, and not up again since
@@ -205,6 +213,13 @@ class Pane:
     def notify(self, text: str) -> None:
         """Show news about zoshyt itself until the next key."""
         self._notice, self.changed = text, True
+
+    def tick(self, now: float) -> tuple[int, str] | None:
+        """The start of the one line that moves by itself, as its number and text, if any.
+
+        `now` is in seconds. The loop draws only this between two frames.
+        """
+        return None
 
     # For subclasses
 
@@ -256,6 +271,10 @@ class Pane:
         """Where that is in the text that `_full` returned last."""
         return 0
 
+    def _draw(self, key: Key) -> Found | None:
+        """Return a picture for the image viewer, or None while it is drawn."""
+        return None
+
     def _source(self, item_id: str) -> str:
         """What makes the outputs of an item; an opened one remembers it for `_may_return`."""
         return ""
@@ -295,14 +314,26 @@ class Pane:
     def click(self, row: int, column: int) -> None:
         """Handle a left click on this terminal line and column."""
         before = self._state()
-        if self.opened:
+        if (
+            self._sheet
+            and row < self._lines - 1  # not the status line
+            and (picture := self._sheet.external_at(row, self._columns, self._pane_rows))
+        ):
+            self._clear_news()
+            self._external = picture
+            self._show_external()
+        elif self.opened:
             self._close_opened()
         elif (index := self._item_at(row)) is not None:
             self._clear_news()
             self._selected = index  # it is in view already, so the view does not move
-            for output in self._page.outputs:
-                if self.scroll + row in output.rows and column in output.columns:
-                    self._open(output)
+            under = [
+                output
+                for output in self._page.outputs
+                if self.scroll + row in output.rows and column in output.columns
+            ]
+            if under:
+                self._open(under[-1])  # a picture comes after the text that it is in
             if column < self._number_width():
                 self._click_number()
         self.changed |= self._state() != before
@@ -325,9 +356,9 @@ class Pane:
             case "k":
                 self._select(self._selected - 1)
             case "up":
-                self._scroll_to(self.scroll - 1)
+                self._move(-1)
             case "down":
-                self._scroll_to(self.scroll + 1)
+                self._move(1)
             case "wheelup":
                 self._scroll_to(self.scroll - _WHEEL_ROWS)
             case "wheeldown":
@@ -412,6 +443,24 @@ class Pane:
             return
         first, last = self._seen()
         self._selected = min(max(self._selected, first), last)
+
+    def _move(self, way: int) -> None:
+        """Go to the next item, or the previous one, but first through all of a tall one."""
+        start, end = self._extent(self._selected)
+        is_tall = end - start > self._pane_rows
+        end -= self._pane_rows  # where its last row is at the bottom
+        if is_tall and way > 0 and self.scroll < end:
+            self._scroll_to(min(self.scroll + _WHEEL_ROWS, end))
+        elif is_tall and way < 0 and self.scroll > start:
+            self._scroll_to(max(self.scroll - _WHEEL_ROWS, start))
+        elif not 0 <= self._selected + way < len(self._ids):
+            if not is_tall:
+                self._select(self._selected)  # show all of the first or last one
+        else:
+            self._select(self._selected + way)
+            start, end = self._extent(self._selected)
+            if way < 0 and end - start > self._pane_rows:
+                self._scroll_to(end - self._pane_rows)  # from below, a tall one starts at its end
 
     def _select(self, index: int) -> None:
         if not 0 <= index < len(self._ids):
@@ -561,11 +610,33 @@ class Pane:
             self._selected = index
             number = rows.index(output.rows.start)
             self._zoom = Zoom(output.cell_id, output.content, number, len(rows))
+        elif isinstance(output.content, External):
+            self._selected = index
+            self._external = output.content
+            self._show_external()
         else:
             self._selected = index
             self._spot = None
             source = self._source(output.cell_id)
             self._sheet = Sheet(output, source, self._full(output))
+
+    def _show_external(self) -> None:
+        """Open the picture that waits for it, if it is ready; to be called by `poll` too."""
+        if self._external is None:
+            return
+        found = self._external.what
+        if not isinstance(found, bytes):
+            found = self._draw(found)
+        if found is None:
+            message = "drawing…"
+        else:
+            self._external = None
+            if isinstance(found, PictureError):
+                message = found.reason
+            else:
+                message = external.show(found if isinstance(found, bytes) else found.png)
+        self.changed |= message != self._message
+        self._message = message
 
     def _find_zoomed(self, zoom: Zoom) -> Zoom | None:
         """Find the zoomed plot after a change, or the one that took its place."""

@@ -48,8 +48,9 @@ Press `z` to open a plot, diagram, table or long text over the whole pane.
 
 - macOS or Linux. On Linux it was checked on Debian, with the pictures in kitty: reports about other
   systems and terminals are welcome.
-- A terminal with the Kitty graphics protocol to see plots. Elsewhere a plot is a one-line
-  placeholder.
+- A terminal with the Kitty graphics protocol, such as kitty or Ghostty, to see pictures in the pane.
+  Elsewhere, as in the Terminal of macOS, a picture is one line, and `z` or a click opens it in
+  Preview, or on Linux in your image viewer. Over SSH there is only the line.
 - Python with `ipykernel` in your project. Cells run in the nearest `.venv` at or above the
   notebook: `uv add --dev ipykernel`, or `uv pip install ipykernel`. Without a `.venv`, zoshyt uses
   the Jupyter kernel named in the notebook.
@@ -191,11 +192,13 @@ A notebook is a standard `.ipynb` file, and all commands share one live Python k
 
 | Key | Action |
 |---|---|
-| `j` / `k` | next / previous cell |
-| `↑` `↓` `PgUp` `PgDn` | scroll |
+| `↓` / `↑` | next / previous cell; one that is taller than the pane is scrolled through first |
+| `j` / `k` | next / previous cell, always at once |
+| `PgUp` `PgDn` | scroll |
 | `g` / `G` | top / bottom |
-| `r` | run the selected cell; further cells wait their turn |
+| `r` | run the selected cell; further cells wait their turn. A mark turns beside the running cell, `*` is beside those that wait, and `✓` or `✗` shows how the last one ended until the next key |
 | `i` | cancel your first `r` that has not begun; otherwise interrupt the running cell, also one that a command started |
+| `e` | [edit](#edit-a-cell) the selected cell in your own editor |
 | `enter` | show the selected cell's explanation in place of its code, or the code again; asks the AI only while `c` hides the code |
 | `c` | show [explanations](#explanations) in place of all code; again to show the code. New cells follow, and `enter` still works on one cell |
 | `z` | open a plot, diagram, long table or long text over the whole pane: the first one in view of the selected cell, else of any cell |
@@ -220,6 +223,20 @@ again, the last one stays and the status line says `old output`.
 The wheel scrolls and a click selects a cell. A click on a plot or a shortened table or text opens
 it, and the next click closes it. The wheel also scrolls an opened table or text, sideways too. A
 click on a code cell's number folds the cell.
+
+### Edit a cell
+
+`e` opens the selected code or text cell in your terminal editor, over the whole pane: `$VISUAL`, else
+`$EDITOR`, else `nano` or `vi`. Save and close it to put the text into the notebook. That clears the
+cell's old output, and `r` runs the new code. Close without a change, or with an error such as `:cq` in
+vim, and the cell stays as it is.
+
+Runs go on meanwhile, and so can the agent. If it changes or removes the same cell, its version stays.
+Your text is then kept in a file, and the status line says where until the next key: in a folder
+`/tmp/zoshyt-…`, which the system empties at times. The same happens if the text cannot be saved.
+
+An editor with a window of its own must wait until you close the file, such as
+`EDITOR="code --wait"`. Without `--wait` it returns at once, and nothing you write there is saved.
 
 ### Explanations
 
@@ -275,7 +292,7 @@ diagram sets itself are kept.
   scrolls.
 - A broken diagram stays as code, with a line that says why. So does one that is too large, and any
   on a Linux system without a common font such as DejaVu Sans, Liberation Sans or Noto Sans. In a terminal without
-  images all diagrams stay as code, without that line.
+  images all diagrams stay as code, and `z` opens the picture in your image viewer.
 
 #### Test results
 
@@ -362,7 +379,10 @@ cannot be saved, it prints one warning and the code stays that of the command.
 - Editing a long cell above the part you are reading moves that part.
 - In notebooks without cell ids (before nbformat 4.5), the selection and folds stay with the position
   when another program moves cells.
-- No editing inside the pane, and no widgets, HTML or LaTeX output. Python kernels only.
+- `e` changes one cell in your editor. The pane cannot add, delete or move cells, and `zoshyt watch`
+  has no editing.
+- An editor that is suspended, as with `Ctrl+Z` in vim, comes back at once.
+- No widgets, HTML or LaTeX output. Python kernels only.
 
 ## License
 

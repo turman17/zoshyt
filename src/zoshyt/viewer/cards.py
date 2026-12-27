@@ -24,22 +24,26 @@ from rich.text import Text
 from zoshyt import feed, files
 from zoshyt.feed import Card, Run, Stamp
 from zoshyt.pictures import PictureError, Pictures
+from zoshyt.viewer import external
 from zoshyt.viewer.kitty import png_size
 from zoshyt.viewer.layout import CellSize, ImageSize
 from zoshyt.viewer.render import (
     DIM,
+    External,
     Full,
     Output,
     Page,
     Plot,
     Row,
     cut_row,
+    external_row,
     one_line,
     open_full,
     terminal_text,
 )
 from zoshyt.viewer.texts import (
     MAX_OPENED,
+    Diagram,
     Formatted,
     Found,
     Frame,
@@ -47,9 +51,11 @@ from zoshyt.viewer.texts import (
     Key,
     Laid,
     Look,
+    Place,
     Sizes,
     Spot,
     diagram_text,
+    external_diagram,
     format_text,
     lay_out,
     note,
@@ -185,7 +191,7 @@ class Cards:
         laid = self._lay(text, card, self._settings, look, None)
         self._stamps |= look.stamps
         self._places = text, laid.places
-        return Full([], laid.rows, text.width, 0, len(laid.rows), laid.plots)
+        return Full([], laid.rows, text.width, 0, len(laid.rows), laid.plots, laid.external)
 
     def _full_output(self, card: Card) -> Full:
         self._places = None
@@ -316,8 +322,12 @@ class Cards:
                 if isinstance(content, bytes):
                     right = gutter + plots[0].size.columns
                 openable = laid.shortened or laid.has_image or card.run is not None
-                place = range(start, len(rows)), range(gutter, right)
-                outputs = [Output(card.id, 0, *place, content, openable)]
+                openable |= isinstance(content, External)
+                columns = range(gutter, right)
+                outputs = [Output(card.id, 0, range(start, len(rows)), columns, content, openable)]
+                for number, (part, shown) in enumerate(laid.external, 1):
+                    place = range(start + part.start, start + part.stop)
+                    outputs.append(Output(card.id, number, place, columns, shown, True))
         if text and text.width > settings.width:  # from before a resize
             rows = [Segment.adjust_line_length(row, settings.width, pad=False) for row in rows]
         if settings.gutter:
@@ -334,7 +344,7 @@ class Cards:
         text: Formatted | None,
         settings: Frame,
         look: Look,
-    ) -> tuple[Laid, bytes | str | None]:
+    ) -> tuple[Laid, bytes | str | External | None]:
         """What is below the title, and what it opens as."""
         if card.run is not None:
             # The output is not read before it is opened. What stands for it here only has to
@@ -351,13 +361,21 @@ class Cards:
             if text.problem:
                 return _said(text.problem, settings.width), None
             limit = _NOTE_ROWS if card.file is None else _DOCUMENT_ROWS
-            return self._lay(text, card, settings, look, limit), text.source
+            laid = self._lay(text, card, settings, look, limit)
+            if laid.shortened and settings.cell is None and external.viewer():
+                match text.places:
+                    case [Place(what=Diagram(source))] if card.file and _is_diagram(card.file):
+                        return laid, external_diagram(source)  # its code would not help
+            return laid, text.source
         # The stamp of the card: one that is newer than that may be half-written.
         key = ("image", real, card.stamp)
         shown = picture(look, key, settings, settings.pane_rows, "", settings.width)
         if isinstance(shown, Plot):
             rows: list[Row] = [[] for _ in range(shown.size.rows)]
             return Laid(rows, [shown], False, True, []), shown.png
+        if isinstance(shown, External):
+            rows = external_row(shown, settings.width)
+            return Laid(rows, [], False, False, []), shown if external.viewer() else None
         return Laid(shown, [], False, False, []), None
 
     def _lay(
@@ -365,7 +383,7 @@ class Cards:
     ) -> Laid:
         """Lay out a text for the page, or without a limit, for an opened document."""
 
-        def image_in(image: Image, pane_rows: int, room: int) -> Plot | list[Row]:
+        def image_in(image: Image, pane_rows: int, room: int) -> Plot | External | list[Row]:
             return self._image_in(image, card, settings, pane_rows, look, room)
 
         return lay_out(text, settings, look, image_in, limit, opened=limit is None)
@@ -378,7 +396,7 @@ class Cards:
         pane_rows: int,
         look: Look,
         room: int,
-    ) -> Plot | list[Row]:
+    ) -> Plot | External | list[Row]:
         """An image in a text, drawn only if its file is really inside the project."""
         address = unquote(re.split(r"[?#]", image.address, maxsplit=1)[0])
         name = one_line(os.path.basename(address)) or "image"

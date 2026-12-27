@@ -371,7 +371,9 @@ def test_what_cannot_be_drawn_is_one_line_that_says_why(
     card = _file(tmp_path, "a.png")
     pictures.there["a.png"] = PictureError("the image is damaged")
     assert _body(_page(cards, card)) == ["[the image is damaged]"]
-    assert _body(_page(cards, card, cell=None)) == ["[this terminal cannot show images]"]
+    assert _body(_page(cards, card, cell=None)) == [
+        "[image · to see it here, use kitty or Ghostty]"
+    ]
     (tmp_path / "a.png").unlink()
     assert cards.poll()
     page = _page(cards, card)

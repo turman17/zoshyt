@@ -1,6 +1,6 @@
 id = "turman17.zoshyt"
 name = "Zoshyt"
-version = "0.1.3"
+version = "0.1.4"
 min_herdr_version = "0.9.5"
 description = "See the plots, diagrams, notes and test results of your coding agent in a pane beside it"
 platforms = ["linux", "macos"]

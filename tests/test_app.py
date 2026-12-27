@@ -25,7 +25,7 @@ from zoshyt import explain, kernel, selection, store
 from zoshyt.explain import ExplainError
 from zoshyt.pictures import Picture, PictureError
 from zoshyt.store import NotebookError
-from zoshyt.viewer import app, texts
+from zoshyt.viewer import app, editor, texts
 from zoshyt.viewer.app import Click, Keys, View, draw
 from zoshyt.viewer.kitty import Images
 from zoshyt.viewer.layout import CellSize, Size, Slice
@@ -116,6 +116,9 @@ def bin_folder(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.Mon
     """The only folder on PATH, also for panes, so that nothing here can start a real `claude`."""
     folder = tmp_path_factory.mktemp("bin")
     monkeypatch.setenv("PATH", str(folder))
+    # Nor the real editor.
+    monkeypatch.delenv("VISUAL", raising=False)
+    monkeypatch.delenv("EDITOR", raising=False)
     return folder
 
 
@@ -2907,3 +2910,344 @@ def test_the_background_reaches_the_formulas(path: Path, monkeypatch: pytest.Mon
     view.poll()
     view.close()
     assert set(seen) == {"#123456"}
+
+
+# Editing
+
+
+@pytest.fixture
+def drafts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The folder for edited files, and an editor that is set but never started by a view."""
+    folder = tmp_path / "drafts"
+    folder.mkdir()
+    monkeypatch.setattr(editor, "_FOLDER", str(folder))
+    monkeypatch.setenv("EDITOR", "no-such-editor")
+    return folder
+
+
+def _sources(path: Path) -> list[str]:
+    return [cell.source for cell in store.load(path).cells]
+
+
+def _edited(view: View, text: str, problem: str = "") -> None:
+    """Press `e`, write this in the editor and close it."""
+    _press(view, "e")
+    assert view.edit
+    view.edit.draft.file.write_text(text)
+    view.finish_edit(problem)
+
+
+def test_e_gives_the_text_of_the_cell_to_the_editor(path: Path, drafts: Path) -> None:
+    _save(path, _code("first"), _words("second", "# Title"))
+    view = _open(path)
+    _press(view, "e")
+    assert view.edit and view.edit.argv == ["no-such-editor"]
+    assert view.edit.draft.file.name == "cell-1.py"
+    assert view.edit.draft.file.read_text() == "first_0\nfirst_1\nfirst_2\n"
+    view.finish_edit("")
+    assert view.edit is None
+    assert "cell 1 not changed" in _text(view)[-1]
+    _press(view, "j", "e")
+    assert view.edit and view.edit.draft.file.name == "cell-2.md"
+    view.close()
+    assert not list(drafts.iterdir())
+
+
+def test_the_edited_text_replaces_the_cell_and_clears_its_output(path: Path, drafts: Path) -> None:
+    _save(path, _printed("a", "old output"), _printed("b", "other output"))
+    view = _open(path)
+    _edited(view, "new_code\n")
+    text = "\n".join(_text(view))
+    assert "new_code" in text and "old output" not in text and "other output" in text
+    assert "cell 1 saved" in text
+    assert _sources(path) == ["new_code", "b_0"]
+    assert not list(drafts.iterdir())
+
+
+@pytest.mark.parametrize("problem", ["", "not saved: the editor ended with 1"])
+def test_without_a_change_nothing_is_written(path: Path, drafts: Path, problem: str) -> None:
+    _save(path, _printed("a", "output"))
+    before = path.stat()
+    view = _open(path)
+    _press(view, "e")
+    view.finish_edit(problem)
+    assert path.stat() == before
+    assert problem in _text(view)[-1]
+    assert not list(drafts.iterdir())
+
+
+def test_an_editor_that_fails_changes_nothing_but_the_text_is_kept(
+    path: Path, drafts: Path
+) -> None:
+    _save(path, _printed("a", "output"))
+    before = path.read_bytes()
+    view = _open(path, columns=200)
+    _edited(view, "mine\n", "not saved: the editor ended with 1")
+    assert path.read_bytes() == before
+    [kept] = drafts.glob("*/cell-1.py")
+    assert kept.read_text() == "mine\n"
+    assert str(kept) in _text(view)[-1] and "not saved: the editor ended with 1" in _text(view)[-1]
+
+
+@pytest.mark.parametrize("gone", [False, True])
+def test_a_cell_that_the_agent_changed_stays_and_the_text_is_kept(
+    path: Path, drafts: Path, gone: bool
+) -> None:
+    _save(path, _code("a", 1), _code("b", 1))
+    view = _open(path, columns=200)
+    _press(view, "e")
+    assert view.edit
+    view.edit.draft.file.write_text("mine\n")
+    if gone:
+        _save(path, _code("b", 1))
+    else:
+        store.edit_cell(path, 1, "by the agent")
+    view.finish_edit("")
+    assert _sources(path) == (["b_0"] if gone else ["by the agent", "b_0"])
+    [kept] = drafts.glob("*/cell-1.py")
+    assert kept.read_text() == "mine\n"
+    status = _text(view)[-1]
+    assert str(kept) in status
+    assert ("was deleted meanwhile" if gone else "cell 1 changed meanwhile") in status
+
+
+def test_where_a_text_was_kept_fits_a_narrow_pane_and_stays_until_a_key(
+    ten: Path, drafts: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    view = _open(ten, columns=60)
+    _press(view, "e")
+    assert view.edit
+    # As long as it is in reality; the folder of a test has a longer path.
+    monkeypatch.setattr(view.edit.draft, "close", lambda: Path("/tmp/zoshyt-abcdefgh/cell-1.py"))
+    store.edit_cell(ten, 1, "by the agent")
+    view.edit.draft.file.write_text("mine\n")
+    view.finish_edit("")
+    where = "your text: /tmp/zoshyt-abcdefgh/cell-1.py"
+    assert where in _text(view)[-1]
+    _press(view, "wheeldown")  # a trackpad moves by accident
+    view.click(0, 10)
+    view.resize(44, 11, CELL)
+    assert where in _text(view)[-1]
+    _press(view, "j")
+    assert "your text" not in _text(view)[-1]
+
+
+def test_changes_to_other_cells_meanwhile_are_kept(path: Path, drafts: Path) -> None:
+    _save(path, _code("a", 1), _code("b", 1))
+    view = _open(path)
+    _press(view, "j", "e")
+    assert view.edit
+    view.edit.draft.file.write_text("mine\n")
+    _save(path, _code("new", 1), _code("a", 1), _code("b", 1))
+    store.edit_cell(path, 2, "by the agent")
+    view.finish_edit("")
+    assert _sources(path) == ["new_0", "by the agent", "mine"]
+    assert view.selected == "b"
+    assert "cell 3 saved" in _text(view)[-1]
+
+
+def test_a_notebook_that_cannot_be_saved_keeps_the_text(path: Path, drafts: Path) -> None:
+    _save(path, _code("a"))
+    view = _open(path, columns=200)
+    _press(view, "e")
+    assert view.edit
+    view.edit.draft.file.write_text("mine\n")
+    path.write_text("{")
+    view.finish_edit("")
+    assert path.read_text() == "{"
+    [kept] = drafts.glob("*/cell-1.py")
+    assert str(kept) in _text(view)[-1] and "not valid JSON" in _text(view)[-1]
+
+
+def test_a_cell_that_grows_keeps_its_place_and_nothing_new_is_followed(
+    path: Path, drafts: Path
+) -> None:
+    _save(path, _code("a", 1), _code("b", 1), _code("c", 1))
+    view = _open(path)  # all of it fits, so the view is at its end too
+    _press(view, "j", "e")
+    assert view.edit
+    view.edit.draft.file.write_text(_numbered(30))
+    store.add_cell(path, "by the agent")
+    view.finish_edit("")
+    assert (view.scroll, view.selected) == (0, "b")
+    view.poll()
+    assert (view.scroll, view.selected) == (0, "b")
+
+
+def test_the_edited_cell_stays_selected_and_in_view_after_a_resize(ten: Path, drafts: Path) -> None:
+    view = _open(ten)
+    _press(view, "G", "k", "k", "e")
+    assert view.edit and view.selected == "c7"
+    view.edit.draft.file.write_text("mine\n")
+    view.resize(60, 5, CELL)
+    view.finish_edit("")
+    assert view.selected == "c7"
+    assert any("mine" in line for line in _text(view))
+
+
+def test_e_says_why_there_is_nothing_to_edit(
+    path: Path, drafts: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    view = _open(path)
+    _press(view, "e")
+    assert view.edit is None  # no notebook yet
+    raw = nbformat.v4.new_raw_cell("x")
+    _save(path, raw, _code("a"))
+    view.poll()
+    _press(view, "g", "e")
+    assert view.edit is None and "cell 1 is raw" in _text(view)[-1]
+    monkeypatch.delenv("EDITOR")
+    _press(view, "j", "e")
+    assert view.edit is None and "no editor found" in _text(view)[-1]
+    monkeypatch.setenv("EDITOR", "x")
+    monkeypatch.setattr(editor, "_FOLDER", str(path.parent / "missing"))
+    _press(view, "e")
+    assert view.edit is None and "cannot write a file" in _text(view)[-1]
+
+
+# A program that does what it is told, a line at a time, and like vim has its own screen.
+_EDITOR = """
+import os, signal, sys
+signal.signal(signal.SIGINT, lambda *_: print("GOT-INT", flush=True))
+signal.signal(signal.SIGCONT, lambda *_: print("GOT-CONT", flush=True))
+with open(sys.argv[1]) as file:
+    print("EDITING", repr(file.read()), flush=True)
+for line in sys.stdin:
+    word, _, rest = line.strip().partition(" ")
+    if word == "write":
+        with open(sys.argv[1], "w") as file:
+            file.write(rest + "\\n")
+    elif word == "exit":
+        print("EXITING", flush=True)
+        sys.exit(int(rest))
+    print("DID", word, flush=True)
+"""
+
+
+@pytest.fixture
+def edit_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    """Make that the editor, and return the setup of a pane that keeps its files here."""
+    program, folder = tmp_path / "editor.py", tmp_path / "drafts"
+    program.write_text(_EDITOR)
+    folder.mkdir()
+    monkeypatch.setenv("EDITOR", f"{sys.executable} {program}")
+    return f"from zoshyt.viewer import editor; editor._FOLDER = {str(folder)!r}"
+
+
+def test_the_editor_has_the_terminal_and_the_pane_comes_back(
+    path: Path, start: Callable[..., Pane], edit_setup: str
+) -> None:
+    _save(path, _code("a", 1), _plot("p", _png()), _code("z", 1))
+    pane = start(path, edit_setup)
+    pane.wait_for(b"a=p")
+    pane.send(b"ejr")  # what came with it was not meant for the pane
+    pane.wait_for(b"EDITING 'a_0")
+    before = pane.output[: pane.output.index(b"EDITING")]
+    assert b"a=d,d=I" in before and before.index(b"a=d,d=I") < before.index(b"\x1b[?1049l")
+    pane.send(b"write mine\n")
+    pane.wait_for(b"DID write")
+    pane.size(70, 14)
+    pane.send(b"exit 0\n")
+    pane.wait_for(b"cell 1 saved")
+    pane.wait_for(b"\x1b[14;1H")
+    pane.wait_for(b"a=p")
+    after = pane.output[pane.output.index(b"EXITING") :]
+    assert after.index(b"\x1b[?1049h") < after.index(b"a=t,f=100") < after.index(b"a=p")
+    assert b"\x1b[?1000h" in after
+    assert b"cell 1/3" in pane.output
+    assert _sources(path)[0] == "mine"
+    pane.send(b"j")
+    pane.wait_for(b"cell 2/3")  # single keys again, without Enter
+    pane.send(b"q")
+    assert pane.wait_exit() == 0
+    assert b"settings restored: True" in pane.output
+
+
+def test_ctrl_c_and_ctrl_z_reach_only_the_editor(
+    ten: Path, start: Callable[..., Pane], edit_setup: str
+) -> None:
+    pane = start(ten, edit_setup)
+    pane.wait_for(b"cell 1/10")
+    pane.send(b"e")
+    pane.wait_for(b"EDITING")
+    pane.send(b"\x03")
+    pane.wait_for(b"GOT-INT")
+    pane.send(b"\x1a")
+    pane.wait_for(b"GOT-CONT")
+    pane.send(b"write mine\n")
+    pane.wait_for(b"DID write")
+    pane.send(b"exit 1\n")
+    pane.wait_for(b"your text: ")
+    assert _sources(ten)[0] == "c0_0\nc0_1\nc0_2"
+    pane.send(b"\x03")
+    assert pane.wait_exit() == 130  # the keys are the pane's again
+
+
+def test_the_pane_is_silent_while_the_editor_is_open_and_runs_go_on(
+    ten: Path, start: Callable[..., Pane], edit_setup: str
+) -> None:
+    ended = ten.with_name("ended")
+    run = f"""
+import pathlib, time
+from types import SimpleNamespace
+from zoshyt import kernel, store
+def execute(path, cell_id, stop):
+    time.sleep(1)
+    store.add_cell(path, "by the agent")
+    pathlib.Path({str(ended)!r}).touch()
+    return SimpleNamespace(outcome=kernel.Outcome.OK, outputs=[])
+kernel.execute = execute
+"""
+    pane = start(ten, f"{edit_setup}\n{run}")
+    pane.wait_for(b"cell 1/10")
+    pane.send(b"r")
+    pane.wait_for(b"running cell 1")
+    pane.send(b"je")
+    pane.wait_for(b"EDITING")
+    pane.output = b""
+    _wait_for(ended.exists)
+    time.sleep(0.5)
+    pane.send(b"size\n")  # an order that it only confirms
+    log = len(pane.log)
+    pane.wait_for(b"DID size")
+    assert b"\x1b" not in pane.log[log:]
+    pane.send(b"exit 0\n")
+    pane.wait_for(b"cell 1 done")
+    pane.wait_for(b"cell 2/11")
+
+
+def test_an_editor_that_cannot_start_leaves_the_pane_working(
+    ten: Path, start: Callable[..., Pane], monkeypatch: pytest.MonkeyPatch, edit_setup: str
+) -> None:
+    monkeypatch.setenv("VISUAL", "no-such-editor")
+    pane = start(ten, edit_setup)
+    pane.size(150, 11)
+    pane.wait_for(b"cell 1/10")
+    pane.send(b"e")
+    pane.wait_for(b"cannot start no-such-editor")
+    pane.send(b"j")
+    pane.wait_for(b"cell 2/10")
+    assert not list(ten.with_name("drafts").iterdir())
+
+
+@pytest.mark.parametrize("written", [False, True])
+@pytest.mark.parametrize("number", [signal.SIGTERM, signal.SIGHUP])
+def test_a_pane_that_is_ended_ends_the_editor_and_restores_the_terminal(
+    ten: Path, start: Callable[..., Pane], edit_setup: str, number: int, written: bool
+) -> None:
+    pane = start(ten, edit_setup)
+    pane.wait_for(b"cell 1/10")
+    pane.send(b"e")
+    pane.wait_for(b"EDITING")
+    if written:
+        pane.send(b"write mine\n")
+        pane.wait_for(b"DID write")
+    pane.process.send_signal(number)
+    assert pane.wait_exit() == 128 + number
+    assert b"settings restored: True" in pane.output
+    assert b"Traceback" not in pane.log
+    assert pane.log.rindex(b"\x1b[?1049l") > pane.log.rindex(b"\x1b[?1049h")
+    assert pane.log.rindex(b"\x1b[?25h") > pane.log.rindex(b"\x1b[?25l")
+    kept = [file.read_text() for file in ten.with_name("drafts").glob("*/*")]
+    assert kept == (["mine\n"] if written else [])
+    assert _sources(ten)[0] == "c0_0\nc0_1\nc0_2"

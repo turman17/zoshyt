@@ -4,7 +4,8 @@
 signals, lets the pane look for changes, and writes a frame only when the pane changed. `Runner`
 runs cells on threads of its own, which never touch the view: their outputs arrive through the file,
 and how they ended through a queue. Explanations of code arrive through the file too: a `Request`
-gets and saves some on its thread.
+gets and saves some on its thread. While an editor is open for a cell, the loop stands still and the
+threads go on.
 """
 
 import fcntl
@@ -24,7 +25,7 @@ from functools import partial
 from pathlib import Path
 from queue import Empty, SimpleQueue
 from types import FrameType
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 from nbformat import NotebookNode
 from rich.segment import Segment
@@ -34,6 +35,8 @@ from zoshyt import explain, store, updates
 from zoshyt.pictures import Pictures
 from zoshyt.selection import Publisher
 from zoshyt.text import plain
+from zoshyt.viewer import editor
+from zoshyt.viewer.editor import Draft, EditorError
 from zoshyt.viewer.kitty import Images, detect_background, detect_cell_size, detect_text_colour
 from zoshyt.viewer.layout import CellSize
 from zoshyt.viewer.pane import Pane, Sheet
@@ -57,6 +60,9 @@ _QUIT_SECONDS = 1.0
 # Then mouse buttons and wheel (1000), with coordinates as decimal numbers (1006).
 _ENTER = b"\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?1000h\x1b[?1006h"
 _LEAVE = b"\x1b[?1006l\x1b[?1000l\x1b[?2026l\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l"
+# Modes that an editor which did not end by itself may leave on: pasting as a block, mouse movement,
+# and other codes for the arrow keys and the number pad.
+_AFTER_EDITOR = b"\x1b[?2004l\x1b[?1002l\x1b[?1003l\x1b[?1l\x1b>"
 # Beside the running cell; each part is shown for `_TICK_SECONDS`.
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 _TICK_SECONDS = 0.1
@@ -81,6 +87,15 @@ class Report(NamedTuple):
     cell_id: str | None
     text: str
     mark: tuple[str, Style] | None = None  # to show beside the cell
+
+
+class Edit(NamedTuple):
+    """A cell that is open in the person's editor, and the text it had then."""
+
+    cell_id: str
+    source: str
+    argv: list[str]
+    draft: Draft
 
 
 class Job:
@@ -254,7 +269,9 @@ class View(Pane):
     """
 
     _ITEM = "cell"
-    _HINTS = "z open  c code  j/k cell  q quit  r run  ⏎ fold  i interrupt  ↑↓ scroll  g/G ends"
+    _HINTS = (
+        "z open  c code  j/k cell  q quit  r run  e edit  ⏎ fold  i interrupt  ↑↓ scroll  g/G ends"
+    )
     _NOTHING = "no plot or shortened output in view"
     needs_text_colour = True  # for formulas and diagrams, which can arrive later
 
@@ -265,6 +282,8 @@ class View(Pane):
         self._toggled: set[str] = set()  # these, by id, which are the other way round
         self._note = ""  # about the file; stays until the file is good again
         self._ended: Report | None = None  # the last run; the next key clears it
+        self.edit: Edit | None = None  # for the loop, which starts the editor and waits for it
+        self._kept = ""  # where a text is that was not saved; the next key clears it
         self._runner = Runner(path)
         self._publisher: Publisher | None = None
         self._step = 0  # of the mark beside the running cell
@@ -284,6 +303,8 @@ class View(Pane):
 
     def close(self) -> None:
         """Abandon the runs and stop counting as open; the process must end after this."""
+        if self.edit:
+            self.edit.draft.close()
         if self._request:
             self._request.cancel()
         if self._publisher:
@@ -305,13 +326,7 @@ class View(Pane):
 
     def poll(self) -> None:
         """Take in what the threads did and a changed file, and ask for explanations."""
-        for report in self._runner.reports():
-            if report.cell_id is None:
-                self._message = report.text
-            else:
-                self._runs.remove(report.cell_id)
-                self._message, self._ended = "", report
-            self.changed = True
+        self._take_reports()
         if self._formulas.poll():
             self._refresh()  # before the file is read: what is new there may be followed
         self._show_external()
@@ -320,11 +335,22 @@ class View(Pane):
         self._load_near()
         self._explain()
 
+    def _take_reports(self) -> None:
+        for report in self._runner.reports():
+            if report.cell_id is None:
+                self._message = report.text
+            else:
+                self._runs.remove(report.cell_id)
+                self._message, self._ended = "", report
+            self.changed = True
+
     def resize(self, columns: int, lines: int, cell: CellSize | None) -> None:
         super().resize(columns, lines, cell)
         self._load_near()
 
     def press(self, key: str) -> None:
+        if self._kept and not key.startswith("wheel"):  # which a trackpad also sends by accident
+            self._kept, self.changed = "", True
         super().press(key)
         self._load_near()
 
@@ -332,8 +358,11 @@ class View(Pane):
         super().click(row, column)
         self._load_near()
 
-    def _reload(self) -> None:
-        """Take in a changed file; on an error keep the last good notebook."""
+    def _reload(self, *, stay: bool = False) -> None:
+        """Take in a changed file; on an error keep the last good notebook.
+
+        With `stay`, new content at the end is not followed.
+        """
         try:
             info = self.path.stat()
             stamp = (info.st_mtime_ns, info.st_size, info.st_ino)
@@ -361,7 +390,7 @@ class View(Pane):
             for cell in nb.cells
             if cell.cell_type == "code" and cell.source.strip() and store.about(cell) is None
         }
-        follow = not first and self._at_bottom()
+        follow = not first and not stay and self._at_bottom()
         if self._nb is not None and _content(nb) == _content(self._nb):
             # Only explanations arrived.
             chosen = self._selected
@@ -385,6 +414,8 @@ class View(Pane):
             self._fold()
         elif key == "r":
             self._run()
+        elif key == "e":
+            self._edit()
         elif key == "i":
             self._message = "interrupting"
             self._runner.interrupt()
@@ -399,7 +430,7 @@ class View(Pane):
 
     def _state(self) -> tuple[object, ...]:
         folding = self._hidden, len(self._toggled)
-        return *super()._state(), self._ended, *folding, len(self._runs)
+        return *super()._state(), self._ended, *folding, len(self._runs), self.edit
 
     # Layout
 
@@ -580,6 +611,60 @@ class View(Pane):
             ]
         return rows
 
+    # Editing
+
+    def _edit(self) -> None:
+        """Get everything ready for the loop to open the selected cell in the editor."""
+        if self._nb is None:
+            return
+        cell = self._nb.cells[self._selected]
+        ending = {"code": "py", "markdown": "md"}.get(cell.cell_type)
+        if ending is None:
+            self._message = f"{self._name(cell.id)} is {cell.cell_type}; it cannot be edited here"
+            return
+        try:
+            argv = editor.command()
+            draft = Draft(cell.source, f"cell-{self._selected + 1}.{ending}")
+        except EditorError as e:
+            self._message = str(e)
+            return
+        self.edit = Edit(cell.id, cell.source, argv, draft)
+
+    def finish_edit(self, problem: str) -> None:
+        """Save what was written in the editor, or say where it is kept if that cannot be.
+
+        With a `problem` of the editor, nothing is saved.
+        """
+        if self.edit is None:
+            return
+        (cell_id, source, _, draft), self.edit = self.edit, None
+        self._take_reports()  # of runs that ended meanwhile, which would replace the message
+        done = ""
+        try:
+            if not problem:
+                text = draft.text()
+                if text == source:
+                    done = "not changed"
+                elif store.replace_source(self.path, cell_id, text, expected=source):
+                    done = "saved"
+        except EditorError as e:
+            problem = str(e)
+        except (store.NotebookError, OSError, ValueError) as e:  # the last: text that is no Unicode
+            problem = _reason(e, self.path)
+        self._reload(stay=True)
+        if cell_id in self._ids and cell_id != self.selected:
+            self._select(self._ids.index(cell_id))
+        if done:
+            draft.remove()
+            self._message = f"{self._name(cell_id)} {done}"
+        else:
+            is_there = cell_id in self._ids
+            what = f"{self._name(cell_id)} changed" if is_there else "the cell was deleted"
+            self._message = problem or f"{what} meanwhile"
+            if kept := draft.close():
+                self._kept = f"your text: {kept}"
+        self.changed = True
+
     # Opened outputs
 
     def _full(self, output: Output) -> Full:
@@ -618,10 +703,12 @@ class View(Pane):
 
     def _news(self) -> list[str]:
         ended, explaining = self._end_state(), self._explain_state()
-        return [self._run_state(), ended, *super()._news(), explaining, self._note]
+        return [self._kept, self._run_state(), ended, *super()._news(), explaining, self._note]
 
     def _urgent(self) -> list[str]:
-        """In a narrow pane, how the run ended matters more than where we are."""
+        """In a narrow pane, a text to rescue and how the run ended matter more than the place."""
+        if self._kept:
+            return [self._kept, self._message, self._end_state()]
         return [self._end_state(), self._run_state()] if self._ended else []
 
 
@@ -807,14 +894,20 @@ def open_pane(make: Callable[[], Pane], command: str) -> int:
     with _signals() as (wake_fd, caught):
         view = make()
         try:
-            with _terminal(in_fd, out_fd, images):
-                return _loop(view, images, in_fd, out_fd, wake_fd, caught)
+            with _terminal(in_fd, out_fd, images) as saved:
+                return _loop(view, images, in_fd, out_fd, wake_fd, caught, saved)
         finally:
             view.close()
 
 
 def _loop(
-    view: Pane, images: Images, in_fd: int, out_fd: int, wake_fd: int, caught: set[int]
+    view: Pane,
+    images: Images,
+    in_fd: int,
+    out_fd: int,
+    wake_fd: int,
+    caught: set[int],
+    saved: list[Any],
 ) -> int:
     keys, check = Keys(), updates.Check()
     cell, typed = detect_cell_size(in_fd, out_fd)
@@ -833,11 +926,7 @@ def _loop(
             return 128 + min(stop)
         if signal.SIGWINCH in caught:
             caught.discard(signal.SIGWINCH)
-            # The font size may have changed too. Without image support, asking takes 0.5 s.
-            if view.cell:
-                cell, more = detect_cell_size(in_fd, out_fd)
-                typed += more
-            _fit_terminal(view, out_fd, cell or view.cell)
+            typed += _refit(view, in_fd, out_fd)
         if time.monotonic() >= next_poll:
             view.poll()
             if news := check.take():
@@ -874,6 +963,37 @@ def _loop(
                 view.click(*event)
             else:
                 view.press(event)
+            if isinstance(view, View) and view.edit:
+                problem = _run_editor(view.edit, images, in_fd, out_fd, caught, saved)
+                if not caught & _QUIT_SIGNALS:
+                    # Only the editor was told about a new size.
+                    typed = _refit(view, in_fd, out_fd)
+                    view.finish_edit(problem)
+                    next_poll = 0.0
+                break  # keys typed after this one were for the editor
+
+
+def _run_editor(
+    edit: Edit, images: Images, in_fd: int, out_fd: int, caught: set[int], saved: list[Any]
+) -> str:
+    """Lend the terminal to the editor, as it was before the pane. Return what went wrong, if any.
+
+    If the pane has to end meanwhile, so does the editor, and `_terminal` does the rest.
+    """
+    _write(out_fd, images.clear() + _LEAVE)  # so every image is sent again afterwards
+    termios.tcsetattr(in_fd, termios.TCSADRAIN, saved)
+    try:
+        stopped = partial(caught.intersection, _QUIT_SIGNALS)
+        code = editor.run(edit.argv, edit.draft.file, in_fd, stopped)
+        problem = f"not saved: the editor ended with {code}" if code else ""
+    except EditorError as e:
+        problem = str(e)
+    with suppress(OSError):  # the terminal may be gone
+        _write(out_fd, _AFTER_EDITOR)
+    if not caught & _QUIT_SIGNALS:
+        tty.setcbreak(in_fd)
+        _write(out_fd, _ENTER)
+    return problem
 
 
 def _shade(background: tuple[int, int, int]) -> str:
@@ -904,6 +1024,16 @@ def _hex(colour: tuple[int, int, int]) -> str:
     return "#" + "".join(f"{part:02x}" for part in colour)
 
 
+def _refit(view: Pane, in_fd: int, out_fd: int) -> bytes:
+    """Lay out for the terminal's size now. Return other input that arrived meanwhile."""
+    cell, typed = view.cell, b""
+    # The font size may have changed too. Without image support, asking takes 0.5 s.
+    if cell:
+        cell, typed = detect_cell_size(in_fd, out_fd)
+    _fit_terminal(view, out_fd, cell or view.cell)
+    return typed
+
+
 def _fit_terminal(view: Pane, out_fd: int, cell: CellSize | None) -> None:
     size = os.get_terminal_size(out_fd)
     view.resize(size.columns or 80, size.lines or 24, cell)
@@ -924,13 +1054,16 @@ def _write(fd: int, data: bytes) -> None:
 
 
 @contextmanager
-def _terminal(in_fd: int, out_fd: int, images: Images) -> Iterator[None]:
-    """Use the alternate screen without line input, and put everything back at the end."""
+def _terminal(in_fd: int, out_fd: int, images: Images) -> Iterator[list[Any]]:
+    """Use the alternate screen without line input, and put everything back at the end.
+
+    Yields the settings that the terminal had before.
+    """
     saved = termios.tcgetattr(in_fd)
     try:
         tty.setcbreak(in_fd)
         _write(out_fd, _ENTER)
-        yield
+        yield saved
     finally:
         # The terminal may be gone already.
         with suppress(OSError):

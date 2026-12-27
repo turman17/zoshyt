@@ -4,6 +4,7 @@ import base64
 import io
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -13,7 +14,7 @@ from pathlib import Path
 
 import pytest
 from PIL import Image, ImageColor
-from test_app import Pane
+from test_app import _EDITOR, Pane
 
 from zoshyt import feed, kernel, selection, store
 
@@ -24,6 +25,14 @@ WATCH = OPEN.replace("'open'", "'watch'")
 SLEEP = "import time\nprint('be' + 'gun', flush=True)\ntime.sleep(60)"
 CODE = "first_value = 1\nsecond_value = 2"
 ABOUT = "Keeps two small numbers for later."
+
+
+@pytest.fixture(autouse=True)
+def program(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """No test may open the real editor; this one does what it is told, a line at a time."""
+    program = tmp_path / "editor.py"
+    program.write_text(_EDITOR)
+    monkeypatch.setenv("VISUAL", f"{sys.executable} {program}")
 
 
 @pytest.fixture
@@ -244,6 +253,55 @@ def test_quitting_never_loses_a_kernel_that_was_just_launched(
     pane.send(b"q")
     assert_clean_exit(pane, 0)
     assert kernel.stop(path)
+
+
+def test_a_cell_is_edited_by_hand_while_the_agent_works(
+    path: Path, start: Callable[..., Pane]
+) -> None:
+    begun, go = path.with_name("begun"), path.with_name("go")
+    wait = f"import pathlib, time\npathlib.Path({str(begun)!r}).touch()\n"
+    wait += f"while not pathlib.Path({str(go)!r}).exists():\n    time.sleep(0.01)\nprint('ran on')"
+    store.add_cell(path, wait)
+    store.add_cell(path, "x = 1")
+    pane = start(path)
+    pane.send(b"r")
+    wait_for_file(begun)
+    pane.send(b"je")
+    pane.wait_for(b"EDITING 'x = 1")
+    go.touch()  # the run ends and saves its output while the editor is open
+    wait_until(lambda: "ran on" in str(store.load(path).cells[0].outputs), 20)
+    assert zoshyt("add", path, "--run", stdin="print('from the agent')")[0] == 0
+    pane.send(b"write print(6 * 7)\n")
+    pane.wait_for(b"DID write")
+    pane.send(b"exit 0\n")
+    pane.wait_for(b"cell 2 saved")
+    pane.wait_for(b"cell 2/3")
+    cells = store.load(path).cells
+    assert cells[1].source == "print(6 * 7)"
+    assert [cell.outputs[0].text for cell in (cells[0], cells[2])] == [
+        "ran on\n",
+        "from the agent\n",
+    ]
+    pane.send(b"r")
+    pane.wait_for(b"cell 2 done")
+    assert store.load(path).cells[1].outputs[0].text == "42\n"
+
+    pane.send(b"e")
+    pane.wait_for(b"EDITING")
+    assert zoshyt("edit", path, "2", stdin="y = 2")[0] == 0
+    pane.send(b"write mine\n")
+    pane.wait_for(b"DID write")
+    pane.send(b"exit 0\n")
+    status = screen_with(pane, b"your text: ")
+    kept = Path(re.search(rb"your text: (/tmp/zoshyt-\S+/cell-2\.py)", status)[1].decode())
+    try:
+        assert kept.read_text() == "mine\n"
+    finally:
+        shutil.rmtree(kept.parent)
+    assert store.load(path).cells[1].source == "y = 2"
+    pane.log = pane.log[pane.log.rindex(b"\x1b[?1049h") :]  # each editor left and came back
+    pane.send(b"q")
+    assert_clean_exit(pane, 0)
 
 
 @pytest.fixture

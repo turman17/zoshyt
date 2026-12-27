@@ -94,7 +94,7 @@ class Edit(NamedTuple):
 
     cell_id: str
     source: str
-    among: list[str]  # the texts of all cells then
+    only_in: NotebookNode | None  # the notebook then, if the id alone could mean another cell now
     argv: list[str]
     draft: Draft
 
@@ -295,6 +295,7 @@ class View(Pane):
         self._problem = ""  # why no more is asked for; stays until code is shown or hidden
         self._stamp: tuple[int, int, int] | None = None
         self._nb: NotebookNode | None = None
+        self._places: set[str] = set()  # ids that are not in the file
         self._pictures = Pictures()  # which starts no helper until one is drawn
         self._formulas = Formulas(self._pictures)
         self._near: set[str] = set()  # the cells whose pictures are drawn
@@ -367,7 +368,7 @@ class View(Pane):
             stamp = (info.st_mtime_ns, info.st_size, info.st_ino)
             if stamp == self._stamp:
                 return
-            nb = store.load(self.path)
+            nb, places = store.load_with_places(self.path)
         except (OSError, store.NotebookError) as e:
             self._stamp = None  # try again at the next poll, even if the file looks the same
             if not isinstance(e, FileNotFoundError):
@@ -382,7 +383,7 @@ class View(Pane):
             return
         # A notebook that was there from the start opens at the top.
         first = self._nb is None and not self._note
-        self._stamp, self._note = stamp, ""
+        self._stamp, self._places, self._note = stamp, places, ""
         now = time.monotonic()
         self._unexplained = {
             (cell.id, cell.source): self._unexplained.get((cell.id, cell.source), now)
@@ -627,8 +628,10 @@ class View(Pane):
         except EditorError as e:
             self._message = str(e)
             return
-        sources = [c.source for c in self._nb.cells]
-        self.edit = Edit(cell.id, cell.source, sources, argv, draft)
+        # Without an id in the file, the text tells which cell it is, unless there are twins.
+        twins = [c for c in self._nb.cells if c.source == cell.source]
+        only_in = self._nb if cell.id in self._places and len(twins) > 1 else None
+        self.edit = Edit(cell.id, cell.source, only_in, argv, draft)
 
     def finish_edit(self, problem: str) -> None:
         """Save what was written in the editor, or say where it is kept if that cannot be.
@@ -637,7 +640,7 @@ class View(Pane):
         """
         if self.edit is None:
             return
-        (cell_id, source, among, _, draft), self.edit = self.edit, None
+        (cell_id, source, only_in, _, draft), self.edit = self.edit, None
         self._take_reports()  # of runs that ended meanwhile, which would replace the message
         done = ""
         try:
@@ -645,7 +648,9 @@ class View(Pane):
                 text = draft.text()
                 if text == source:
                     done = "not changed"
-                elif store.replace_source(self.path, cell_id, text, expected=source, among=among):
+                elif store.replace_source(
+                    self.path, cell_id, text, expected=source, only_in=only_in
+                ):
                     done = "saved"
         except EditorError as e:
             problem = str(e)
@@ -710,7 +715,7 @@ class View(Pane):
         if self._kept:
             where = self._kept
             short = re.sub(r"/cell-\d+\.\w+$", "", where.removeprefix("your text: "))
-            if len(where) >= self._columns > len(short):
+            if len(where) + 2 > self._columns > len(short):  # with a space before, `…` after
                 where = short  # the folder is enough to find it
             return [where, self._message, self._end_state()]
         return [self._end_state(), self._run_state()] if self._ended else []

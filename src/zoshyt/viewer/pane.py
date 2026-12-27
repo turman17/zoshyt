@@ -141,8 +141,6 @@ class Sheet(NamedTuple):
 
     def external_at(self, row: int, columns: int, rows: int) -> External | None:
         """The picture to open elsewhere that is on this row of the pane."""
-        if row >= rows:
-            return None  # the status line
         row += self.within(columns, rows).row  # a text with pictures has no head
         return next((picture for place, picture in self.full.external if row in place), None)
 
@@ -316,8 +314,10 @@ class Pane:
     def click(self, row: int, column: int) -> None:
         """Handle a left click on this terminal line and column."""
         before = self._state()
-        if self._sheet and (
-            picture := self._sheet.external_at(row, self._columns, self._pane_rows)
+        if (
+            self._sheet
+            and row < self._lines - 1  # not the status line
+            and (picture := self._sheet.external_at(row, self._columns, self._pane_rows))
         ):
             self._clear_news()
             self._external = picture
@@ -445,14 +445,18 @@ class Pane:
         self._selected = min(max(self._selected, first), last)
 
     def _move(self, way: int) -> None:
-        """Go to the next item, or the previous one, once all of this one was in view."""
+        """Go to the next item, or the previous one, but first through all of a tall one."""
         start, end = self._extent(self._selected)
+        is_tall = end - start > self._pane_rows
         end -= self._pane_rows  # where its last row is at the bottom
-        if way > 0 and self.scroll < end:
+        if is_tall and way > 0 and self.scroll < end:
             self._scroll_to(min(self.scroll + _WHEEL_ROWS, end))
-        elif way < 0 and self.scroll > start:
+        elif is_tall and way < 0 and self.scroll > start:
             self._scroll_to(max(self.scroll - _WHEEL_ROWS, start))
-        elif 0 <= self._selected + way < len(self._ids):
+        elif not 0 <= self._selected + way < len(self._ids):
+            if not is_tall:
+                self._select(self._selected)  # show all of the first or last one
+        else:
             self._select(self._selected + way)
             start, end = self._extent(self._selected)
             if way < 0 and end - start > self._pane_rows:

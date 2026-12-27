@@ -23,7 +23,6 @@ from zoshyt.text import plain
 
 # How often a change is tried to be saved while another program changes the file.
 _TRIES = 5
-_DERIVED_ID = re.compile(r"cell-\d+x*")  # as `_fill_cell_ids` makes them
 _DIRECTIONS = re.compile(r"[\u202a-\u202e\u2066-\u2069]")  # they reorder the text around them
 
 
@@ -37,6 +36,11 @@ def load(path: str | Path) -> NotebookNode:
     Never writes. Ids missing from the file are filled in, the same way on every load.
     Raises NotebookError if the file is missing, half-written or not a valid notebook.
     """
+    return load_with_places(path)[0]
+
+
+def load_with_places(path: str | Path) -> tuple[NotebookNode, set[str]]:
+    """Like `load`; also return the ids that are not in the file, so only say where a cell is."""
     try:
         text = Path(path).read_text(encoding="utf-8")
     except FileNotFoundError:
@@ -54,11 +58,11 @@ def load(path: str | Path) -> NotebookNode:
     if nb.get("nbformat") != 4:
         raise NotebookError(f"{path}: not a version 4 notebook; convert it with Jupyter first")
     try:
-        _fill_cell_ids(nb)
+        places = _fill_cell_ids(nb)
     except (AttributeError, KeyError, TypeError) as e:
         raise NotebookError(f"{path}: not a valid notebook") from e
     _validate(path, nb)
-    return nb
+    return nb, places
 
 
 def cell_at(path: str | Path, nb: NotebookNode, number: int) -> NotebookNode:
@@ -114,13 +118,18 @@ def edit_cell(path: str | Path, number: int, source: str, *, about: str | None =
 
 
 def replace_source(
-    path: str | Path, cell_id: str, source: str, *, expected: str, among: Sequence[str] = ()
+    path: str | Path,
+    cell_id: str,
+    source: str,
+    *,
+    expected: str,
+    only_in: NotebookNode | None = None,
 ) -> bool:
     """Replace the source of the cell with this id, wherever it is now, and clear its old output.
 
     Returns False and writes nothing if the cell is gone or no longer has the `expected` source.
-    `among` is the source of every cell when the caller got that one. An id that was missing in the
-    file is only a place there: if several cells had this source, nothing may have changed since.
+    With `only_in`, the cells must also be the same as in that notebook. This is for an id that only
+    says where the cell was.
     The caller had that for a while, so like `set_abouts` this never undoes a write by a program
     that does not use our lock.
     """
@@ -131,8 +140,7 @@ def replace_source(
             cell = next((c for c in nb.cells if c.id == cell_id), None)
             if cell is None or cell.source not in (expected, source):
                 return False
-            is_place = _DERIVED_ID.fullmatch(cell_id) and among.count(expected) > 1
-            if is_place and [c.source for c in nb.cells] != list(among):
+            if only_in is not None and nb.cells != only_in.cells:
                 return False
             if cell.source == source:
                 return True  # somebody made the same change, and may have run it
@@ -258,8 +266,9 @@ def _new_notebook() -> NotebookNode:
     return new_notebook(metadata={"kernelspec": kernelspec, "language_info": {"name": "python"}})
 
 
-def _fill_cell_ids(nb: NotebookNode) -> None:
-    """Give cells with a missing or repeated id one derived from their position."""
+def _fill_cell_ids(nb: NotebookNode) -> set[str]:
+    """Give cells with a missing or repeated id one derived from their position. Return those."""
+    derived = set()
     nb.nbformat_minor = max(nb.nbformat_minor, 5)
     taken = {cell.get("id") for cell in nb.cells}
     seen = set()
@@ -270,7 +279,9 @@ def _fill_cell_ids(nb: NotebookNode) -> None:
                 new_id += "x"
             cell.id = new_id
             taken.add(new_id)
+            derived.add(new_id)
         seen.add(cell.id)
+    return derived
 
 
 def _validate(path: str | Path, nb: NotebookNode) -> None:

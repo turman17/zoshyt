@@ -771,6 +771,18 @@ def test_arrows_go_from_cell_to_cell(ten: Path) -> None:
     assert seen == [*ids[1:], "c9", *ids[8::-1], "c0"]
 
 
+def test_arrows_leave_a_short_cell_that_is_partly_in_view_at_once(ten: Path) -> None:
+    view = _open(ten)
+    _press(view, "row")
+    view.click(8, 10)  # cell 3, whose last row is below the view
+    _press(view, "down")
+    assert view.selected == "c3"
+    _press(view, "g", "wheeldown", "wheeldown", "pagedown", "up")
+    before = view.selected
+    _press(view, "up")
+    assert view._ids.index(view.selected) == view._ids.index(before) - 1
+
+
 def test_arrows_show_all_of_a_tall_cell_before_they_leave_it(path: Path) -> None:
     _save(path, _code("a", 1), _code("tall", 25), _code("b", 1))
     view = _open(path)
@@ -3072,29 +3084,50 @@ def test_where_a_text_was_kept_fits_a_narrow_pane_and_stays_until_a_key(
     assert "your text" not in _text(view)[-1]
 
 
-@pytest.mark.parametrize("deleted", [False, True])
+@pytest.mark.parametrize("change", ["", "deleted", "swapped"])
 def test_a_text_never_replaces_a_twin_in_a_notebook_without_ids(
-    path: Path, drafts: Path, deleted: bool
+    path: Path, drafts: Path, change: str
 ) -> None:
     """There an id is only a place, so after a deletion the next cell has it."""
 
-    def save(*sources: str) -> None:
-        nb = new_notebook(cells=[new_code_cell(source) for source in sources])
+    def save(*names: str) -> None:
+        cells = [
+            new_code_cell(name.rstrip("12"), outputs=[new_output("stream", text=name)])
+            for name in names
+        ]
+        nb = new_notebook(cells=cells)
         nb.nbformat_minor = 4
         for cell in nb.cells:
             del cell["id"]
         nbformat.write(nb, path)
 
-    save("same", "same", "other")
+    save("same1", "same2", "other")
     view = _open(path)
     _press(view, "e")
     assert view.edit
     view.edit.draft.file.write_text("mine\n")
-    if deleted:
-        save("same", "other")
+    if change:
+        save(*{"deleted": ["same2", "other"], "swapped": ["same2", "same1", "other"]}[change])
+    before = path.read_bytes()
     view.finish_edit("")
-    assert _sources(path) == (["same", "other"] if deleted else ["mine", "same", "other"])
-    assert len(list(drafts.glob("*/cell-1.py"))) == deleted
+    if change:
+        assert path.read_bytes() == before
+    else:
+        assert _sources(path) == ["mine", "same", "other"]
+    assert len(list(drafts.glob("*/cell-1.py"))) == bool(change)
+
+
+def test_twins_with_ids_are_told_apart_even_by_ids_like_places(path: Path, drafts: Path) -> None:
+    first, second = _code("cell-1", 1), _code("cell-2", 1)
+    second.source = first.source
+    _save(path, first, second, _code("other", 1))
+    view = _open(path)
+    _press(view, "e")
+    assert view.edit
+    view.edit.draft.file.write_text("mine\n")
+    store.edit_cell(path, 3, "by the agent")
+    view.finish_edit("")
+    assert _sources(path) == ["mine", second.source, "by the agent"]
 
 
 def test_changes_to_other_cells_meanwhile_are_kept(path: Path, drafts: Path) -> None:

@@ -39,7 +39,7 @@ class FeedView(Pane):
     """A pane with the cards of a feed."""
 
     _ITEM = "card"
-    _HINTS = "z open  j/k card  q quit  ↑↓ scroll  g/G ends"
+    _HINTS = "z open  ↑↓ card  q quit  g/G ends"
     needs_text_colour = True
 
     def __init__(self, folder: Path) -> None:

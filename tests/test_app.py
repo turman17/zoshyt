@@ -12,6 +12,7 @@ import threading
 import time
 import zlib
 from collections.abc import Callable, Iterator
+from itertools import pairwise
 from pathlib import Path
 
 import nbformat
@@ -107,8 +108,12 @@ def _text(view: View) -> list[str]:
 
 
 def _press(view: View, *keys: str) -> None:
+    """Press keys. "row" is none: it scrolls the page by one row, to test places exactly."""
     for key in keys:
-        view.press(key)
+        if key == "row":
+            view._scroll_to(view.scroll + 1)
+        else:
+            view.press(key)
 
 
 @pytest.fixture(autouse=True)
@@ -287,7 +292,7 @@ def test_scrolling_stops_at_both_ends(ten: Path) -> None:
     view = _open(ten)
     _press(view, "up")
     assert view.scroll == 0
-    _press(view, "down", "down")
+    _press(view, "row", "row")
     assert view.scroll == 2
     _press(view, *["pagedown"] * 9)
     assert view.scroll == 39 - 10
@@ -478,7 +483,7 @@ def test_follows_when_everything_fits(path: Path) -> None:
 
 def test_keeps_its_place_when_cells_are_added_below(ten: Path) -> None:
     view = _open(ten)
-    _press(view, "down", "down")
+    _press(view, "row", "row")
     before = _text(view)[:-1]
     _save(ten, *(_code(f"c{i}") for i in range(12)))
     view.poll()
@@ -489,7 +494,7 @@ def test_keeps_its_place_when_cells_are_added_below(ten: Path) -> None:
 @pytest.mark.parametrize("steps", [12, 13, 15])
 def test_keeps_its_place_when_cells_above_change(ten: Path, steps: int) -> None:
     view = _open(ten)
-    _press(view, *["down"] * steps)
+    _press(view, *["row"] * steps)
     before = [line[4:] for line in _text(view)[:-1]]
     _save(ten, _code("new"), _code("c0", 9), *(_code(f"c{i}") for i in range(2, 10)))
     view.poll()
@@ -498,7 +503,7 @@ def test_keeps_its_place_when_cells_above_change(ten: Path, steps: int) -> None:
 
 def test_keeps_its_place_when_the_cell_cut_by_the_top_edge_grows_above(ten: Path) -> None:
     view = _open(ten)
-    _press(view, *["down"] * 14)
+    _press(view, *["row"] * 14)
     assert "c4_0" in _text(view)[2]
     changed = _code("c3")
     changed.source = "x\ny\nz\n" + changed.source
@@ -516,7 +521,7 @@ def test_output_growing_below_does_not_move_the_text_being_read(path: Path) -> N
 
     _save(path, *cells(10))
     view = _open(path)
-    _press(view, *["down"] * 5)
+    _press(view, *["row"] * 5)
     top = _text(view)[0]
     _save(path, *cells(20))
     view.poll()
@@ -591,7 +596,7 @@ def test_only_real_changes_ask_for_a_new_frame(ten: Path) -> None:
 
 def test_resize_keeps_the_top_cell(ten: Path) -> None:
     view = _open(ten)
-    _press(view, *["down"] * 12)
+    _press(view, *["row"] * 12)
     view.resize(30, 8, CELL)
     text = _text(view)
     assert len(text) == 8
@@ -636,7 +641,7 @@ def test_plots_scroll_with_the_text(path: Path) -> None:
     view = _open(path)
     [(png, column, part)] = view.plots()
     assert (png, column, part.row) == (_png(), 4, 2)
-    _press(view, "down", "down", "down")
+    _press(view, "row", "row", "row")
     [(_, _, part)] = view.plots()
     assert part.row == 0
     assert part.y > 0
@@ -730,7 +735,7 @@ def test_a_frame_is_synchronized_with_text_before_images(path: Path) -> None:
 def test_z_opens_a_long_table_and_its_head_stays_in_view(path: Path) -> None:
     _save(path, _code("a", 2), _table("t", 100))
     view = _open(path)
-    _press(view, "down", "z")
+    _press(view, "row", "z")
     text = _text(view)
     assert text[0].split() == ["head0", "value"]
     assert [row.split()[0] for row in text[2:-1]] == [f"n{i}" for i in range(8)]
@@ -746,13 +751,45 @@ def test_z_opens_a_long_table_and_its_head_stays_in_view(path: Path) -> None:
 def test_an_opened_text_closes_at_the_same_place(path: Path, key: str) -> None:
     _save(path, _code("a", 9), _printed("p", _numbered(50)), _code("b", 30))
     view = _open(path)
-    _press(view, "j", "down", "down")
+    _press(view, "j", "row", "row")
     before = view.lines()
     _press(view, "z")
     assert view.opened
     _press(view, "G", "l", key)
     assert not view.opened
     assert view.lines() == before
+
+
+def test_arrows_go_from_cell_to_cell(ten: Path) -> None:
+    view = _open(ten)
+    seen = []
+    for key in ["down"] * 10 + ["up"] * 10:
+        _press(view, key)
+        seen.append(view.selected)
+        assert any("▌" in line for line in _text(view)[:-1])  # the cell is in view
+    ids = [f"c{i}" for i in range(10)]
+    assert seen == [*ids[1:], "c9", *ids[8::-1], "c0"]
+
+
+def test_arrows_show_all_of_a_tall_cell_before_they_leave_it(path: Path) -> None:
+    _save(path, _code("a", 1), _code("tall", 25), _code("b", 1))
+    view = _open(path)
+    _press(view, "down")
+    tops = [view.scroll]
+    while view.selected == "tall":
+        _press(view, "down")
+        tops.append(view.scroll)
+    assert view.selected == "b"
+    assert tops[0] == 2  # its first row
+    assert all(0 < after - before <= 3 for before, after in pairwise(tops[:-1]))
+    bottom = 2 + 25 - 10
+    assert bottom in tops
+    _press(view, "up")
+    assert (view.selected, view.scroll) == ("tall", bottom)
+    while view.selected == "tall":
+        assert 2 <= view.scroll
+        _press(view, "up")
+    assert (view.selected, view.scroll) == ("a", 0)
 
 
 def test_an_opened_text_scrolls_up_and_down(path: Path) -> None:
@@ -818,7 +855,7 @@ def test_z_opens_the_first_output_in_view_and_selects_its_cell(path: Path) -> No
     assert "cell 2/3" in _text(view)[-1]
     _press(view, "z")
     view.resize(60, 11, CELL)
-    _press(view, "g", *["down"] * 27, "z")
+    _press(view, "g", *["row"] * 27, "z")
     assert _text(view)[0] == "second 0"
 
 
@@ -917,7 +954,7 @@ def test_an_opened_output_closes_at_the_same_place_after_resizes(
 ) -> None:
     _save(path, _code("a", 9), _code("b", 1), _printed("p", _numbered(50)), _code("c", 1))
     view = _open(path, lines=18)
-    _press(view, *["down"] * down, "z")
+    _press(view, *["row"] * down, "z")
     assert view.opened
     _press(view, "z")
     before = view.lines()
@@ -1213,7 +1250,7 @@ def test_the_wheel_scrolls_three_rows(ten: Path) -> None:
 
 def test_a_click_selects_without_moving_the_view(ten: Path) -> None:
     view = _open(ten, lines=12)
-    _press(view, "down", "down")
+    _press(view, "row", "row")
     view.changed = False
     view.click(10, 20)  # the last row in view, where only the start of cell 4 is visible
     assert view.changed
@@ -1865,7 +1902,7 @@ def test_a_failure_is_shown_and_not_tried_again_until_c(ten: Path, claude: FakeC
     _press(view, "c")
     _status_with(view, "claude is not logged in")
     assert _idle(view)
-    _press(view, "down", "j")  # reading on must not hide the reason
+    _press(view, "row", "j")  # reading on must not hide the reason
     _save(ten, _code("new"))
     _poll_for(view, 0.4)
     assert "claude is not logged in" in _text(view)[-1]
@@ -2021,7 +2058,7 @@ def test_a_long_output_does_not_move_when_its_cell_is_explained(
     _save(path, _printed("p", _numbered(28)), _code("q"))
     view = _open(path)
     claude.may_answer.clear()
-    _press(view, "c", *["down"] * 6)
+    _press(view, "c", *["row"] * 6)
     before = _text(view)[:-1]
     assert "line 4" in before[0]
     claude.may_answer.set()
@@ -2161,7 +2198,7 @@ def test_formulas_above_the_view_do_not_move_it(path: Path, formulas: FakePictur
     text = "\n\n".join(["$$x$$", *(f"line {i}" for i in range(20)), "$$y$$", "end"])
     _save(path, _words("m", text), _code("c", 30))
     view = _open(path)
-    _press(view, *["down"] * 36)
+    _press(view, *["row"] * 36)
     top = _text(view)[0]
     assert "line" in top
     formulas.add("x", 5)
@@ -2210,7 +2247,7 @@ def test_a_run_and_a_formula_that_arrive_together_keep_the_place(
     text = "\n\n".join(["$$x$$", *(f"line {i}" for i in range(20))])
     _save(path, _words("m", text), _printed("p", "one"))
     view = _open(path)
-    _press(view, *["down"] * 12)
+    _press(view, *["row"] * 12)
     top = _text(view)[0]
     formulas.add("x", 6)
     _save(path, _words("m", text), _printed("p", _numbered(20)))
@@ -2399,6 +2436,7 @@ def test_a_real_diagram_in_a_notebook(path: Path) -> None:
 
 _START = """
 import fcntl, sys, termios
+from itertools import pairwise
 from pathlib import Path
 fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 from zoshyt.viewer import app

@@ -192,8 +192,9 @@ A notebook is a standard `.ipynb` file, and all commands share one live Python k
 
 | Key | Action |
 |---|---|
-| `j` / `k` | next / previous cell |
-| `↑` `↓` `PgUp` `PgDn` | scroll |
+| `↓` / `↑` | next / previous cell; one that is taller than the pane is scrolled through first |
+| `j` / `k` | next / previous cell, always at once |
+| `PgUp` `PgDn` | scroll |
 | `g` / `G` | top / bottom |
 | `r` | run the selected cell; further cells wait their turn. A mark turns beside the running cell, `*` is beside those that wait, and `✓` or `✗` shows how the last one ended until the next key |
 | `i` | cancel your first `r` that has not begun; otherwise interrupt the running cell, also one that a command started |

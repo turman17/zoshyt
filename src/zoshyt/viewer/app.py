@@ -269,9 +269,7 @@ class View(Pane):
     """
 
     _ITEM = "cell"
-    _HINTS = (
-        "z open  c code  j/k cell  q quit  r run  e edit  ⏎ fold  i interrupt  ↑↓ scroll  g/G ends"
-    )
+    _HINTS = "z open  c code  ↑↓ cell  q quit  r run  e edit  ⏎ fold  i interrupt  g/G ends"
     _NOTHING = "no plot or shortened output in view"
     needs_text_colour = True  # for formulas and diagrams, which can arrive later
 

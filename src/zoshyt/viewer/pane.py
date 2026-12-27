@@ -170,7 +170,7 @@ class Pane:
     # What the status line calls an item, the keys it lists, and its answer if `z` finds nothing.
     # A narrow pane shows only the first keys.
     _ITEM = "item"
-    _HINTS = "z open  j/k item  q quit  ↑↓ scroll  g/G ends"
+    _HINTS = "z open  ↑↓ item  q quit  g/G ends"
     _NOTHING = "nothing to open in view"
     needs_text_colour = False  # whether to ask the terminal for `text_colour`, which takes time
 
@@ -354,9 +354,9 @@ class Pane:
             case "k":
                 self._select(self._selected - 1)
             case "up":
-                self._scroll_to(self.scroll - 1)
+                self._move(-1)
             case "down":
-                self._scroll_to(self.scroll + 1)
+                self._move(1)
             case "wheelup":
                 self._scroll_to(self.scroll - _WHEEL_ROWS)
             case "wheeldown":
@@ -441,6 +441,20 @@ class Pane:
             return
         first, last = self._seen()
         self._selected = min(max(self._selected, first), last)
+
+    def _move(self, way: int) -> None:
+        """Go to the next item, or the previous one, once all of this one was in view."""
+        start, end = self._extent(self._selected)
+        end -= self._pane_rows  # where its last row is at the bottom
+        if way > 0 and self.scroll < end:
+            self._scroll_to(min(self.scroll + _WHEEL_ROWS, end))
+        elif way < 0 and self.scroll > start:
+            self._scroll_to(max(self.scroll - _WHEEL_ROWS, start))
+        elif 0 <= self._selected + way < len(self._ids):
+            self._select(self._selected + way)
+            start, end = self._extent(self._selected)
+            if way < 0 and end - start > self._pane_rows:
+                self._scroll_to(end - self._pane_rows)  # from below, a tall one starts at its end
 
     def _select(self, index: int) -> None:
         if not 0 <= index < len(self._ids):

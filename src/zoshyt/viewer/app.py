@@ -49,6 +49,9 @@ _ESCAPE_SECONDS = 0.05
 # How long and how large a late reply of the terminal may be. After that, input is keys again.
 _STRING_SECONDS = 2.0
 _STRING_BYTES = 4096
+# Recover after an abandoned paste stops sending bytes.
+_PASTE_SECONDS = 2.0
+_PASTE_START, _PASTE_END = b"\x1b[200~", b"\x1b[201~"
 # How far the background of code is from the terminal's: 0 is the same, 1 is white or black.
 _SHADE = 0.06
 # How long the code of a cell must stay the same before it is explained: it may be half-written.
@@ -58,8 +61,8 @@ _QUIT_SECONDS = 1.0
 
 # Alternate screen, hidden cursor, no automatic wrap: a line that is too wide must not scroll.
 # Then mouse buttons and wheel (1000), with coordinates as decimal numbers (1006).
-_ENTER = b"\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?1000h\x1b[?1006h"
-_LEAVE = b"\x1b[?1006l\x1b[?1000l\x1b[?2026l\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l"
+_ENTER = b"\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?1000h\x1b[?1006h\x1b[?2004h"
+_LEAVE = b"\x1b[?2004l\x1b[?1006l\x1b[?1000l\x1b[?2026l\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l"
 # Modes that an editor which did not end by itself may leave on: pasting as a block, mouse movement,
 # and other codes for the arrow keys and the number pad.
 _AFTER_EDITOR = b"\x1b[?2004l\x1b[?1002l\x1b[?1003l\x1b[?1l\x1b>"
@@ -270,6 +273,7 @@ class View(Pane):
     """
 
     _ITEM = "cell"
+    _PASTE_HINT = "Paste ignored · e edit cell"
     _HINTS = "z open  c code  ↑↓ cell  q quit  r run  e edit  ⏎ fold  i interrupt  g/G ends"
     _NOTHING = "no plot or shortened output in view"
     needs_text_colour = True  # for formulas and diagrams, which can arrive later
@@ -775,12 +779,13 @@ class Keys:
         b"\x1b[6~": "pagedown",
         b"\r": "enter",
         b"\n": "enter",
+        b"\x03": "interrupt-terminal",
     }
     _TOKEN = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]|\x1bO.|[^\x1b]", re.DOTALL)
     _PARTIAL = re.compile(rb"\x1b(?:\[[0-?]*[ -/]*|[OP\]X^_])?")
     _STRING = re.compile(rb"\x1b[P\]X^_](?=.)", re.DOTALL)
     # A string ends with one of the first two. Another escape code breaks it off.
-    _STRING_END = re.compile(rb"\x07|\x1b\\|\x1b")
+    _STRING_END = re.compile(rb"\x03|\x07|\x1b\\|\x1b")
     # After a pause, the start of a string looks like Esc or Alt with a key. These tell that it
     # was a string after all: what replies go on with, which no key does.
     _STRING_OPENING = re.compile(rb"\x1b[P\]X^_]")
@@ -797,6 +802,8 @@ class Keys:
         self._in_string = False
         self._string_bytes = 0
         self._deadline = 0.0  # for the last two
+        self._paste_tail: bytes | None = None
+        self._paste_deadline = 0.0
 
     @property
     def pending(self) -> bool:
@@ -805,14 +812,21 @@ class Keys:
 
     def feed(self, data: bytes) -> list[str | Click]:
         """Return the keys and clicks completed by `data`."""
-        if time.monotonic() > self._deadline:
+        now = time.monotonic()
+        if now >= self._paste_deadline:
+            self._paste_tail = None
+        if now > self._deadline:
             self._in_string, self._given_up = False, b""
         late, self._given_up = self._given_up + data, b""
         if late != data:
             if self._STRING_OPENING.fullmatch(late):
                 self._given_up = late
                 return []
-            if self._LATE_STRING.match(late):
+            if (
+                self._LATE_STRING.match(late)
+                or late.startswith(_PASTE_START)
+                or _PASTE_START.startswith(late)
+            ):
                 data = late
             elif late.startswith(b"\x1b\\"):
                 data = late[2:]  # the end of a string
@@ -821,7 +835,19 @@ class Keys:
         events: list[str | Click] = []
         at = 0
         while at < len(data):
-            if self._in_string:
+            if self._paste_tail is not None:
+                # A delimiter inside the paste can be followed by more payload. Only accept
+                # it at the end of a burst, and keep just enough bytes for a split delimiter.
+                self._paste_tail = (self._paste_tail + data[at:])[-len(_PASTE_END) :]
+                complete = self._paste_tail == _PASTE_END
+                self._paste_deadline = now + (_ESCAPE_SECONDS if complete else _PASTE_SECONDS)
+                break
+            if data.startswith(_PASTE_START, at):
+                at += len(_PASTE_START)
+                self._paste_tail = b""
+                self._paste_deadline = now + _PASTE_SECONDS
+                events.append("paste")
+            elif self._in_string:
                 at = self._skip(data, at)
             elif found := self._STRING.match(data, at):
                 at = found.end()
@@ -856,7 +882,7 @@ class Keys:
                 return end
             end = found.start()
         self._in_string = False
-        return end
+        return found.start() if found[0] == b"\x03" else end
 
     def _event(self, token: bytes) -> str | Click | None:
         if token in self._NAMES:
@@ -875,7 +901,7 @@ class Keys:
         in_string = self._in_string
         if held:
             self._in_string = False  # by Esc, or by the first half of its end
-        if held == b"\x1b" or self._STRING_OPENING.fullmatch(held):
+        if held and (_PASTE_START.startswith(held) or self._STRING_OPENING.fullmatch(held)):
             self._given_up = held
             self._deadline = time.monotonic() + _STRING_SECONDS
         return ["esc"] if held == b"\x1b" and not in_string else []
@@ -966,6 +992,11 @@ def _loop(
             events = keys.flush()
         # All events of one read share the next frame, so fast scrolling does not lag.
         for event in events:
+            if event == "interrupt-terminal":
+                return 128 + signal.SIGINT
+            if event == "paste":
+                view.paste_ignored()
+                continue
             if event == "q" and not view.opened:
                 return 0
             if isinstance(event, Click):
@@ -1071,7 +1102,12 @@ def _terminal(in_fd: int, out_fd: int, images: Images) -> Iterator[list[Any]]:
     """
     saved = termios.tcgetattr(in_fd)
     try:
-        tty.setcbreak(in_fd)
+        # Read Ctrl+C ourselves so a pasted control byte cannot signal or flush the tty.
+        mode = termios.tcgetattr(in_fd)
+        tty.cfmakecbreak(mode)
+        mode[3] &= ~(termios.ISIG | termios.IEXTEN)
+        mode[0] &= ~(termios.IXON | termios.IXOFF)
+        termios.tcsetattr(in_fd, termios.TCSAFLUSH, mode)
         _write(out_fd, _ENTER)
         yield saved
     finally:

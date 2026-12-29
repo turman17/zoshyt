@@ -577,3 +577,33 @@ def test_a_failed_test_turns_green_in_the_watch_pane(
     assert feed.load(project) == [green]
     pane.send(b"q")
     assert_clean_exit(pane, 0)
+
+
+def test_pasting_shortcuts_and_control_bytes_does_nothing(
+    path: Path, start: Callable[..., Pane]
+) -> None:
+    assert zoshyt("add", path, stdin="print('should' + ' never run')")[0] == 0
+    pane = start(path)
+    pane.send(b"\x1b[20")
+    os.write(pane.master, b"0~")
+    pane.wait_for(b"Paste ignored")
+    pane.send(b"r\x03e\r\x1b[<0;2;1Mq\x1b[201~r")
+    os.write(pane.master, b"qe\x1b[20")
+    os.write(pane.master, b"1~")
+    time.sleep(0.15)
+    pane.send(b"q")
+    assert_clean_exit(pane, 0)
+    assert b"should never run" not in pane.log
+    assert b"EDITING" not in pane.log
+    assert store.load(path).cells[0].execution_count is None
+
+
+def test_watch_recovers_from_a_paste_with_no_end(
+    tmp_path: Path, start: Callable[..., Pane]
+) -> None:
+    pane = start(tmp_path, WATCH)
+    pane.send(b"\x1b[200~q")
+    pane.wait_for(b"Paste ignored")
+    time.sleep(2.2)
+    pane.send(b"q")
+    assert_clean_exit(pane, 0)

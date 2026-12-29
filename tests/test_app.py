@@ -236,7 +236,7 @@ def test_keys_after_escape_and_alt_work() -> None:
 
 
 def test_unknown_sequences_are_ignored() -> None:
-    assert Keys().feed(b"\x1b[1;5C\x1b[200~\xd0\xb9j") == ["j"]
+    assert Keys().feed(b"\x1b[1;5C\x1b[299~\xd0\xb9j") == ["j"]
 
 
 @pytest.mark.parametrize(
@@ -2523,7 +2523,7 @@ class Pane:
     def assert_restored(self) -> None:
         assert self.output.count(b"\x1b[?1049l") == 1
         assert b"\x1b[?25h" in self.output
-        for mode in (b"1000", b"1006"):
+        for mode in (b"1000", b"1006", b"2004"):
             assert self.log.count(b"\x1b[?%sh" % mode) == 1
             assert self.log.rindex(b"\x1b[?%sl" % mode) > self.log.index(b"\x1b[?%sh" % mode)
         assert b"settings restored: True" in self.output
@@ -3244,6 +3244,7 @@ def test_the_editor_has_the_terminal_and_the_pane_comes_back(
     pane.wait_for(b"EDITING 'a_0")
     before = pane.output[: pane.output.index(b"EDITING")]
     assert b"a=d,d=I" in before and before.index(b"a=d,d=I") < before.index(b"\x1b[?1049l")
+    assert b"\x1b[?2004l" in before
     pane.send(b"write mine\n")
     pane.wait_for(b"DID write")
     pane.size(70, 14)
@@ -3254,6 +3255,7 @@ def test_the_editor_has_the_terminal_and_the_pane_comes_back(
     after = pane.output[pane.output.index(b"EXITING") :]
     assert after.index(b"\x1b[?1049h") < after.index(b"a=t,f=100") < after.index(b"a=p")
     assert b"\x1b[?1000h" in after
+    assert b"\x1b[?2004h" in after
     assert b"cell 1/3" in pane.output
     assert _sources(path)[0] == "mine"
     pane.send(b"j")

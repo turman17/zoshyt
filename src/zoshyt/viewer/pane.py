@@ -170,6 +170,7 @@ class Pane:
     # What the status line calls an item, the keys it lists, and its answer if `z` finds nothing.
     # A narrow pane shows only the first keys.
     _ITEM = "item"
+    _PASTE_HINT = "Paste ignored"
     _HINTS = "z open  ↑↓ item  q quit  g/G ends"
     _NOTHING = "nothing to open in view"
     needs_text_colour = False  # whether to ask the terminal for `text_colour`, which takes time
@@ -186,6 +187,7 @@ class Pane:
         self._external: External | None = None  # to be opened elsewhere once it is drawn
         self._message = ""  # about the last key; the next key clears it
         self._notice = ""  # about zoshyt itself; the next key clears it too
+        self._paste_notice = False
         self._went_to_end = False  # with G, and not up again since
         self._ids: list[str] = []
         self._page = Page([], [], [], [])
@@ -213,6 +215,10 @@ class Pane:
     def notify(self, text: str) -> None:
         """Show news about zoshyt itself until the next key."""
         self._notice, self.changed = text, True
+
+    def paste_ignored(self) -> None:
+        """Show that the paste did not act on the pane."""
+        self._paste_notice, self.changed = True, True
 
     def tick(self, now: float) -> tuple[int, str] | None:
         """The start of the one line that moves by itself, as its number and text, if any.
@@ -246,6 +252,7 @@ class Pane:
 
     def _clear_news(self) -> None:
         """Forget what a key or a click makes old."""
+        self._paste_notice = False
         self._message = self._notice = ""
 
     def _click_number(self) -> None:
@@ -340,7 +347,7 @@ class Pane:
 
     def _state(self) -> tuple[object, ...]:
         """What a key can change; the pane is drawn again if it did."""
-        news = self._message, self._notice
+        news = self._message, self._notice, self._paste_notice
         return self.scroll, self._selected, self._zoom, self._sheet, news
 
     def _act(self, key: str) -> None:
@@ -745,6 +752,8 @@ class Pane:
         text = _joined([*place, *self._news(), self._notice])
         if (urgent := self._urgent()) and text.cell_len > self._columns:
             text = _joined([*(place[:1] if self.opened else []), *urgent])
+        if self._paste_notice:
+            text = _joined([self._PASTE_HINT, text.plain])
         if hints:
             text.append(f" · {hints}")
         text.truncate(self._columns, overflow="ellipsis", pad=True)

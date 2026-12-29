@@ -28,7 +28,7 @@ from enum import Enum
 from pathlib import Path
 from queue import Empty
 from string import Template
-from typing import NamedTuple
+from typing import NamedTuple, TextIO
 
 from jupyter_client import BlockingKernelClient
 from jupyter_client.connect import write_connection_file
@@ -48,7 +48,6 @@ STOP_SECONDS = 3.0
 START_SECONDS = 60.0
 CHECK_PYTHON_SECONDS = 10.0
 
-RUN_LOCK = ".run.lock"
 KERNEL_LOCK = ".kernel.lock"
 
 
@@ -90,8 +89,8 @@ def execute(
     """
     run = _Run(path, cell_id, stop)
     try:
-        with _locked(path, RUN_LOCK):
-            return run.run()
+        with _locked(path, store.RUN_LOCK) as lock:
+            return run.run(lock)
     except KeyboardInterrupt:
         if run.sent:
             raise
@@ -105,7 +104,7 @@ def execute_all(path: str | Path) -> Iterator[tuple[int, Result]]:
     """
     number, run = 1, None
     try:
-        with _locked(path, RUN_LOCK):
+        with _locked(path, store.RUN_LOCK) as lock:
             cells = store.load(path).cells
             stop(path)
             for number, cell in enumerate(cells, 1):
@@ -113,7 +112,7 @@ def execute_all(path: str | Path) -> Iterator[tuple[int, Result]]:
                     continue
                 run = _Run(path, cell.id)
                 try:
-                    result = run.run()
+                    result = run.run(lock)
                 except NotebookError as e:
                     raise NotebookError(f"cell {number}: {e}") from e
                 yield number, result
@@ -188,7 +187,7 @@ class _Run:
         self.unsaved = True
         self.next_save = self.next_check = 0.0
 
-    def run(self) -> Result:
+    def run(self, lock: TextIO) -> Result:
         """Run the cell. Call with the run lock held."""
         # Read only now: the cell may have changed while other runs went first.
         nb = store.load(self.path)
@@ -200,7 +199,13 @@ class _Run:
         self.cell = cell
         # jupyter_client keeps an event loop per context and never closes it, which leaks open
         # files. In a context of our own, that loop is not one that the caller uses.
-        return Context().run(self._run_code, nb)
+        lock.truncate(0)
+        lock.write(self.cell_id)
+        lock.flush()
+        try:
+            return Context().run(self._run_code, nb)
+        finally:
+            lock.truncate(0)
 
     def _run_code(self, nb: NotebookNode) -> Result:
         loop = ensure_event_loop()
@@ -671,7 +676,7 @@ def _log_tail(path: str | Path) -> str:
 
 
 @contextmanager
-def _locked(path: str | Path, suffix: str) -> Iterator[None]:
-    with store.runtime_path(path, suffix).open("w") as lock:
+def _locked(path: str | Path, suffix: str) -> Iterator[TextIO]:
+    with store.runtime_path(path, suffix).open("a+", encoding="ascii") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        yield
+        yield lock

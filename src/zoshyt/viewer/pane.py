@@ -54,6 +54,7 @@ class Zoom(NamedTuple):
     png: bytes
     number: int
     count: int
+    old: bool = False
 
 
 class Sheet(NamedTuple):
@@ -755,7 +756,8 @@ class Pane:
     def pngs(self) -> list[bytes]:
         """Every plot on the page and in the opened output, in view or not."""
         images = self._sheet.full.images if self._sheet else ()
-        return [plot.png for plot in (*self._page.plots, *images)]
+        zoomed = [self._zoom.png] if self._zoom else []
+        return [*(plot.png for plot in (*self._page.plots, *images)), *zoomed]
 
     def _mark(self, rows: list[Row]) -> list[Row]:
         """Draw a bar beside the selected item; `rows` are the ones in view."""
@@ -783,7 +785,8 @@ class Pane:
             place = [_SHEET_CLOSE, place[1], *self._sheet.place(self._columns, self._pane_rows)]
             hints = _SHEET_HINTS
         elif self._zoom:
-            place, hints = [_PLOT_CLOSE, *place], ""
+            old = ["old plot"] if self._zoom.old else []
+            place, hints = [_PLOT_CLOSE, *old, *place], ""
         text = _joined([*place, *self._news(), self._notice])
         if (urgent := self._urgent()) and text.cell_len > self._columns:
             text = _joined([*(place[:1] if self.opened else []), *urgent])

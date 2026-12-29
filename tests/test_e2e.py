@@ -438,6 +438,39 @@ def wait_for_image(pane: Pane, colour: str, whole: bool = True) -> None:
     pane._read(is_placed, f"a {colour} image")
 
 
+def test_zoom_keeps_its_picture_during_a_cli_rerun(path: Path, start: Callable[..., Pane]) -> None:
+    image, wait, release = (path.with_name(name) for name in ("plot.png", "wait", "release"))
+    write_image(image, "red")
+    source = f"""from IPython.display import display, Image
+from pathlib import Path
+from time import sleep
+while Path({str(wait)!r}).exists() and not Path({str(release)!r}).exists():
+    sleep(0.05)
+display(Image(filename={str(image)!r}))
+"""
+    code, out, err = zoshyt("add", path, "--run", stdin=source)
+    assert code == 0, out + err
+    pane = start(path)
+    wait_for_image(pane, "red")
+    pane.send(b"z")
+    pane.wait_for(b"any key closes")
+    pane.output = b""
+    write_image(image, "blue")
+    wait.touch()
+    with subprocess.Popen([ZOSHYT, "run", str(path), "1"], stdout=subprocess.DEVNULL) as job:
+        try:
+            frame = screen_with(pane, b"old plot")
+            assert b"a=p" in frame
+        finally:
+            release.touch()
+        assert job.wait(timeout=20) == 0
+    pane.output = b""
+    wait_for_image(pane, "blue")
+    assert b"any key closes" in pane.output
+    pane.send(b"qq")
+    assert_clean_exit(pane, 0)
+
+
 def wait_for_selected(project: Path, text: str) -> None:
     """Wait until `show --selected` prints this."""
     wait_until(lambda: zoshyt("show", project, "--selected") == (0, f"{text}\n", ""), 5)

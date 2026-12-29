@@ -21,6 +21,8 @@ from nbformat.v4 import new_code_cell, new_markdown_cell, new_notebook
 
 from zoshyt.text import plain
 
+RUN_LOCK = ".run.lock"
+
 # How often a change is tried to be saved while another program changes the file.
 _TRIES = 5
 _DIRECTIONS = re.compile(r"[\u202a-\u202e\u2066-\u2069]")  # they reorder the text around them
@@ -220,6 +222,19 @@ def runtime_path(path: str | Path, suffix: str) -> Path:
     of the name agrees on it, and two different files never do.
     """
     return _runtime_file(_stored_path(path), suffix)
+
+
+def running_cell(path: str | Path) -> str | None:
+    """Read the cell id only while a process holds the notebook's run lock."""
+    try:
+        with runtime_path(path, RUN_LOCK).open(encoding="ascii") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return lock.read(65) or None  # nbformat ids have at most 64 characters
+    except OSError:
+        pass
+    return None
 
 
 def _runtime_file(name: str, suffix: str) -> Path:

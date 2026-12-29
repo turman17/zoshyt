@@ -39,7 +39,7 @@ from zoshyt.viewer import editor
 from zoshyt.viewer.editor import Draft, EditorError
 from zoshyt.viewer.kitty import Images, detect_background, detect_cell_size, detect_text_colour
 from zoshyt.viewer.layout import CellSize
-from zoshyt.viewer.pane import Pane, Sheet
+from zoshyt.viewer.pane import Pane, Sheet, Zoom
 from zoshyt.viewer.render import Document, Full, Output, Page, Renderer, Row, join_streams, to_ansi
 from zoshyt.viewer.texts import Formulas, Found, Key, Spot, ask
 
@@ -336,6 +336,7 @@ class View(Pane):
         self._show_external()
         self._end_request()  # before the file is read, which then has the new explanations
         self._reload()
+        self._finish_old_zoom()
         self._load_near()
         self._explain()
 
@@ -679,6 +680,22 @@ class View(Pane):
         self.changed = True
 
     # Opened outputs
+
+    def _find_zoomed(self, zoom: Zoom) -> Zoom | None:
+        """Keep the former plot until we know the rerun ended."""
+        found = super()._find_zoomed(zoom)
+        return found or (zoom._replace(old=True) if zoom.cell_id in self._ids else None)
+
+    def _finish_old_zoom(self) -> None:
+        if not self._zoom or not self._zoom.old:
+            return
+        cell_id = self._zoom.cell_id
+        if cell_id in self._runs or cell_id == store.running_cell(self.path):
+            return
+        self._reload()  # the run may have saved its last output since the last read
+        if self._zoom and self._zoom.old:
+            self._close_opened()
+            self.changed = True
 
     def _full(self, output: Output) -> Full:
         if isinstance(output.content, Document):

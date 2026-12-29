@@ -235,9 +235,6 @@ class FeedView(Pane):
         found = super()._find_zoomed(zoom)
         return found or (zoom if zoom.cell_id in self._ids else None)
 
-    def pngs(self) -> list[bytes]:
-        return [*super().pngs(), *([self._zoom.png] if self._zoom else [])]
-
     # The status line
 
     def _problems(self) -> list[str]:

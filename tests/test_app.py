@@ -1491,6 +1491,34 @@ def test_a_mark_turns_beside_the_running_cell(path: Path, fake: FakeKernel) -> N
     assert set(_first_rows(view).values()) == {""}
 
 
+@pytest.mark.parametrize("new_plot", [False, True])
+def test_zoom_keeps_old_plot_until_a_rerun_finishes(
+    path: Path, fake: FakeKernel, new_plot: bool
+) -> None:
+    old, new = _png(400, 200), _png(300, 200)
+    _save(path, _plot("p", old))
+    view = _open(path)
+    try:
+        _press(view, "r", "z")
+        _wait_for(lambda: fake.started)
+        _save(path, _code("p", 1))
+        view.poll()
+        assert view.opened
+        assert [png for png, _, _ in view.plots()] == [old]
+        assert old in view.pngs()
+        assert "old plot" in _text(view)[-1]
+        if new_plot:
+            _save(path, _plot("p", new))
+            view.poll()
+            assert view.opened
+            assert [png for png, _, _ in view.plots()] == [new]
+            assert "old plot" not in _text(view)[-1]
+    finally:
+        fake.finish(kernel.Outcome.OK)
+    _status_with(view, "cell 1 done")
+    assert view.opened == new_plot
+
+
 def test_the_mark_is_drawn_only_where_the_running_cell_is(ten: Path, fake: FakeKernel) -> None:
     view = _open(ten)
     _press(view, "r", "G")

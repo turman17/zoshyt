@@ -276,6 +276,75 @@ def test_other_mouse_events_are_ignored(data: bytes) -> None:
     assert Keys().feed(data + b"j") == ["j"]
 
 
+def test_paste_markers_split_one_byte_at_a_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 100.0
+    monkeypatch.setattr(app.time, "monotonic", lambda: now)
+    keys = Keys()
+    events = []
+    for byte in b"\x1b[200~r\x03q\x1b[201~":
+        now += 0.01
+        events.extend(keys.feed(bytes([byte])))
+    assert events == ["paste"]
+    assert keys.feed(b"q") == []
+    now += 0.051
+    assert keys.feed(b"q") == ["q"]
+
+
+@pytest.mark.parametrize(
+    ("data", "event"),
+    [(b"q", "q"), (b"\x03", "interrupt-terminal"), (b"\x1b[<00065;12345;12345M", "wheeldown")],
+)
+def test_a_paste_without_an_end_recovers_during_steady_input(
+    monkeypatch: pytest.MonkeyPatch, data: bytes, event: str
+) -> None:
+    now = 100.0
+    monkeypatch.setattr(app.time, "monotonic", lambda: now)
+    keys = Keys()
+    assert keys.feed(b"\x1b[200~bar") == ["paste"]
+    now += 1
+    assert keys.feed(data) == []
+    now += 1
+    assert keys.feed(data) == [event]
+    now += 1
+    assert keys.feed(data) == [event]
+
+
+def test_wheel_events_do_not_extend_the_delay_after_a_paste(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 100.0
+    monkeypatch.setattr(app.time, "monotonic", lambda: now)
+    keys = Keys()
+    wheel = b"\x1b[<65;5;7M"
+    assert keys.feed(b"\x1b[200~bar\x1b[201~" + wheel) == ["paste"]
+    now = 100.030
+    assert keys.feed(wheel) == []
+    now = 100.049
+    assert keys.feed(b"r") == []
+    now = 100.050
+    assert keys.feed(wheel) == ["wheeldown"]
+
+
+def test_a_long_paste_can_keep_arriving_across_reads(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 100.0
+    monkeypatch.setattr(app.time, "monotonic", lambda: now)
+    keys = Keys()
+    read = b"r" * 1024
+    assert keys.feed(b"\x1b[200~" + read[:1018]) == ["paste"]
+    now = 101.5
+    assert keys.feed(read) == []
+    now = 102.1  # already more than two seconds since the opener
+    assert keys.feed(b"e\x03q\x1b[20") == []
+    now = 102.2
+    assert keys.feed(b"1~") == []
+    now = 102.251
+    assert keys.feed(b"j") == ["j"]
+
+
+def test_ctrl_z_does_not_send_a_pane_key() -> None:
+    assert Keys().feed(b"\x1a") == []
+
+
 # Scrolling and selection
 
 

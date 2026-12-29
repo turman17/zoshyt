@@ -49,7 +49,7 @@ _ESCAPE_SECONDS = 0.05
 # How long and how large a late reply of the terminal may be. After that, input is keys again.
 _STRING_SECONDS = 2.0
 _STRING_BYTES = 4096
-# Recover after an abandoned paste stops sending bytes.
+# Recover after an abandoned paste stops sending more than key-sized reads.
 _PASTE_SECONDS = 2.0
 _PASTE_START, _PASTE_END = b"\x1b[200~", b"\x1b[201~"
 # How far the background of code is from the terminal's: 0 is the same, 1 is white or black.
@@ -837,6 +837,7 @@ class Keys:
     _LATE_STRING = re.compile(rb"\x1b(?:\][0-9]|P[0-9>!$|+]|_G)")
 
     _MOUSE_PRESS = re.compile(rb"\x1b\[<(\d{1,5});(\d{1,5});(\d{1,5})M")
+    _MOUSE_BYTES = len(b"\x1b[<99999;99999;99999M")
     # Shift, Alt and Ctrl are added to the button number.
     _MODIFIERS = 4 | 8 | 16
     _WHEEL = {64: "wheelup", 65: "wheeldown", 66: "wheelleft", 67: "wheelright"}
@@ -860,6 +861,8 @@ class Keys:
         now = time.monotonic()
         if now >= self._paste_deadline:
             self._paste_tail = None
+        elif self._paste_tail is None:
+            return []  # the fixed interval after the closer
         if now > self._deadline:
             self._in_string, self._given_up = False, b""
         late, self._given_up = self._given_up + data, b""
@@ -881,11 +884,16 @@ class Keys:
         at = 0
         while at < len(data):
             if self._paste_tail is not None:
-                # A delimiter inside the paste can be followed by more payload. Only accept
-                # it at the end of a burst, and keep just enough bytes for a split delimiter.
-                self._paste_tail = (self._paste_tail + data[at:])[-len(_PASTE_END) :]
-                complete = self._paste_tail == _PASTE_END
-                self._paste_deadline = now + (_ESCAPE_SECONDS if complete else _PASTE_SECONDS)
+                chunk = data[at:]
+                paste = self._paste_tail + chunk
+                if _PASTE_END in paste:
+                    self._paste_tail = None
+                    self._paste_deadline = now + _ESCAPE_SECONDS
+                else:
+                    # Keep enough bytes to recognise a split closer.
+                    self._paste_tail = paste[-(len(_PASTE_END) - 1) :]
+                    if len(chunk) > self._MOUSE_BYTES:
+                        self._paste_deadline = now + _PASTE_SECONDS
                 break
             if data.startswith(_PASTE_START, at):
                 at += len(_PASTE_START)

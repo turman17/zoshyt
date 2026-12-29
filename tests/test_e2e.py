@@ -340,13 +340,23 @@ def test_c_explains_hidden_code_once_and_keeps_it(
     path: Path, start: Callable[..., Pane], claude_calls: Path
 ) -> None:
     store.add_cell(path, CODE)
-    for _ in range(2):  # the second pane finds the explanation in the file
+    for first in (True, False):
         pane = start(path)
         assert b"second_value" in screen_with(pane, b"first_value")
         pane.send(b"c")
+        if first:
+            frame = screen_with(pane, b"Send code via Claude? y/n")
+            assert b"Anthropic" in frame
+            assert b"second_value" not in frame
+            assert not claude_calls.exists()
+            pane.send(b"\x1b[200~y\x1b[201~")
+            pane.wait_for(b"Paste ignored")
+            assert not claude_calls.exists()
+            time.sleep(0.1)
+            pane.send(b"y")
         shown = screen_with(pane, ABOUT.encode())
         assert b"first_value" not in shown and b"second_value" not in shown
-        assert b"explaining" not in shown
+        assert b"explaining" not in shown and b"Send code" not in shown
         pane.send(b"q")
         assert_clean_exit(pane, 0)
         assert store.about(store.load(path).cells[0]) == ABOUT
@@ -361,7 +371,8 @@ def test_open_with_no_ai_never_calls_claude(
     screen_with(pane, b"second_value")
     pane.send(b"c")
     pane._read(lambda: b"\x1b[?2026l" in pane.output, "a frame with the code hidden")
-    assert b"second_value" not in screen_with(pane, b"first_value")
+    frame = screen_with(pane, b"first_value")
+    assert b"second_value" not in frame and b"Send code" not in frame
     time.sleep(2)  # longer than the pane waits before it asks
     pane.send(b"q")
     assert_clean_exit(pane, 0)

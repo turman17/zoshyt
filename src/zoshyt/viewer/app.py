@@ -56,6 +56,7 @@ _PASTE_START, _PASTE_END = b"\x1b[200~", b"\x1b[201~"
 _SHADE = 0.06
 # How long the code of a cell must stay the same before it is explained: it may be half-written.
 _SETTLE_SECONDS = 1.0
+_ASK_AI = "Send code via Claude? y/n · Anthropic or configured provider"
 # How long quitting may wait for a kernel that is just being launched, and for `claude` to end.
 _QUIT_SECONDS = 1.0
 
@@ -291,7 +292,8 @@ class View(Pane):
         self._publisher: Publisher | None = None
         self._step = 0  # of the mark beside the running cell
         self._runs: list[str] = []  # cells to run, by id; the first one is running
-        self._ai = ai
+        self._consent: bool | None = None if ai else False
+        self._confirm_ai = False
         # Code without an explanation, as (cell id, code), and since when it is like that.
         self._unexplained: dict[tuple[str, str], float] = {}
         self._asked: set[tuple[str, str]] = set()  # to explain, since code was hidden
@@ -354,6 +356,10 @@ class View(Pane):
         self._load_near()
 
     def press(self, key: str) -> None:
+        if self._confirm_ai and key in ("y", "n"):
+            self._consent = key == "y"
+            self._confirm(False)
+            return
         if self._kept and not key.startswith("wheel"):  # which a trackpad also sends by accident
             self._kept, self.changed = "", True
         super().press(key)
@@ -502,6 +508,7 @@ class View(Pane):
     def _hide_code(self) -> None:
         """Fold every code cell, or show all code again."""
         self._hidden = not self._hidden
+        self._confirm(False)
         self._toggled.clear()
         self._problem = ""
         if self._request:
@@ -529,7 +536,14 @@ class View(Pane):
 
     def _explain(self) -> None:
         """Ask for the next explanations of hidden code, if none are on their way."""
-        if not self._ai or not self._hidden or self._request or self._problem or self._note:
+        if (
+            self._consent is False
+            or not self._hidden
+            or self._request
+            or self._problem
+            or self._note
+        ):
+            self._confirm(False)
             return
         settled = time.monotonic() - _SETTLE_SECONDS
         cells = [
@@ -537,13 +551,21 @@ class View(Pane):
             for cell, since in self._unexplained.items()
             if since <= settled and cell not in self._asked and cell[0] not in self._toggled
         ]
-        if batch := next(explain.batches(cells), None):
+        batch = next(explain.batches(cells), None)
+        self._confirm(bool(batch) and self._consent is None)
+        if batch and self._consent:
             self._asked.update(batch)
             self._request = Request(self.path, batch)
 
+    def _confirm(self, ask: bool) -> None:
+        if self._confirm_ai != ask:
+            self._confirm_ai, self.changed = ask, True
+
     def _explain_state(self) -> str:
         """How many explanations are still to come, or why there are none."""
-        if not self._ai or not self._hidden or self._problem:
+        if self._confirm_ai:
+            return _ASK_AI
+        if not self._consent or not self._hidden or self._problem:
             return self._problem
         if self._note and self._request is None:
             return ""  # nothing is asked for until the file is good again
@@ -737,6 +759,8 @@ class View(Pane):
 
     def _urgent(self) -> list[str]:
         """In a narrow pane, a text to rescue and how the run ended matter more than the place."""
+        if self._confirm_ai:
+            return [_ASK_AI]
         if self._kept:
             where = self._kept
             short = re.sub(r"/cell-\d+\.\w+$", "", where.removeprefix("your text: "))

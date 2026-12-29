@@ -1808,11 +1808,34 @@ def _abouts(path: Path) -> list[str | None]:
     return [store.about(cell) for cell in store.load(path).cells]
 
 
+def test_declining_keeps_code_folded_without_sending_later_cells(
+    path: Path, claude: FakeClaude
+) -> None:
+    _save(path, _code("a"))
+    view = _open(path)
+    _press(view, "c")
+    _status_with(view, "Send code via Claude? y/n")
+    assert "a_0 … 3 lines" in _text(view)[0]
+    assert not claude.asked
+    _press(view, "n", "c", "c")
+    _save(path, _code("a"), _code("b"))
+    _poll_for(view, 1.5)
+    assert "b_0 … 3 lines" in "\n".join(_text(view))
+    assert "Send code" not in _text(view)[-1]
+    assert not claude.asked
+
+
+def _permit_explanations(view: View) -> None:
+    _status_with(view, "Send code via Claude? y/n")
+    _press(view, "y")
+
+
 def test_c_explains_code_batch_by_batch_without_blocking(path: Path, claude: FakeClaude) -> None:
     _save(path, *(_code(f"c{i}") for i in range(12)))
     view = _open(path, columns=100, lines=60)
     claude.may_answer.clear()
     _press(view, "c")
+    _permit_explanations(view)
     assert "explaining 12 cells" in _text(view)[-1]
     _poll_until(view, lambda: claude.asked)
     _press(view, "j")
@@ -1843,6 +1866,7 @@ def test_only_code_without_an_explanation_is_sent(path: Path, claude: FakeClaude
     assert "Known." in "\n".join(_text(view))
     assert claude.asked == []
     _press(view, "c")
+    _permit_explanations(view)
     assert "explaining 1 cell ·" in _text(view)[-1]
     _poll_until(view, lambda: _idle(view))
     assert claude.asked == [["b"]]
@@ -1865,6 +1889,7 @@ def test_a_cell_without_an_answer_is_asked_again_only_after_c(
     claude.silent = {"b"}
     view = _open(path, columns=100)
     _press(view, "c")
+    _permit_explanations(view)
     _poll_until(view, lambda: _idle(view))
     _poll_for(view, 0.4)
     assert claude.asked == [["a", "b"]]
@@ -1880,6 +1905,7 @@ def test_changed_and_new_cells_are_explained_once_they_settle(
     _save(path, _code("a"))
     view = _open(path, columns=100)
     _press(view, "c")
+    _permit_explanations(view)
     _poll_until(view, lambda: _idle(view))
     claude.sources.clear()
     for lines in range(4, 8):  # someone is still writing
@@ -1900,6 +1926,7 @@ def test_an_answer_for_code_that_changed_meanwhile_is_not_used(
     view = _open(path, columns=100)
     claude.may_answer.clear()
     _press(view, "c")
+    _permit_explanations(view)
     _poll_until(view, lambda: claude.asked)
     _save(path, _code("a", 4))
     view.poll()
@@ -1916,6 +1943,7 @@ def test_code_that_was_away_when_its_answer_came_is_asked_for_again(
     view = _open(path, columns=100)
     claude.may_answer.clear()
     _press(view, "c")
+    _permit_explanations(view)
     _poll_until(view, lambda: claude.asked)
     _save(path, new_markdown_cell("note"))
     view.poll()
@@ -1934,6 +1962,7 @@ def test_a_cell_whose_code_is_shown_is_not_explained(path: Path, claude: FakeCla
     _save(path, _code("a"), _code("b"))
     view = _open(path, columns=100)
     _press(view, "c", "enter")
+    _permit_explanations(view)
     assert "explaining 1 cell ·" in _text(view)[-1]
     _poll_until(view, lambda: _idle(view))
     _poll_for(view, 0.3)
@@ -1948,6 +1977,7 @@ def test_a_failure_is_shown_and_not_tried_again_until_c(ten: Path, claude: FakeC
     claude.error = ExplainError("claude is not logged in")
     view = _open(ten, columns=100)
     _press(view, "c")
+    _permit_explanations(view)
     _status_with(view, "claude is not logged in")
     assert _idle(view)
     _press(view, "row", "j")  # reading on must not hide the reason
@@ -1985,6 +2015,7 @@ def test_a_failed_save_is_shown_and_stops(
     monkeypatch.setattr(store, "set_abouts", fail)
     view = _open(ten, columns=120)
     _press(view, "c")
+    _permit_explanations(view)
     _status_with(view, shown)
     _poll_for(view, 0.3)
     assert len(claude.asked) == 1
@@ -1994,6 +2025,7 @@ def test_showing_code_again_cancels(ten: Path, claude: FakeClaude) -> None:
     claude.may_answer.clear()
     view = _open(ten, columns=100)
     _press(view, "c")
+    _permit_explanations(view)
     _poll_until(view, lambda: claude.asked)
     _press(view, "c")
     assert _idle(view)
@@ -2017,6 +2049,7 @@ def test_nothing_is_asked_while_the_file_is_broken(path: Path, claude: FakeClaud
     assert claude.asked == []
     assert _idle(view)
     _save(path, _code("a"))
+    _permit_explanations(view)
     _poll_until(view, lambda: _abouts(path) == ["About_a"])
 
 
@@ -2024,6 +2057,7 @@ def test_closing_cancels_and_waits(ten: Path, claude: FakeClaude) -> None:
     claude.may_answer.clear()
     view = _open(ten)
     _press(view, "c")
+    _permit_explanations(view)
     _poll_until(view, lambda: claude.asked)
     view.close()
     assert claude.cancelled == 1
@@ -2037,6 +2071,7 @@ def test_closing_does_not_hang_on_a_stuck_request(
     monkeypatch.setattr(app, "_QUIT_SECONDS", 0.1)
     view = _open(ten)
     _press(view, "c")
+    _permit_explanations(view)
     view.poll()
     began = time.monotonic()
     view.close()
@@ -2051,6 +2086,7 @@ def test_a_short_notebook_does_not_jump_to_its_end(ten: Path, claude: FakeClaude
     claude.words = 30
     view = _open(ten, lines=25)
     _press(view, "c", "j", "j")  # all ten cells fit now, and will not when explained
+    _permit_explanations(view)
     _poll_until(view, lambda: _idle(view))
     assert "About_c0" in _text(view)[0]
     assert "cell 3/10" in _text(view)[-1]
@@ -2061,6 +2097,7 @@ def test_one_cell_that_grows_out_of_the_pane_keeps_its_top(path: Path, claude: F
     _save(path, _code("a"))
     view = _open(path, columns=40, lines=6)
     _press(view, "c")
+    _permit_explanations(view)
     _poll_until(view, lambda: _abouts(path)[0] and _idle(view))
     assert "About_a" in _text(view)[0]
 
@@ -2073,6 +2110,7 @@ def test_only_going_to_the_end_makes_a_short_notebook_follow(
     _save(path, _code("a"))
     view = _open(path, columns=40, lines=6)
     _press(view, "c", *keys)
+    _permit_explanations(view)
     _poll_until(view, lambda: _abouts(path)[0] and _idle(view))
     assert ("About_a" in _text(view)[0]) == top
 
@@ -2081,6 +2119,7 @@ def test_the_selected_cell_stays_selected_and_in_view(ten: Path, claude: FakeCla
     claude.words = 30
     view = _open(ten, lines=25)
     _press(view, "c", *"jjjjjjj")
+    _permit_explanations(view)
     _poll_until(view, lambda: _idle(view))
     assert "cell 8/10" in _text(view)[-1]
     assert any("▌" in row and "About_c7" in row for row in _text(view))
@@ -2091,6 +2130,7 @@ def test_the_end_stays_in_view_for_new_cells(path: Path, claude: FakeClaude) -> 
     _save(path, _code("a"), _code("b"))
     view = _open(path, lines=6)  # explained, the last cell would only begin in view
     _press(view, "c", "G")
+    _permit_explanations(view)
     _poll_until(view, lambda: _idle(view))
     assert "cell 2/2" in _text(view)[-1]
     assert "word" in _text(view)[-2]
@@ -2107,6 +2147,7 @@ def test_a_long_output_does_not_move_when_its_cell_is_explained(
     view = _open(path)
     claude.may_answer.clear()
     _press(view, "c", *["row"] * 6)
+    _permit_explanations(view)
     before = _text(view)[:-1]
     assert "line 4" in before[0]
     claude.may_answer.set()
@@ -2121,6 +2162,7 @@ def test_an_opened_output_stays_open_when_explanations_arrive(
     view = _open(path, columns=100)
     claude.may_answer.clear()
     _press(view, "c", "j", "z", "down", "down")
+    _permit_explanations(view)
     before = _text(view)[:-1]
     assert "line 2" in before[0]
     claude.may_answer.set()
@@ -2745,6 +2787,8 @@ def test_quitting_ends_a_running_claude(
     pane = start(ten)
     pane.wait_for(b"cell 1/10")
     pane.send(b"c")
+    pane.wait_for(b"Send code via Claude? y/n")
+    pane.send(b"y")
     pane.wait_for(b"explaining 10")
     _wait_for(pid.exists)
     asked = time.monotonic()

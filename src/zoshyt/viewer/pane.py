@@ -258,16 +258,16 @@ class Pane:
         return self._page
 
     def _empty_page(
-        self, folder: str, send: tuple[str, ...], receive: tuple[str, ...], detail: str = ""
+        self, folder: str, send: tuple[str, ...], receive: tuple[str, ...] | None, detail: str = ""
     ) -> Page:
-        """Show a shell pipeline that adds the first item."""
-        command = _shell_lines(send, receive, self._columns)
+        """Introduce an empty pane, with a shell pipeline when one can be shown."""
+        command = _shell_lines(send, receive, self._columns) if receive else ""
         where = clean(folder).replace("\n", " ")
         rows: list[Row] = []
         for paragraph in (
             "Nothing here yet.",
             command,
-            f"Run this in another terminal in {where}",
+            f"Run this in another terminal in {where}" if command else "",
             detail,
         ):
             if paragraph:
@@ -787,11 +787,13 @@ class Pane:
         elif self._zoom:
             old = ["old plot"] if self._zoom.old else []
             place, hints = [_PLOT_CLOSE, *old, *place], ""
-        text = _joined([*place, *self._news(), self._notice])
-        if (urgent := self._urgent()) and text.cell_len > self._columns:
-            text = _joined([*(place[:1] if self.opened else []), *urgent])
-        if self._paste_notice:
-            text = _joined([self._PASTE_HINT, text.plain])
+        status = [*place, *self._news(), self._notice]
+        urgent = self._urgent()
+        paste = self._PASTE_HINT if self._paste_notice else ""
+        text = _joined([*status, paste] if urgent else [paste, *status])
+        if urgent and text.cell_len > self._columns:
+            close = place[:1] if self.opened and not paste else []
+            text = _joined([*close, *urgent, paste])
         if hints:
             text.append(f" · {hints}")
         text.truncate(self._columns, overflow="ellipsis", pad=True)

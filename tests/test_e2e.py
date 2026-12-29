@@ -12,6 +12,7 @@ import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
+import nbformat
 import pytest
 from PIL import Image, ImageColor
 from test_app import _EDITOR, Pane
@@ -653,14 +654,35 @@ def test_watch_recovers_from_a_paste_with_no_end(
     assert_clean_exit(pane, 0)
 
 
-@pytest.mark.parametrize("watch", [False, True])
+@pytest.mark.parametrize(
+    ("name", "error"),
+    [("bad.ipynb", b"not valid JSON"), ("evil\x1b]2;PWN\x07.ipynb", b"waiting for the file")],
+)
+def test_the_pane_omits_unsuitable_add_commands(
+    path: Path, start: Callable[..., Pane], name: str, error: bytes
+) -> None:
+    notebook = path.with_name(name)
+    if name == "bad.ipynb":
+        notebook.write_text('{"cells": [')
+    pane = start(notebook)
+    frame = screen_with(pane, error)
+    assert b"zoshyt add" not in frame
+    assert b"\x1b]2;PWN" not in frame
+    pane.send(b"q")
+    assert_clean_exit(pane, 0)
+
+
+@pytest.mark.parametrize("kind", ["missing", "empty", "watch"])
 @pytest.mark.parametrize("columns", [32, 100])
 def test_the_empty_pane_command_works_as_shown(
-    path: Path, start: Callable[..., Pane], watch: bool, columns: int
+    path: Path, start: Callable[..., Pane], kind: str, columns: int
 ) -> None:
     folder = path.parent / "a folder"
     folder.mkdir()
     notebook = folder / "-reader's notes for the first notebook.ipynb"
+    if kind == "empty":
+        nbformat.write(nbformat.v4.new_notebook(), notebook)
+    watch = kind == "watch"
     pane = start(folder if watch else notebook, WATCH if watch else OPEN)
     pane.output = b""
     pane.size(columns, 29)

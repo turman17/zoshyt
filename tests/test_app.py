@@ -613,6 +613,35 @@ def test_an_empty_notebook_keeps_the_quit_hint(path: Path, exists: bool) -> None
     assert "q quit" in _text(view)[-1]
 
 
+@pytest.mark.parametrize("name", ["evil\x1b]2;PWN\x07\x1b[31m.ipynb", "with\ta tab.ipynb"])
+@pytest.mark.parametrize("exists", [False, True])
+def test_unprintable_notebook_names_have_no_example(path: Path, name: str, exists: bool) -> None:
+    notebook = path.with_name(name)
+    if exists:
+        _save(notebook)
+    view = _open(notebook, columns=100)
+    frame = "\n".join(view.lines())
+    assert "\x1b]2;PWN" not in frame
+    assert "zoshyt add" not in frame
+    assert "q quit" in frame
+
+
+@pytest.mark.parametrize("start_missing", [False, True])
+def test_a_broken_notebook_offers_no_add_command(path: Path, start_missing: bool) -> None:
+    if start_missing:
+        view = _open(path)
+        assert "zoshyt add" in "\n".join(_text(view))
+    path.write_text('{"cells": [')
+    if not start_missing:
+        view = _open(path)
+    view.poll()
+    assert not any(line.strip() for line in _text(view)[:-1])
+    assert "not valid JSON" in _text(view)[-1]
+    path.unlink()
+    view.poll()
+    assert "zoshyt add" in "\n".join(_text(view))
+
+
 def test_all_cells_can_disappear(ten: Path) -> None:
     view = _open(ten)
     _press(view, "G", "enter")
@@ -1891,6 +1920,25 @@ def test_declining_keeps_code_folded_without_sending_later_cells(
     _poll_for(view, 1.5)
     assert "b_0 … 3 lines" in "\n".join(_text(view))
     assert "Send code" not in _text(view)[-1]
+    assert not claude.asked
+
+
+@pytest.mark.parametrize("zoom", [False, True])
+@pytest.mark.parametrize(
+    ("columns", "prompt"), [(24, "Claude · send code y/n"), (40, "Send code via Claude? y/n")]
+)
+def test_paste_keeps_the_consent_question_readable_in_a_narrow_pane(
+    path: Path, claude: FakeClaude, zoom: bool, columns: int, prompt: str
+) -> None:
+    _save(path, _plot("p", _png()))
+    view = _open(path, columns=columns)
+    _press(view, "c")
+    view.poll()
+    if zoom:
+        _press(view, "z")
+        assert view.opened
+    view.paste_ignored()
+    assert prompt in _text(view)[-1]
     assert not claude.asked
 
 
@@ -3231,6 +3279,27 @@ def test_where_a_text_was_kept_fits_a_narrow_pane_and_stays_until_a_key(
     assert "/tmp/zoshyt-abcdefgh" in _text(view)[-1]
     _press(view, "j")
     assert "your text" not in _text(view)[-1]
+
+
+def test_kept_draft_path_takes_priority_over_consent_in_a_narrow_pane(
+    ten: Path, drafts: Path, claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    view = _open(ten, columns=60)
+    _press(view, "c")
+    _status_with(view, "Send code via Claude? y/n")
+    _press(view, "e")
+    assert view.edit
+    # Match the length of a real draft path because the test's folder is longer.
+    where = Path("/tmp/zoshyt-abcdefgh/cell-1.py")
+    monkeypatch.setattr(view.edit.draft, "close", lambda: where)
+    view.edit.draft.file.write_text("mine\n")
+    store.edit_cell(ten, 1, "by the agent")
+    view.finish_edit("")
+    view.poll()
+    assert str(where) in _text(view)[-1]
+    _press(view, "j")
+    assert "Send code via Claude? y/n" in _text(view)[-1]
+    assert not claude.asked
 
 
 @pytest.mark.parametrize("change", ["", "deleted", "swapped"])

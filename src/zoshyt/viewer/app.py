@@ -56,7 +56,7 @@ _PASTE_START, _PASTE_END = b"\x1b[200~", b"\x1b[201~"
 _SHADE = 0.06
 # How long the code of a cell must stay the same before it is explained: it may be half-written.
 _SETTLE_SECONDS = 1.0
-_ASK_AI = "Send code via Claude? y/n · Anthropic or configured provider"
+_ASK_AI = "Send code via Claude? y/n"
 # How long quitting may wait for a kernel that is just being launched, and for `claude` to end.
 _QUIT_SECONDS = 1.0
 
@@ -285,6 +285,7 @@ class View(Pane):
         self._hidden = False  # whether code cells are folded, except
         self._toggled: set[str] = set()  # these, by id, which are the other way round
         self._note = ""  # about the file; stays until the file is good again
+        self._empty_hint = False  # the file is missing or has loaded successfully
         self._ended: Report | None = None  # the last run; the next key clears it
         self.edit: Edit | None = None  # for the loop, which starts the editor and waits for it
         self._kept = ""  # where a text is that was not saved; the next key clears it
@@ -382,19 +383,24 @@ class View(Pane):
             nb, places = store.load_with_places(self.path)
         except (OSError, store.NotebookError) as e:
             self._stamp = None  # try again at the next poll, even if the file looks the same
-            if not isinstance(e, FileNotFoundError):
+            missing = isinstance(e, FileNotFoundError)
+            if not missing:
                 # Short: advice after a semicolon does not fit in the status line.
                 note = str(e).removeprefix(f"{self.path}: ").partition(";")[0]
             elif self._nb is None:
                 note = "waiting for the file"
             else:
                 note = "file is missing"
-            self.changed |= note != self._note
-            self._note = note
+            if (note, missing) != (self._note, self._empty_hint):
+                self._note, self._empty_hint = note, missing
+                if not self._ids:
+                    self._show([], self._lay_out(), follow=False)
+                self.changed = True
             return
         # A notebook that was there from the start opens at the top.
         first = self._nb is None and not self._note
         self._stamp, self._places, self._note = stamp, places, ""
+        self._empty_hint = True
         now = time.monotonic()
         self._unexplained = {
             (cell.id, cell.source): self._unexplained.get((cell.id, cell.source), now)
@@ -447,10 +453,13 @@ class View(Pane):
 
     def _lay_out(self) -> Page:
         if self._nb is None or not self._nb.cells:
+            if not self._empty_hint:
+                return Page([], [], [], [])
+            name = self.path.name
             return self._empty_page(
                 str(self.path.parent.resolve()),
                 ("echo", "print(1)"),
-                ("zoshyt", "add", "--", self.path.name),
+                ("zoshyt", "add", "--", name) if name.isprintable() else None,
             )
         folded = {
             cell.id
@@ -561,10 +570,16 @@ class View(Pane):
         if self._confirm_ai != ask:
             self._confirm_ai, self.changed = ask, True
 
+    def _ai_question(self) -> str:
+        # Leave room for the status line's leading space and truncation mark.
+        if self._columns < len(_ASK_AI) + 2:
+            return "Claude · send code y/n"
+        return f"{_ASK_AI} · Anthropic or configured provider"
+
     def _explain_state(self) -> str:
         """How many explanations are still to come, or why there are none."""
         if self._confirm_ai:
-            return _ASK_AI
+            return self._ai_question()
         if not self._consent or not self._hidden or self._problem:
             return self._problem
         if self._note and self._request is None:
@@ -759,14 +774,14 @@ class View(Pane):
 
     def _urgent(self) -> list[str]:
         """In a narrow pane, a text to rescue and how the run ended matter more than the place."""
-        if self._confirm_ai:
-            return [_ASK_AI]
         if self._kept:
             where = self._kept
             short = re.sub(r"/cell-\d+\.\w+$", "", where.removeprefix("your text: "))
             if len(where) + 2 > self._columns > len(short):  # with a space before, `…` after
                 where = short  # the folder is enough to find it
             return [where, self._message, self._end_state()]
+        if self._confirm_ai:
+            return [self._ai_question()]
         return [self._end_state(), self._run_state()] if self._ended else []
 
 

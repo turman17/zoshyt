@@ -91,11 +91,12 @@ it shows GitHub your IP address. To switch it off, set `ZOSHYT_NO_UPDATE_CHECK=1
    ```
 
 2. [Tell your agent](#tell-your-agent) about it, once per project.
-3. Work as usual. To try it without an agent, run this in another pane:
+3. Work as usual. An empty pane shows a command you can copy. Run it in another terminal in the
+   folder the pane names.
 
    ```sh
    echo 'Trying a **smaller** step: the loss jumps.' | zoshyt post
-   echo 'print("hello")' | zoshyt add notes.ipynb --run
+   echo 'print("hello")' | zoshyt add notes.ipynb
    ```
 
 ### In Herdr
@@ -199,7 +200,7 @@ A notebook is a standard `.ipynb` file, and all commands share one live Python k
 | `r` | run the selected cell; further cells wait their turn. A mark turns beside the running cell, `*` is beside those that wait, and `✓` or `✗` shows how the last one ended until the next key |
 | `i` | cancel your first `r` that has not begun; otherwise interrupt the running cell, also one that a command started |
 | `e` | [edit](#edit-a-cell) the selected cell in your own editor |
-| `enter` | show the selected cell's explanation in place of its code, or the code again; asks the AI only while `c` hides the code |
+| `enter` | toggle the selected cell between code and its explanation. Requests require approval and happen while `c` hides the code |
 | `c` | show [explanations](#explanations) in place of all code; again to show the code. New cells follow, and `enter` still works on one cell |
 | `z` | open a plot, diagram, long table or long text over the whole pane: the first one in view of the selected cell, else of any cell |
 | `q` or `Ctrl+C` | quit; the kernel stays |
@@ -215,8 +216,9 @@ to fit the pane:
 | `g` / `G` | top / bottom |
 | `z`, `esc` or `q` | close |
 
-Any key closes an opened plot. A new run of the cell updates what is open. Until the output is there
-again, the last one stays and the status line says `old output`.
+A key closes a zoomed plot. While its cell runs again, the previous image stays open with the label
+`old plot` until a replacement appears. The zoom closes if the run finishes without a matching plot.
+An opened table or text shows `old output` while it waits for a replacement.
 
 ### Mouse
 
@@ -225,6 +227,9 @@ it, and the next click closes it. The wheel also scrolls an opened table or text
 click on a code cell's number folds the cell.
 
 ### Edit a cell
+
+Notebook and watch panes show `Paste ignored` when you paste into them. To paste code or text into a
+cell, press `e` and paste in your editor.
 
 `e` opens the selected code or text cell in your terminal editor, over the whole pane: `$VISUAL`, else
 `$EDITOR`, else `nano` or `vi`. Save and close it to put the text into the notebook. That clears the
@@ -244,12 +249,14 @@ An explanation says in a few plain sentences what a cell does. A cell without on
 line. Explanations are saved in the `.ipynb`.
 An AI writes them, and details such as counts can be wrong: check the code before you rely on one.
 
-Asking for them needs the `claude` command, installed and logged in; it uses Haiku. An API key or
-another provider set for `claude` in your environment is used too. Pressing `c` sends the code of
-cells without an explanation to Anthropic, or to that provider, and so does a new or changed cell
-while the code stays hidden. The code goes as it is, including any passwords or keys written in it,
-but only the first 8,000 characters of each cell. Outputs are never sent. `zoshyt open FILE
---no-ai` turns these requests off.
+Press `c` to fold the code. When the pane first needs an explanation, it asks whether to send code
+through the `claude` command to Anthropic or your configured provider. Press `y` to allow it or `n`
+to decline. The answer applies until you close the pane. Saved explanations are available whenever
+you fold a cell, including with `zoshyt open FILE --no-ai`, which disables requests and the prompt.
+
+If you approve, Claude can explain new or changed cells automatically while their code stays folded.
+Requests use Haiku through your logged-in `claude` command and include up to the first 8,000 characters
+of a cell's source, including any secrets written there. Cell outputs stay local.
 
 ### Watch a project
 

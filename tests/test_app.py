@@ -536,6 +536,14 @@ def test_the_selection_follows_its_cell(ten: Path) -> None:
     assert "cell 3/11" in _text(view)[-1]
 
 
+@pytest.mark.parametrize("exists", [False, True])
+def test_an_empty_notebook_keeps_the_quit_hint(path: Path, exists: bool) -> None:
+    if exists:
+        _save(path)
+    view = _open(path, columns=16)
+    assert "q quit" in _text(view)[-1]
+
+
 def test_all_cells_can_disappear(ten: Path) -> None:
     view = _open(ten)
     _press(view, "G", "enter")

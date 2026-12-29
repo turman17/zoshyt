@@ -4,6 +4,7 @@
 terminal, and leaves what the items are, and where they come from, to its subclasses.
 """
 
+import shlex
 from bisect import bisect_right
 from collections.abc import Collection, Sequence
 from typing import NamedTuple
@@ -17,7 +18,20 @@ from zoshyt.pictures import PictureError
 from zoshyt.viewer import external
 from zoshyt.viewer.kitty import png_size
 from zoshyt.viewer.layout import CellSize, Size, Slice, fit_image, visible_slice
-from zoshyt.viewer.render import External, Full, Output, Page, Plot, Row, Table, open_full, to_ansi
+from zoshyt.viewer.render import (
+    DIM,
+    External,
+    Full,
+    Output,
+    Page,
+    Plot,
+    Row,
+    Table,
+    clean,
+    open_full,
+    to_ansi,
+    wrap,
+)
 from zoshyt.viewer.texts import Found, Key, Spot
 
 _WHEEL_ROWS = 3
@@ -241,6 +255,24 @@ class Pane:
     def _lay_out(self) -> Page:
         """Return the page of the current items for the current size."""
         return self._page
+
+    def _empty_page(
+        self, folder: str, send: tuple[str, ...], receive: tuple[str, ...], detail: str = ""
+    ) -> Page:
+        """Show a shell pipeline that adds the first item."""
+        command = _shell_lines(send, receive, self._columns)
+        where = clean(folder).replace("\n", " ")
+        rows: list[Row] = []
+        for paragraph in (
+            "Nothing here yet.",
+            command,
+            f"Run this in another terminal in {where}",
+            detail,
+        ):
+            if paragraph:
+                rows.extend(wrap(Text.styled(paragraph, DIM), self._columns))
+                rows.append([])
+        return Page(rows[:-1], [], [], [])
 
     def _news(self) -> list[str]:
         """What the status line says after the place; empty texts are left out."""
@@ -493,7 +525,7 @@ class Pane:
         if nothing else is in view.
         """
         opened = self.opened
-        follow = follow and not opened
+        follow = follow and bool(ids) and not opened
         old, old_ids = self._page, self._ids
         chosen = old_ids[self._selected] if old_ids else None
         on_last = self._selected >= len(old_ids) - 1
@@ -516,7 +548,7 @@ class Pane:
 
     def _same_place(self, old: Page, old_ids: list[str], moved: Collection[str]) -> int:
         """Return the scroll position that keeps the content of page `old` where it was."""
-        if not old_ids:
+        if not old_ids or not self._ids:
             return 0
         new_starts = dict(zip(self._ids, self._page.starts, strict=True))
         top = bisect_right(old.starts, self.scroll) - 1
@@ -743,6 +775,9 @@ class Pane:
         name.truncate(max(1, self._columns // 2), overflow="ellipsis")
         number = self._selected + 1 if self._ids else 0
         place, hints = [name.plain, f"{self._ITEM} {number}/{len(self._ids)}"], self._HINTS
+        if not self._ids:
+            place = ["q quit", *place]
+            hints = hints.replace("  q quit", "")
         if self._sheet:
             # How to leave comes first, and no file name: a pane beside an agent is narrow.
             place = [_SHEET_CLOSE, place[1], *self._sheet.place(self._columns, self._pane_rows)]
@@ -758,6 +793,42 @@ class Pane:
             text.append(f" · {hints}")
         text.truncate(self._columns, overflow="ellipsis", pad=True)
         return [Segment(text.plain, _REVERSE)]
+
+
+def _shell_lines(send: tuple[str, ...], receive: tuple[str, ...], columns: int) -> str:
+    """Break a pipeline into copyable POSIX shell lines."""
+    width = max(8, columns - 2)  # space for a continuation, even next to an apostrophe
+    words = [*(_shell_word(arg, width) for arg in send), ["|"]]
+    words.extend(_shell_word(arg, width) for arg in receive)
+    lines: list[str] = []
+    line = ""
+    for first, *rest in words:
+        joined = f"{line} {first}" if line else first
+        if line and cell_len(joined) > width:
+            lines.append(line if line.endswith(" |") else line + " \\")
+            line = first
+        else:
+            line = joined
+        if rest:
+            # Line continuations without spaces concatenate parts of the same word.
+            lines.extend(part + "\\" for part in [line, *rest[:-1]])
+            line = rest[-1]
+    return "\n".join([*lines, line])
+
+
+def _shell_word(word: str, width: int) -> list[str]:
+    quoted = shlex.quote(word)
+    if cell_len(quoted) <= width:
+        return [quoted]
+    parts = []
+    chunk = ""
+    for char in word:
+        if chunk and cell_len(shlex.quote(chunk + char)) > width:
+            parts.append(shlex.quote(chunk))
+            chunk = char
+        else:
+            chunk += char
+    return [*parts, shlex.quote(chunk)]
 
 
 def _narrowed(plot: Plot, columns: int) -> Plot:

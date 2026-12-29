@@ -439,8 +439,12 @@ class View(Pane):
     # Layout
 
     def _lay_out(self) -> Page:
-        if self._nb is None:
-            return self._page
+        if self._nb is None or not self._nb.cells:
+            return self._empty_page(
+                str(self.path.parent.resolve()),
+                ("echo", "print(1)"),
+                ("zoshyt", "add", "--", self.path.name),
+            )
         folded = {
             cell.id
             for cell in self._nb.cells

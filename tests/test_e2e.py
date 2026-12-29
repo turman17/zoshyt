@@ -607,3 +607,42 @@ def test_watch_recovers_from_a_paste_with_no_end(
     time.sleep(2.2)
     pane.send(b"q")
     assert_clean_exit(pane, 0)
+
+
+@pytest.mark.parametrize("watch", [False, True])
+@pytest.mark.parametrize("columns", [32, 100])
+def test_the_empty_pane_command_works_as_shown(
+    path: Path, start: Callable[..., Pane], watch: bool, columns: int
+) -> None:
+    folder = path.parent / "a folder"
+    folder.mkdir()
+    notebook = folder / "-reader's notes for the first notebook.ipynb"
+    pane = start(folder if watch else notebook, WATCH if watch else OPEN)
+    pane.output = b""
+    pane.size(columns, 29)
+    frame = screen_with(pane, b"\x1b[29;1H")
+    assert b"another terminal" in frame
+    shown = [
+        line for line in re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"\n", frame).splitlines() if line
+    ]
+    start_row = shown.index(b"Nothing here yet.") + 1
+    end_row = next(i for i, line in enumerate(shown) if line.startswith(b"Run this"))
+    example = b"\n".join(shown[start_row:end_row]).decode()
+    result = subprocess.run(
+        ["/bin/sh", "-c", example],
+        cwd=folder,
+        env={**os.environ, "PATH": os.pathsep.join([str(Path(ZOSHYT).parent), os.environ["PATH"]])},
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    if watch:
+        screen_with(pane, b"Hello from Zoshyt")
+    else:
+        (cell,) = store.load(notebook).cells
+        assert cell.source == "print(1)"
+        assert cell.execution_count is None
+        screen_with(pane, b"print(1)")
+    pane.send(b"q")
+    assert_clean_exit(pane, 0)

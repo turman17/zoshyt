@@ -7,7 +7,7 @@ colours and text styles (SGR). Rows and columns are terminal cells counted from 
 import base64
 import io
 import re
-from collections.abc import Callable, Collection, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from functools import lru_cache
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -199,6 +199,7 @@ class Renderer:
         text_colour: str = "#dddddd",
         background: str = "#000000",
         near: Collection[str] | None = None,
+        skipped: Mapping[str, str | None] | None = None,
     ) -> Page:
         """Lay out the notebook for a pane `width` columns wide, cell numbers included.
 
@@ -206,8 +207,11 @@ class Renderer:
         whose code is shown as its explanation, or as one line if it has none. `shade` is the
         background colour of code, if any. Formulas and diagrams have the `text_colour`,
         on the terminal's `background`, and only those in the cells whose ids are in `near` are
-        drawn, or all without it.
+        drawn, or all without it. `skipped` has the result of `store.skip_note` by cell id, which
+        takes long for large outputs; without it, this is worked out here.
         """
+        if skipped is None:
+            skipped = {node.id: store.skip_note(node) for node in nb.cells}
         width = max(1, width)
         gutter = max(3, len(str(len(nb.cells)))) + 1
         if width < gutter + _MIN_TEXT_WIDTH:
@@ -231,7 +235,7 @@ class Renderer:
                 outputs,
                 about,
                 laid.get(node.id),
-                store.skip_note(node),
+                skipped.get(node.id),
             )
             done = self._cells.get(node.id)
             if done is None or done.settings != settings or done.content != content:

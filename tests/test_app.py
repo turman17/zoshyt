@@ -4001,6 +4001,33 @@ def test_a_pinned_plot_is_not_called_earlier_output(path: Path) -> None:
     assert "Earlier output" not in _text(view)[-1]
 
 
+def test_skip_notes_are_worked_out_once_per_reload(
+    path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each one takes a hash of all outputs of the cell, which can be large."""
+    _save(path, _code("a"), _plot("b", _png()), _code("c", 30))
+    _mark_skipped(path)
+    asked: list[str] = []
+    skip_note = store.skip_note
+
+    def count(cell: NotebookNode) -> str | None:
+        asked.append(cell.id)
+        return skip_note(cell)
+
+    monkeypatch.setattr(store, "skip_note", count)
+    view = _open(path)
+    assert sorted(asked) == ["a", "b", "c"]
+    view.resize(50, 30, CELL)
+    _press(view, "enter", "c", "c", "pagedown", "g")
+    view._refresh()  # as when a formula is drawn
+    view.poll()
+    assert len(asked) == 3
+    assert any("Earlier output" in line for line in _text(view))
+    store.edit_cell(path, 1, "new")
+    view.poll()
+    assert sorted(asked) == ["a", "a", "b", "b", "c", "c"]
+
+
 def test_a_mark_keeps_the_place_and_shows_after_reopening(path: Path) -> None:
     _save(path, _code("a"), _printed("b", "result"), _code("c", 30))
     view = _open(path)

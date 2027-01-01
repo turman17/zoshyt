@@ -53,17 +53,20 @@ def show(path: Path, number: int | None) -> int:
 
 
 def show_selected(path: Path) -> int:
-    """Do the same as `show` for the cell, or a folder's card, that is selected in the pane."""
+    """Do the same as `show` for the cell, or a folder's card, that is selected in the pane.
+
+    The plot that is zoomed there is marked.
+    """
     if path.is_dir():
         return _show_card(path)
     try:
-        cell_id = selection.read(path)
+        cell_id, plot = selection.read_with_plot(path)
     except NotebookError:
         store.load(path)  # a missing or broken notebook is the better thing to report
         raise
     for number, cell in enumerate(store.load(path).cells, 1):
         if cell.id == cell_id:
-            return _show(path, [(number, cell)])
+            return _show(path, [(number, cell)], zoomed=plot and _find_plot(cell, plot))
     raise NotebookError(f"{path}: the selected cell is no longer in the notebook")
 
 
@@ -126,7 +129,44 @@ def stop(path: Path) -> int:
     return 0
 
 
-def _show(path: Path, cells: list[tuple[int, NotebookNode]], *, everything: bool = False) -> int:
+def _find_plot(cell: NotebookNode, plot: selection.PlotMark) -> int | None:
+    """Return the index of the output with this plot, or None if it is not there any more.
+
+    The pane and `show` each skip some broken PNGs. If not the same ones, their numbers differ.
+    """
+    from zoshyt.viewer.kitty import png_size
+
+    found = []
+    for index, output in enumerate(cell.get("outputs", [])):
+        if not _is_plot(output):
+            continue
+        try:
+            png = base64.b64decode(output.data["image/png"])
+        except ValueError:
+            continue
+        try:
+            png_size(png)
+            in_pane = True
+        except ValueError:
+            in_pane = False
+        if in_pane != _is_png(png):
+            return None
+        if in_pane:
+            found.append((index, png))
+    if len(found) != plot.count or not 1 <= plot.position <= plot.count:
+        return None
+    index, png = found[plot.position - 1]
+    return index if selection.PlotMark.of(png, plot.position, plot.count) == plot else None
+
+
+def _show(
+    path: Path,
+    cells: list[tuple[int, NotebookNode]],
+    *,
+    everything: bool = False,
+    zoomed: int | None = None,
+) -> int:
+    """Print the cells; `zoomed` is the index of the output to mark, if there is just one cell."""
     plots = _PlotFolder(path)
     blocks = []
     for n, cell in cells:
@@ -135,7 +175,7 @@ def _show(path: Path, cells: list[tuple[int, NotebookNode]], *, everything: bool
             lines.append(f"about: {_one_line(about)}")
         lines.append(plain(cell.source).rstrip("\n"))
         if cell.get("outputs"):
-            lines += ["--- output", *_output_lines(cell, n, plots)]
+            lines += ["--- output", *_output_lines(cell, n, plots, zoomed)]
         plots.remove_old(n)
         blocks.append("\n".join(lines))
     if everything:
@@ -196,13 +236,20 @@ def _run_lines(path: Path, number: int, outputs: list[NotebookNode]) -> list[str
     return lines
 
 
-def _output_lines(cell: NotebookNode, number: int, plots: "_PlotFolder") -> Iterator[str]:
-    for output in cell.outputs:
+def _output_lines(
+    cell: NotebookNode, number: int, plots: "_PlotFolder", zoomed: int | None
+) -> Iterator[str]:
+    for index, output in enumerate(cell.outputs):
         if _is_plot(output):
             saved = plots.save(number, output.data["image/png"])
-            yield f"[plot: {saved or 'invalid PNG data, not saved'}]"
+            name = "selected plot" if index == zoomed else "plot"
+            yield f"[{name}: {saved or 'invalid PNG data, not saved'}]"
         elif text := _text(output):
             yield text
+
+
+def _is_png(data: bytes) -> bool:
+    return data.startswith(_PNG_START) and _PNG_END in data
 
 
 def _is_plot(output: NotebookNode) -> bool:
@@ -281,7 +328,7 @@ class _PlotFolder:
             png = base64.b64decode(data)
         except ValueError:
             return None
-        if not png.startswith(_PNG_START) or _PNG_END not in png:
+        if not _is_png(png):
             return None
         self._create()
         position = list(self.saved.values()).count(number) + 1

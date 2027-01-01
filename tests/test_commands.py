@@ -1,5 +1,6 @@
 """Tests of `run`, `show` and `stop` through the installed `zoshyt` program, on real kernels."""
 
+import base64
 import json
 import os
 import re
@@ -19,7 +20,7 @@ from jupyter_client.channels import ZMQSocketChannel
 from nbformat.v4 import new_output
 
 from zoshyt import cli, commands, feed, files, kernel, store
-from zoshyt.selection import Publisher
+from zoshyt.selection import PlotMark, Publisher
 
 ZOSHYT = str(Path(sys.executable).with_name("zoshyt"))
 PLOT = "import matplotlib.pyplot as plt\nplt.plot([1, 2]);"
@@ -761,3 +762,75 @@ def test_show_leaves_out_an_explanation_of_older_code_or_of_text(path: Path) -> 
     store.edit_cell(path, 1, "x = 2")
     store.add_cell(path, "# Title", markdown=True, about="A title.")
     assert zoshyt("show", path) == (0, "[1] code\nx = 2\n\n[2] markdown\n# Title\n", "")
+
+
+# The zoomed plot in `show --selected`
+
+ONE = base64.b64decode(plot_data())
+RED, GREEN, BLUE = ONE + b"red", ONE + b"green", ONE + b"blue"  # readers stop at the PNG's end
+CUT = ONE[:30]  # the pane shows it, as it has a size, and `show` does not save it
+NO_SIZE = ONE[:16] + bytes(8) + ONE[24:]  # the other way round
+
+
+def zoomed(path: Path, pane: Publisher, *outputs: bytes | dict, zoom: PlotMark) -> str:
+    """Return what `show --selected` prints for a cell with these PNGs and other outputs."""
+    shown = [png(base64.b64encode(o).decode()) if isinstance(o, bytes) else o for o in outputs]
+    number = with_output(path, "plots", *shown)
+    pane.set(store.load(path).cells[number - 1].id, zoom)
+    code, out, err = zoshyt("show", path, "--selected")
+    assert (code, err) == (0, "")
+    # Apart from the mark, it is what `show` prints.
+    assert out.replace("[selected plot: ", "[plot: ") == zoshyt("show", path, str(number))[1]
+    return out
+
+
+def marked(output: str) -> list[Path]:
+    return [Path(p) for p in re.findall(r"^\[selected plot: (/.*\.png)\]$", output, re.MULTILINE)]
+
+
+def test_show_selected_marks_the_zoomed_plot(path: Path, pane: Publisher) -> None:
+    outputs = [stream("a\n"), RED, stream("b\n"), stream("c\n"), GREEN, BLUE]
+    out = zoomed(path, pane, *outputs, zoom=PlotMark.of(GREEN, 2, 3))
+    [file] = marked(out)
+    assert file.name == "1-2.png"
+    assert file.read_bytes() == GREEN
+    assert len(plot_paths(out)) == 2
+
+
+def test_show_selected_marks_one_of_equal_plots(path: Path, pane: Publisher) -> None:
+    out = zoomed(path, pane, RED, RED, RED, zoom=PlotMark.of(RED, 2, 3))
+    assert [file.name for file in marked(out)] == ["1-2.png"]
+
+
+@pytest.mark.parametrize(
+    "outputs",
+    [
+        [GREEN, RED, BLUE],  # moved
+        [RED, BLUE, BLUE],  # changed
+        [RED, GREEN],  # others came or went
+        [RED, GREEN, BLUE, BLUE],
+        [RED],
+        [],
+    ],
+)
+def test_show_selected_marks_nothing_if_the_plots_changed(
+    path: Path, pane: Publisher, outputs: list[bytes]
+) -> None:
+    assert marked(zoomed(path, pane, *outputs, zoom=PlotMark.of(GREEN, 2, 3))) == []
+
+
+def test_show_selected_does_not_count_what_is_no_plot_anywhere(path: Path, pane: Publisher) -> None:
+    out = zoomed(path, pane, b"hello", RED, GREEN, zoom=PlotMark.of(GREEN, 2, 2))
+    assert [file.read_bytes() for file in marked(out)] == [GREEN]
+
+
+@pytest.mark.parametrize(
+    "outputs",
+    [[CUT, RED, RED, NO_SIZE], [CUT, RED, RED], [RED, RED, NO_SIZE]],
+)
+def test_show_selected_marks_nothing_if_the_pane_counts_other_plots(
+    path: Path, pane: Publisher, outputs: list[bytes]
+) -> None:
+    """With the first, both count three, but the second of them is not the same one."""
+    count = sum(png != NO_SIZE for png in outputs)
+    assert marked(zoomed(path, pane, *outputs, zoom=PlotMark.of(RED, 2, count))) == []

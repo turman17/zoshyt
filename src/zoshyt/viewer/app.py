@@ -292,7 +292,7 @@ class View(Pane):
         self._kept = ""  # where a text is that was not saved; the next key clears it
         self._runner = Runner(path)
         self._publisher: Publisher | None = None
-        self._acted = 0  # when the user last selected, opened or closed something
+        self._acted = 0  # when the user last selected, opened, closed, pinned or flipped
         self._step = 0  # of the mark beside the running cell
         self._runs: list[str] = []  # cells to run, by id; the first one is running
         self._consent: bool | None = None if ai else False
@@ -329,8 +329,9 @@ class View(Pane):
             return
         if self._publisher is None:
             self._publisher = Publisher(self.path)
-        zoom = self._zoom
-        plot = PlotMark.of(zoom.png, zoom.number + 1, zoom.count) if zoom and not zoom.old else None
+        zoom, plot = self._zoom, None
+        if zoom and not zoom.old and not self._on_pin:
+            plot = PlotMark.of(zoom.png, zoom.number + 1, zoom.count)
         self._publisher.set(self.selected, plot, acted=self._acted)
 
     # Events
@@ -367,9 +368,9 @@ class View(Pane):
             return
         if self._kept and not key.startswith("wheel"):  # which a trackpad also sends by accident
             self._kept, self.changed = "", True
-        before = self.selected, self.opened
+        before = self.selected, self.opened, self._pin, self._on_pin
         super().press(key)
-        if (self.selected, self.opened) != before:
+        if (self.selected, self.opened, self._pin, self._on_pin) != before:
             self._acted = time.monotonic_ns()
         self._load_near()
 

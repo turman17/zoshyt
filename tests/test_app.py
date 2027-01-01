@@ -1733,6 +1733,98 @@ def test_an_old_plot_is_not_published(path: Path, fake: FakeKernel) -> None:
         view.close()
 
 
+def test_a_pinned_plot_is_compared_while_its_cell_runs_again(path: Path, fake: FakeKernel) -> None:
+    old, new = _png(400, 200), _png(300, 200)
+    _save(path, _plot("p", old))
+    view = _open(path)
+    try:
+        _press(view, "r", "z", "p")
+        assert _text(view)[-1].startswith(" current · plot pinned · plot 1 of 1")
+        _wait_for(lambda: fake.started)
+        _save(path, _code("p", 1))
+        view.poll()
+        assert _text(view)[-1].startswith(" current · plot pinned · old plot")
+        _press(view, " ")
+        assert _text(view)[-1].startswith(" pinned")
+        assert "old plot" not in _text(view)[-1]
+        _save(path, _plot("p", new))
+        view.poll()
+        for png, status in ((old, " pinned"), (new, " current · plot 1 of 1"), (old, " pinned")):
+            assert [shown for shown, _, _ in view.plots()] == [png]
+            assert _text(view)[-1].startswith(status)
+            _press(view, " ")
+    finally:
+        fake.finish(kernel.Outcome.OK)
+        view.close()
+
+
+def test_the_pin_does_not_stand_in_for_a_plot_that_is_gone(path: Path, fake: FakeKernel) -> None:
+    old = _png(400, 200)
+    _save(path, _plot("p", old))
+    view = _open(path)
+    try:
+        _press(view, "r", "z", "p", " ")
+        _wait_for(lambda: fake.started)
+        _save(path, _code("p", 1))
+        view.poll()
+        assert view.opened
+    finally:
+        fake.finish(kernel.Outcome.OK)
+    _status_with(view, "cell 1 done")
+    assert not view.opened
+    assert view.plots() == []
+    _save(path, _plot("p", _png(300, 200)))
+    view.poll()
+    _press(view, "z")
+    assert [png for png, _, _ in view.plots()] == [_png(300, 200)]
+    _press(view, " ")
+    assert [png for png, _, _ in view.plots()] == [old]
+    view.close()
+
+
+def test_the_pinned_plot_is_never_published(path: Path) -> None:
+    red, green = _png(400, 200), _png(400, 210)
+    _save(path, _plot("p", red), _plot("q", green))
+    view = _open(path, lines=61)
+    _press(view, "z", "p")
+    assert _published(view) == ("p", selection.PlotMark.of(red, 1, 1))
+    _press(view, "z", "j", "z")
+    live = ("q", selection.PlotMark.of(green, 1, 1))
+    assert _published(view) == live
+    _press(view, " ")
+    assert _published(view) == ("q", None)
+    _save(path, _plot("p", red), _plot("q", red))  # also if the live plot is the same now
+    view.poll()
+    assert _published(view) == ("q", None)
+    _press(view, " ")
+    assert _published(view) == ("q", selection.PlotMark.of(red, 1, 1))
+    view.close()
+
+
+def test_pinning_and_flipping_count_as_using_the_pane(path: Path) -> None:
+    _save(path, _plot("p", _png()), _code("b"))
+    first, second = _open(path, lines=61), _open(path, lines=61)
+    _press(first, "z")
+    for key in ("p", " ", " "):
+        _press(second, "G", "g", "G")
+        assert _published(second) == ("b", None)
+        _press(first, key)
+        assert _published(first)[0] == "p"
+    for view in (first, second):
+        view.close()
+
+
+def test_a_new_pane_has_no_pin(path: Path) -> None:
+    _save(path, _plot("p", _png()))
+    view = _open(path)
+    _press(view, "z", "p")
+    view.close()
+    view = _open(path)
+    _press(view, "z", " ")
+    assert not view.opened
+    view.close()
+
+
 def test_the_mark_is_drawn_only_where_the_running_cell_is(ten: Path, fake: FakeKernel) -> None:
     view = _open(ten)
     _press(view, "r", "G")

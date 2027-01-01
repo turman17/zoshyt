@@ -217,11 +217,23 @@ to fit the pane:
 | `g` / `G` | top / bottom |
 | `z`, `esc` or `q` | close |
 
-A key closes a zoomed plot. The status line says which one it is, such as `plot 2 of 3`, and
+Any key but `p` closes a zoomed plot. The status line says which one it is, such as `plot 2 of 3`, and
 `zoshyt show FILE --selected` marks the same one for the agent. While its cell runs again, the
 previous image stays open with the label `old plot` until a replacement appears. The zoom closes if
 the run finishes without a matching plot. An opened table or text shows `old output` while it waits
 for a replacement.
+
+To compare a plot with a later one, pin it:
+
+| Key in a zoomed plot | Action |
+|---|---|
+| `p` | pin the plot, in place of the one pinned before |
+| `space` | with a pin, flip between the pinned plot and the current one |
+
+Then run the cell again, or close the plot and zoom another. The status line starts with `pinned` or
+`current`. The pinned plot keeps its pixels until you pin another or quit the pane. It is only for
+you: while it is shown, `zoshyt show FILE --selected` prints the current cell and marks no plot. This
+works in the watch pane too, also when an image file is replaced.
 
 ### Mouse
 

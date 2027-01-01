@@ -33,7 +33,7 @@ from rich.style import Style
 
 from zoshyt import explain, store, updates
 from zoshyt.pictures import Pictures
-from zoshyt.selection import Publisher
+from zoshyt.selection import PlotMark, Publisher
 from zoshyt.text import plain
 from zoshyt.viewer import editor
 from zoshyt.viewer.editor import Draft, EditorError
@@ -277,6 +277,7 @@ class View(Pane):
     _PASTE_HINT = "Paste ignored · e edit cell"
     _HINTS = "z open  c code  ↑↓ cell  q quit  r run  e edit  ⏎ fold  i interrupt  g/G ends"
     _NOTHING = "no plot or shortened output in view"
+    _NUMBERS_PLOTS = True
     needs_text_colour = True  # for formulas and diagrams, which can arrive later
 
     def __init__(self, path: Path, *, ai: bool = True) -> None:
@@ -291,6 +292,7 @@ class View(Pane):
         self._kept = ""  # where a text is that was not saved; the next key clears it
         self._runner = Runner(path)
         self._publisher: Publisher | None = None
+        self._acted = 0  # when the user last selected, opened or closed something
         self._step = 0  # of the mark beside the running cell
         self._runs: list[str] = []  # cells to run, by id; the first one is running
         self._consent: bool | None = None if ai else False
@@ -322,12 +324,14 @@ class View(Pane):
         self._runner.close()
 
     def publish(self) -> None:
-        """Tell other processes which cell is selected, once the notebook was loaded."""
+        """Tell other processes which cell and plot are selected, once the notebook was loaded."""
         if self._nb is None:
             return
         if self._publisher is None:
             self._publisher = Publisher(self.path)
-        self._publisher.set(self.selected)
+        zoom = self._zoom
+        plot = PlotMark.of(zoom.png, zoom.number + 1, zoom.count) if zoom and not zoom.old else None
+        self._publisher.set(self.selected, plot, acted=self._acted)
 
     # Events
 
@@ -363,10 +367,16 @@ class View(Pane):
             return
         if self._kept and not key.startswith("wheel"):  # which a trackpad also sends by accident
             self._kept, self.changed = "", True
+        before = self.selected, self.opened
         super().press(key)
+        if (self.selected, self.opened) != before:
+            self._acted = time.monotonic_ns()
         self._load_near()
 
     def click(self, row: int, column: int) -> None:
+        if self.opened or self._item_at(row) is not None:
+            # Also on the selected cell: another pane may have been used since.
+            self._acted, self.changed = time.monotonic_ns(), True
         super().click(row, column)
         self._load_near()
 

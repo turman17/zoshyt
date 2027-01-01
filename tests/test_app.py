@@ -1353,6 +1353,101 @@ def test_the_cell_of_an_opened_output_stays_selected(path: Path, cell: NotebookN
     assert any("▌" in line for line in _text(view)[:-1])
 
 
+def _published(view: View) -> tuple[str, selection.PlotMark | None]:
+    view.publish()
+    return selection.read_with_plot(view.path)
+
+
+def test_the_zoomed_plot_is_counted_and_published_until_it_closes(path: Path) -> None:
+    red, green, blue = _png(400, 200), _png(400, 210), _png(400, 220)
+    cell = _plot("p", red, green, blue)
+    for at in (2, 1, 0):  # texts and tables are not counted
+        cell.outputs.insert(at, new_output("stream", text=f"text {at}\n"))
+    cell.outputs.insert(1, _table("t", 2).outputs[0])
+    _save(path, _code("a"), cell)
+    view = _open(path, lines=81)
+    _, column, part = view.plots()[1]
+    view.click(part.row, column)
+    assert "plot 2 of 3" in _text(view)[-1]
+    assert _published(view) == ("p", selection.PlotMark.of(green, 2, 3))
+    _press(view, "z")
+    assert "plot 2 of 3" not in _text(view)[-1]
+    assert _published(view) == ("p", None)
+    _press(view, "z")
+    assert "plot 1 of 3" in _text(view)[-1]
+    assert _published(view) == ("p", selection.PlotMark.of(red, 1, 3))
+    view.close()
+
+
+def test_the_number_of_the_zoomed_plot_can_be_read_in_a_narrow_pane(path: Path) -> None:
+    _save(path, _plot("p", _png()))
+    view = _open(path, columns=32)
+    _press(view, "z")
+    assert "plot 1 of 1" in _text(view)[-1]
+
+
+def test_a_zoomed_plot_that_moved_or_changed_is_published_again(path: Path) -> None:
+    red, green, blue = _png(400, 200), _png(400, 210), _png(400, 220)
+    _save(path, _plot("p", red, green))
+    view = _open(path, lines=61)
+    _, column, part = view.plots()[1]
+    view.click(part.row, column)
+    for pngs, mark in (
+        ([green, red, blue], selection.PlotMark.of(green, 1, 3)),
+        ([blue, red, red], selection.PlotMark.of(blue, 1, 3)),
+    ):
+        _save(path, _plot("p", *pngs))
+        view.poll()
+        assert view.changed
+        assert f"plot {mark.position} of 3" in _text(view)[-1]
+        assert _published(view) == ("p", mark)
+    _save(path, _plot("p", red, red))
+    view.poll()
+    assert _published(view) == ("p", None)
+    view.close()
+
+
+def test_only_the_user_moves_the_selection_to_another_pane(path: Path) -> None:
+    red, green = _png(400, 200), _png(400, 210)
+    _save(path, _plot("p", red), _code("b"))
+    first, second = _open(path, lines=61), _open(path, lines=61)
+    _press(first, "z")
+    assert _published(first) == ("p", selection.PlotMark.of(red, 1, 1))
+    _press(second, "G")
+    assert _published(second) == ("b", None)
+    _save(path, _plot("p", green), _code("b"), _code("new"))
+    for view in (first, second):
+        view.poll()
+        assert _published(view)[0] == second.selected
+    _press(first, "z")  # closing is the user's too
+    assert _published(first) == ("p", None)
+    _press(second, "wheeldown")  # does nothing there
+    assert _published(second) == ("p", None)
+    second.changed = False
+    second.click(second._page.starts[second._selected], 20)  # the cell that is selected already
+    assert second.changed
+    assert _published(second) == (second.selected, None)
+    for view in (first, second):
+        view.close()
+
+
+def test_a_pane_that_follows_new_cells_does_not_take_the_selection(path: Path) -> None:
+    _save(path, _code("a"), _code("b"))
+    chosen, follower = _open(path), _open(path)
+    _press(chosen, "j", "k")
+    assert _published(chosen) == ("a", None)
+    _press(follower, "G")
+    assert _published(follower) == ("b", None)
+    _press(chosen, "j", "k")
+    assert _published(chosen) == ("a", None)
+    _save(path, _code("a"), _code("b"), _code("new"))
+    follower.poll()
+    assert follower.selected == "new"
+    assert _published(follower) == ("a", None)
+    for view in (chosen, follower):
+        view.close()
+
+
 # Mouse
 
 
@@ -1615,6 +1710,27 @@ def test_zoom_keeps_old_plot_until_a_rerun_finishes(
         fake.finish(kernel.Outcome.OK)
     _status_with(view, "cell 1 done")
     assert view.opened == new_plot
+
+
+def test_an_old_plot_is_not_published(path: Path, fake: FakeKernel) -> None:
+    old, new = _png(400, 200), _png(300, 200)
+    _save(path, _plot("p", old))
+    view = _open(path)
+    try:
+        _press(view, "r", "z")
+        _wait_for(lambda: fake.started)
+        assert _published(view)[1] is not None
+        _save(path, _code("p", 1))
+        view.poll()
+        assert view.opened
+        assert " of " not in _text(view)[-1]
+        assert _published(view) == ("p", None)
+        _save(path, _plot("p", new))
+        view.poll()
+        assert _published(view) == ("p", selection.PlotMark.of(new, 1, 1))
+    finally:
+        fake.finish(kernel.Outcome.OK)
+        view.close()
 
 
 def test_the_mark_is_drawn_only_where_the_running_cell_is(ten: Path, fake: FakeKernel) -> None:

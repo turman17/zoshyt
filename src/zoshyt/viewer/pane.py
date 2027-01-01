@@ -188,6 +188,7 @@ class Pane:
     _PASTE_HINT = "Paste ignored"
     _HINTS = "z open  ↑↓ item  q quit  g/G ends"
     _NOTHING = "nothing to open in view"
+    _NUMBERS_PLOTS = False  # whether the status line tells which plot of its item is zoomed
     needs_text_colour = False  # whether to ask the terminal for `text_colour`, which takes time
 
     def __init__(self, title: str) -> None:
@@ -785,8 +786,12 @@ class Pane:
             place = [_SHEET_CLOSE, place[1], *self._sheet.place(self._columns, self._pane_rows)]
             hints = _SHEET_HINTS
         elif self._zoom:
-            old = ["old plot"] if self._zoom.old else []
-            place, hints = [_PLOT_CLOSE, *old, *place], ""
+            what = []
+            if self._zoom.old:
+                what = ["old plot"]
+            elif self._NUMBERS_PLOTS:
+                what = [f"plot {self._zoom.number + 1} of {self._zoom.count}"]
+            place, hints = [_PLOT_CLOSE, *what, *place], ""
         status = [*place, *self._news(), self._notice]
         urgent = self._urgent()
         paste = self._PASTE_HINT if self._paste_notice else ""

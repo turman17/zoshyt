@@ -7,7 +7,7 @@
 Zoshyt (зошит, "notebook") is a terminal notebook pane that sits beside a coding agent. The agent adds and runs cells through a CLI; the person watches code, text and plots appear in one scrolling view. Main constraint: the standard `.ipynb` file is the source of truth, and images must render inside Herdr through the Kitty graphics protocol.
 
 ## Map
-- `src/zoshyt/store.py`: the only module that reads or writes the `.ipynb`
+- `src/zoshyt/store.py`: the only notebook file I/O, plus active-cell lookup through the run lock
 - `src/zoshyt/cli.py`: commands; imports heavy modules only when needed
 - `src/zoshyt/commands.py`: `run`, `show` and `stop`, as plain text for the agent
 - `src/zoshyt/feed.py`: the cards of a project; the only module that touches `.zoshyt/`
@@ -21,9 +21,9 @@ Zoshyt (зошит, "notebook") is a terminal notebook pane that sits beside a c
 - `src/zoshyt/table.py`: the table in a cell's HTML output, for the pane and `show`
 - `src/zoshyt/explain.py`: explains code cells in plain words; the only module that knows `claude`
 - `src/zoshyt/updates.py`: asks GitHub for a newer release when a pane opens
-- `src/zoshyt/kernel.py`: start, reuse, interrupt and stop the kernel; run cells and save outputs
-- `src/zoshyt/viewer/pane.py`: what all panes share: position, selection, opened outputs, drawing
-- `src/zoshyt/viewer/app.py`: the notebook pane, the loop, and running cells in the background
+- `src/zoshyt/kernel.py`: control kernels, record the active cell in the run lock and save outputs
+- `src/zoshyt/viewer/pane.py`: shared pane layout, selection, opened outputs and empty commands
+- `src/zoshyt/viewer/app.py`: notebook pane, consent, key reader, terminal and editor handoff
 - `src/zoshyt/viewer/cards.py`: cards of the feed to styled rows and pictures
 - `src/zoshyt/viewer/texts.py`: lays out Markdown with its pictures, formulas and diagrams, for both views
 - `src/zoshyt/viewer/external.py`: opens pictures in Preview where the terminal cannot show them

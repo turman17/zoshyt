@@ -9,8 +9,6 @@ from collections.abc import Collection
 from functools import partial
 from pathlib import Path
 
-from rich.text import Text
-
 from zoshyt import feed, files
 from zoshyt.feed import Card, FeedError, Stamp
 from zoshyt.files import Watcher
@@ -20,19 +18,13 @@ from zoshyt.viewer.app import open_pane
 from zoshyt.viewer.cards import Cards, has_failed
 from zoshyt.viewer.layout import CellSize
 from zoshyt.viewer.pane import Pane, Sheet, Zoom
-from zoshyt.viewer.render import DIM, Full, Output, Page, clean, wrap
+from zoshyt.viewer.render import Full, Output, Page
 from zoshyt.viewer.texts import Found, Key, Spot, ask
 
 # How many of the newest cards get their pictures before it is known what is in view.
 _FIRST_CARDS = 3
 # Where a failed run is opened: at the end of its output, however long that turns out to be.
 _LAST_ROW = sys.maxsize
-_EMPTY = (
-    "Nothing here yet.",
-    "Images, diagrams and Markdown files appear when they are created or changed in this folder: "
-    "{folder}",
-    "The agent, or you, can add notes and files with `zoshyt post`.",
-)
 
 
 class FeedView(Pane):
@@ -185,22 +177,20 @@ class FeedView(Pane):
             self._near,
             background=self.background,
         )
-        return page if self._feed else self._empty_page()
+        if self._feed or not self._loaded:
+            return page
+        return self._empty_page(
+            str(self._folder),
+            ("echo", "Hello from Zoshyt"),
+            ("zoshyt", "post"),
+            "Images, diagrams and Markdown files appear when they are created or changed here.",
+        )
 
     def _spot_in(self, item_id: str, row: int) -> Spot | None:
         return self._cards.spot_in(item_id, row)
 
     def _row_in(self, item_id: str, spot: Spot) -> int | None:
         return self._cards.row_in(item_id, spot)
-
-    def _empty_page(self) -> Page:
-        if not self._loaded:
-            return Page([], [], [], [])
-        rows = []
-        for text in _EMPTY:
-            text = clean(text.format(folder=self._folder)).replace("\n", " ")
-            rows += [*wrap(Text.styled(text, DIM), max(1, self._columns)), []]
-        return Page(rows[:-1], [], [], [])
 
     # Opened cards
 
@@ -244,9 +234,6 @@ class FeedView(Pane):
         """Keep the last picture until the new version of it is drawn."""
         found = super()._find_zoomed(zoom)
         return found or (zoom if zoom.cell_id in self._ids else None)
-
-    def pngs(self) -> list[bytes]:
-        return [*super().pngs(), *([self._zoom.png] if self._zoom else [])]
 
     # The status line
 

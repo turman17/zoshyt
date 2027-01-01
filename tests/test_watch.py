@@ -151,11 +151,14 @@ def _add(root: Path, name: str, content: str | bytes) -> None:
 
 
 def test_an_empty_feed_says_what_will_appear(root: Path, show: Callable[..., FeedView]) -> None:
-    view = show()
+    view = show(columns=200)
     text = " ".join(_text(view))
     assert "Images, diagrams and Markdown files appear" in text
-    assert "`zoshyt post`" in text
+    assert " | zoshyt post" in text
+    assert "another terminal" in text
+    assert str(root) in text
     assert "project · card 0/0 · z open" in _text(view)[-1]
+    assert "q quit" in _text(show(columns=16))[-1]
     _press(view, "j", "G", "z", "up", "x")
     _notes(root, "a")
     _settle(view)

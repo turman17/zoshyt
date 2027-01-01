@@ -12,6 +12,7 @@ import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
+import nbformat
 import pytest
 from PIL import Image, ImageColor
 from test_app import _EDITOR, Pane
@@ -340,13 +341,23 @@ def test_c_explains_hidden_code_once_and_keeps_it(
     path: Path, start: Callable[..., Pane], claude_calls: Path
 ) -> None:
     store.add_cell(path, CODE)
-    for _ in range(2):  # the second pane finds the explanation in the file
+    for first in (True, False):
         pane = start(path)
         assert b"second_value" in screen_with(pane, b"first_value")
         pane.send(b"c")
+        if first:
+            frame = screen_with(pane, b"Send code via Claude? y/n")
+            assert b"Anthropic" in frame
+            assert b"second_value" not in frame
+            assert not claude_calls.exists()
+            pane.send(b"\x1b[200~y\x1b[201~")
+            pane.wait_for(b"Paste ignored")
+            assert not claude_calls.exists()
+            time.sleep(0.1)
+            pane.send(b"y")
         shown = screen_with(pane, ABOUT.encode())
         assert b"first_value" not in shown and b"second_value" not in shown
-        assert b"explaining" not in shown
+        assert b"explaining" not in shown and b"Send code" not in shown
         pane.send(b"q")
         assert_clean_exit(pane, 0)
         assert store.about(store.load(path).cells[0]) == ABOUT
@@ -361,7 +372,8 @@ def test_open_with_no_ai_never_calls_claude(
     screen_with(pane, b"second_value")
     pane.send(b"c")
     pane._read(lambda: b"\x1b[?2026l" in pane.output, "a frame with the code hidden")
-    assert b"second_value" not in screen_with(pane, b"first_value")
+    frame = screen_with(pane, b"first_value")
+    assert b"second_value" not in frame and b"Send code" not in frame
     time.sleep(2)  # longer than the pane waits before it asks
     pane.send(b"q")
     assert_clean_exit(pane, 0)
@@ -436,6 +448,39 @@ def wait_for_image(pane: Pane, colour: str, whole: bool = True) -> None:
         return False
 
     pane._read(is_placed, f"a {colour} image")
+
+
+def test_zoom_keeps_its_picture_during_a_cli_rerun(path: Path, start: Callable[..., Pane]) -> None:
+    image, wait, release = (path.with_name(name) for name in ("plot.png", "wait", "release"))
+    write_image(image, "red")
+    source = f"""from IPython.display import display, Image
+from pathlib import Path
+from time import sleep
+while Path({str(wait)!r}).exists() and not Path({str(release)!r}).exists():
+    sleep(0.05)
+display(Image(filename={str(image)!r}))
+"""
+    code, out, err = zoshyt("add", path, "--run", stdin=source)
+    assert code == 0, out + err
+    pane = start(path)
+    wait_for_image(pane, "red")
+    pane.send(b"z")
+    pane.wait_for(b"any key closes")
+    pane.output = b""
+    write_image(image, "blue")
+    wait.touch()
+    with subprocess.Popen([ZOSHYT, "run", str(path), "1"], stdout=subprocess.DEVNULL) as job:
+        try:
+            frame = screen_with(pane, b"old plot")
+            assert b"a=p" in frame
+        finally:
+            release.touch()
+        assert job.wait(timeout=20) == 0
+    pane.output = b""
+    wait_for_image(pane, "blue")
+    assert b"any key closes" in pane.output
+    pane.send(b"qq")
+    assert_clean_exit(pane, 0)
 
 
 def wait_for_selected(project: Path, text: str) -> None:
@@ -575,5 +620,95 @@ def test_a_failed_test_turns_green_in_the_watch_pane(
     code, out, err = zoshyt("test", "no-such-command", cwd=project)
     assert (code, out, err) == (127, "", "zoshyt: no-such-command: command not found\n")
     assert feed.load(project) == [green]
+    pane.send(b"q")
+    assert_clean_exit(pane, 0)
+
+
+def test_pasting_shortcuts_and_control_bytes_does_nothing(
+    path: Path, start: Callable[..., Pane]
+) -> None:
+    assert zoshyt("add", path, stdin="print('should' + ' never run')")[0] == 0
+    pane = start(path)
+    pane.send(b"\x1b[20")
+    os.write(pane.master, b"0~")
+    pane.wait_for(b"Paste ignored")
+    pane.send(b"r\x03e\r\x1b[<0;2;1Mq\x1b[201~r")
+    os.write(pane.master, b"qe\x1b[20")
+    os.write(pane.master, b"1~")
+    time.sleep(0.15)
+    pane.send(b"q")
+    assert_clean_exit(pane, 0)
+    assert b"should never run" not in pane.log
+    assert b"EDITING" not in pane.log
+    assert store.load(path).cells[0].execution_count is None
+
+
+def test_watch_recovers_from_a_paste_with_no_end(
+    tmp_path: Path, start: Callable[..., Pane]
+) -> None:
+    pane = start(tmp_path, WATCH)
+    pane.send(b"\x1b[200~q")
+    pane.wait_for(b"Paste ignored")
+    time.sleep(2.2)
+    pane.send(b"q")
+    assert_clean_exit(pane, 0)
+
+
+@pytest.mark.parametrize(
+    ("name", "error"),
+    [("bad.ipynb", b"not valid JSON"), ("evil\x1b]2;PWN\x07.ipynb", b"waiting for the file")],
+)
+def test_the_pane_omits_unsuitable_add_commands(
+    path: Path, start: Callable[..., Pane], name: str, error: bytes
+) -> None:
+    notebook = path.with_name(name)
+    if name == "bad.ipynb":
+        notebook.write_text('{"cells": [')
+    pane = start(notebook)
+    frame = screen_with(pane, error)
+    assert b"zoshyt add" not in frame
+    assert b"\x1b]2;PWN" not in frame
+    pane.send(b"q")
+    assert_clean_exit(pane, 0)
+
+
+@pytest.mark.parametrize("kind", ["missing", "empty", "watch"])
+@pytest.mark.parametrize("columns", [32, 100])
+def test_the_empty_pane_command_works_as_shown(
+    path: Path, start: Callable[..., Pane], kind: str, columns: int
+) -> None:
+    folder = path.parent / "a folder"
+    folder.mkdir()
+    notebook = folder / "-reader's notes for the first notebook.ipynb"
+    if kind == "empty":
+        nbformat.write(nbformat.v4.new_notebook(), notebook)
+    watch = kind == "watch"
+    pane = start(folder if watch else notebook, WATCH if watch else OPEN)
+    pane.output = b""
+    pane.size(columns, 29)
+    frame = screen_with(pane, b"\x1b[29;1H")
+    assert b"another terminal" in frame
+    shown = [
+        line for line in re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"\n", frame).splitlines() if line
+    ]
+    start_row = shown.index(b"Nothing here yet.") + 1
+    end_row = next(i for i, line in enumerate(shown) if line.startswith(b"Run this"))
+    example = b"\n".join(shown[start_row:end_row]).decode()
+    result = subprocess.run(
+        ["/bin/sh", "-c", example],
+        cwd=folder,
+        env={**os.environ, "PATH": os.pathsep.join([str(Path(ZOSHYT).parent), os.environ["PATH"]])},
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    if watch:
+        screen_with(pane, b"Hello from Zoshyt")
+    else:
+        (cell,) = store.load(notebook).cells
+        assert cell.source == "print(1)"
+        assert cell.execution_count is None
+        screen_with(pane, b"print(1)")
     pane.send(b"q")
     assert_clean_exit(pane, 0)

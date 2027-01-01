@@ -39,7 +39,7 @@ from zoshyt.viewer import editor
 from zoshyt.viewer.editor import Draft, EditorError
 from zoshyt.viewer.kitty import Images, detect_background, detect_cell_size, detect_text_colour
 from zoshyt.viewer.layout import CellSize
-from zoshyt.viewer.pane import Pane, Sheet
+from zoshyt.viewer.pane import Pane, Sheet, Zoom
 from zoshyt.viewer.render import Document, Full, Output, Page, Renderer, Row, join_streams, to_ansi
 from zoshyt.viewer.texts import Formulas, Found, Key, Spot, ask
 
@@ -49,17 +49,21 @@ _ESCAPE_SECONDS = 0.05
 # How long and how large a late reply of the terminal may be. After that, input is keys again.
 _STRING_SECONDS = 2.0
 _STRING_BYTES = 4096
+# Recover after an abandoned paste stops sending more than key-sized reads.
+_PASTE_SECONDS = 2.0
+_PASTE_START, _PASTE_END = b"\x1b[200~", b"\x1b[201~"
 # How far the background of code is from the terminal's: 0 is the same, 1 is white or black.
 _SHADE = 0.06
 # How long the code of a cell must stay the same before it is explained: it may be half-written.
 _SETTLE_SECONDS = 1.0
+_ASK_AI = "Send code via Claude? y/n"
 # How long quitting may wait for a kernel that is just being launched, and for `claude` to end.
 _QUIT_SECONDS = 1.0
 
 # Alternate screen, hidden cursor, no automatic wrap: a line that is too wide must not scroll.
 # Then mouse buttons and wheel (1000), with coordinates as decimal numbers (1006).
-_ENTER = b"\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?1000h\x1b[?1006h"
-_LEAVE = b"\x1b[?1006l\x1b[?1000l\x1b[?2026l\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l"
+_ENTER = b"\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?1000h\x1b[?1006h\x1b[?2004h"
+_LEAVE = b"\x1b[?2004l\x1b[?1006l\x1b[?1000l\x1b[?2026l\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l"
 # Modes that an editor which did not end by itself may leave on: pasting as a block, mouse movement,
 # and other codes for the arrow keys and the number pad.
 _AFTER_EDITOR = b"\x1b[?2004l\x1b[?1002l\x1b[?1003l\x1b[?1l\x1b>"
@@ -270,6 +274,7 @@ class View(Pane):
     """
 
     _ITEM = "cell"
+    _PASTE_HINT = "Paste ignored · e edit cell"
     _HINTS = "z open  c code  ↑↓ cell  q quit  r run  e edit  ⏎ fold  i interrupt  g/G ends"
     _NOTHING = "no plot or shortened output in view"
     needs_text_colour = True  # for formulas and diagrams, which can arrive later
@@ -280,6 +285,7 @@ class View(Pane):
         self._hidden = False  # whether code cells are folded, except
         self._toggled: set[str] = set()  # these, by id, which are the other way round
         self._note = ""  # about the file; stays until the file is good again
+        self._empty_hint = False  # the file is missing or has loaded successfully
         self._ended: Report | None = None  # the last run; the next key clears it
         self.edit: Edit | None = None  # for the loop, which starts the editor and waits for it
         self._kept = ""  # where a text is that was not saved; the next key clears it
@@ -287,7 +293,8 @@ class View(Pane):
         self._publisher: Publisher | None = None
         self._step = 0  # of the mark beside the running cell
         self._runs: list[str] = []  # cells to run, by id; the first one is running
-        self._ai = ai
+        self._consent: bool | None = None if ai else False
+        self._confirm_ai = False
         # Code without an explanation, as (cell id, code), and since when it is like that.
         self._unexplained: dict[tuple[str, str], float] = {}
         self._asked: set[tuple[str, str]] = set()  # to explain, since code was hidden
@@ -332,6 +339,7 @@ class View(Pane):
         self._show_external()
         self._end_request()  # before the file is read, which then has the new explanations
         self._reload()
+        self._finish_old_zoom()
         self._load_near()
         self._explain()
 
@@ -349,6 +357,10 @@ class View(Pane):
         self._load_near()
 
     def press(self, key: str) -> None:
+        if self._confirm_ai and key in ("y", "n"):
+            self._consent = key == "y"
+            self._confirm(False)
+            return
         if self._kept and not key.startswith("wheel"):  # which a trackpad also sends by accident
             self._kept, self.changed = "", True
         super().press(key)
@@ -371,19 +383,24 @@ class View(Pane):
             nb, places = store.load_with_places(self.path)
         except (OSError, store.NotebookError) as e:
             self._stamp = None  # try again at the next poll, even if the file looks the same
-            if not isinstance(e, FileNotFoundError):
+            missing = isinstance(e, FileNotFoundError)
+            if not missing:
                 # Short: advice after a semicolon does not fit in the status line.
                 note = str(e).removeprefix(f"{self.path}: ").partition(";")[0]
             elif self._nb is None:
                 note = "waiting for the file"
             else:
                 note = "file is missing"
-            self.changed |= note != self._note
-            self._note = note
+            if (note, missing) != (self._note, self._empty_hint):
+                self._note, self._empty_hint = note, missing
+                if not self._ids:
+                    self._show([], self._lay_out(), follow=False)
+                self.changed = True
             return
         # A notebook that was there from the start opens at the top.
         first = self._nb is None and not self._note
         self._stamp, self._places, self._note = stamp, places, ""
+        self._empty_hint = True
         now = time.monotonic()
         self._unexplained = {
             (cell.id, cell.source): self._unexplained.get((cell.id, cell.source), now)
@@ -435,8 +452,15 @@ class View(Pane):
     # Layout
 
     def _lay_out(self) -> Page:
-        if self._nb is None:
-            return self._page
+        if self._nb is None or not self._nb.cells:
+            if not self._empty_hint:
+                return Page([], [], [], [])
+            name = self.path.name
+            return self._empty_page(
+                str(self.path.parent.resolve()),
+                ("echo", "print(1)"),
+                ("zoshyt", "add", "--", name) if name.isprintable() else None,
+            )
         folded = {
             cell.id
             for cell in self._nb.cells
@@ -493,6 +517,7 @@ class View(Pane):
     def _hide_code(self) -> None:
         """Fold every code cell, or show all code again."""
         self._hidden = not self._hidden
+        self._confirm(False)
         self._toggled.clear()
         self._problem = ""
         if self._request:
@@ -520,7 +545,14 @@ class View(Pane):
 
     def _explain(self) -> None:
         """Ask for the next explanations of hidden code, if none are on their way."""
-        if not self._ai or not self._hidden or self._request or self._problem or self._note:
+        if (
+            self._consent is False
+            or not self._hidden
+            or self._request
+            or self._problem
+            or self._note
+        ):
+            self._confirm(False)
             return
         settled = time.monotonic() - _SETTLE_SECONDS
         cells = [
@@ -528,13 +560,27 @@ class View(Pane):
             for cell, since in self._unexplained.items()
             if since <= settled and cell not in self._asked and cell[0] not in self._toggled
         ]
-        if batch := next(explain.batches(cells), None):
+        batch = next(explain.batches(cells), None)
+        self._confirm(bool(batch) and self._consent is None)
+        if batch and self._consent:
             self._asked.update(batch)
             self._request = Request(self.path, batch)
 
+    def _confirm(self, ask: bool) -> None:
+        if self._confirm_ai != ask:
+            self._confirm_ai, self.changed = ask, True
+
+    def _ai_question(self) -> str:
+        # Leave room for the status line's leading space and truncation mark.
+        if self._columns < len(_ASK_AI) + 2:
+            return "Claude · send code y/n"
+        return f"{_ASK_AI} · Anthropic or configured provider"
+
     def _explain_state(self) -> str:
         """How many explanations are still to come, or why there are none."""
-        if not self._ai or not self._hidden or self._problem:
+        if self._confirm_ai:
+            return self._ai_question()
+        if not self._consent or not self._hidden or self._problem:
             return self._problem
         if self._note and self._request is None:
             return ""  # nothing is asked for until the file is good again
@@ -672,6 +718,22 @@ class View(Pane):
 
     # Opened outputs
 
+    def _find_zoomed(self, zoom: Zoom) -> Zoom | None:
+        """Keep the former plot until we know the rerun ended."""
+        found = super()._find_zoomed(zoom)
+        return found or (zoom._replace(old=True) if zoom.cell_id in self._ids else None)
+
+    def _finish_old_zoom(self) -> None:
+        if not self._zoom or not self._zoom.old:
+            return
+        cell_id = self._zoom.cell_id
+        if cell_id in self._runs or cell_id == store.running_cell(self.path):
+            return
+        self._reload()  # the run may have saved its last output since the last read
+        if self._zoom and self._zoom.old:
+            self._close_opened()
+            self.changed = True
+
     def _full(self, output: Output) -> Full:
         if isinstance(output.content, Document):
             return self._formulas.full(output.cell_id, self._columns)
@@ -718,6 +780,8 @@ class View(Pane):
             if len(where) + 2 > self._columns > len(short):  # with a space before, `…` after
                 where = short  # the folder is enough to find it
             return [where, self._message, self._end_state()]
+        if self._confirm_ai:
+            return [self._ai_question()]
         return [self._end_state(), self._run_state()] if self._ended else []
 
 
@@ -775,18 +839,20 @@ class Keys:
         b"\x1b[6~": "pagedown",
         b"\r": "enter",
         b"\n": "enter",
+        b"\x03": "interrupt-terminal",
     }
     _TOKEN = re.compile(rb"\x1b\[[0-?]*[ -/]*[@-~]|\x1bO.|[^\x1b]", re.DOTALL)
     _PARTIAL = re.compile(rb"\x1b(?:\[[0-?]*[ -/]*|[OP\]X^_])?")
     _STRING = re.compile(rb"\x1b[P\]X^_](?=.)", re.DOTALL)
     # A string ends with one of the first two. Another escape code breaks it off.
-    _STRING_END = re.compile(rb"\x07|\x1b\\|\x1b")
+    _STRING_END = re.compile(rb"\x03|\x07|\x1b\\|\x1b")
     # After a pause, the start of a string looks like Esc or Alt with a key. These tell that it
     # was a string after all: what replies go on with, which no key does.
     _STRING_OPENING = re.compile(rb"\x1b[P\]X^_]")
     _LATE_STRING = re.compile(rb"\x1b(?:\][0-9]|P[0-9>!$|+]|_G)")
 
     _MOUSE_PRESS = re.compile(rb"\x1b\[<(\d{1,5});(\d{1,5});(\d{1,5})M")
+    _MOUSE_BYTES = len(b"\x1b[<99999;99999;99999M")
     # Shift, Alt and Ctrl are added to the button number.
     _MODIFIERS = 4 | 8 | 16
     _WHEEL = {64: "wheelup", 65: "wheeldown", 66: "wheelleft", 67: "wheelright"}
@@ -797,6 +863,8 @@ class Keys:
         self._in_string = False
         self._string_bytes = 0
         self._deadline = 0.0  # for the last two
+        self._paste_tail: bytes | None = None
+        self._paste_deadline = 0.0
 
     @property
     def pending(self) -> bool:
@@ -805,14 +873,23 @@ class Keys:
 
     def feed(self, data: bytes) -> list[str | Click]:
         """Return the keys and clicks completed by `data`."""
-        if time.monotonic() > self._deadline:
+        now = time.monotonic()
+        if now >= self._paste_deadline:
+            self._paste_tail = None
+        elif self._paste_tail is None:
+            return []  # the fixed interval after the closer
+        if now > self._deadline:
             self._in_string, self._given_up = False, b""
         late, self._given_up = self._given_up + data, b""
         if late != data:
             if self._STRING_OPENING.fullmatch(late):
                 self._given_up = late
                 return []
-            if self._LATE_STRING.match(late):
+            if (
+                self._LATE_STRING.match(late)
+                or late.startswith(_PASTE_START)
+                or _PASTE_START.startswith(late)
+            ):
                 data = late
             elif late.startswith(b"\x1b\\"):
                 data = late[2:]  # the end of a string
@@ -821,7 +898,24 @@ class Keys:
         events: list[str | Click] = []
         at = 0
         while at < len(data):
-            if self._in_string:
+            if self._paste_tail is not None:
+                chunk = data[at:]
+                paste = self._paste_tail + chunk
+                if _PASTE_END in paste:
+                    self._paste_tail = None
+                    self._paste_deadline = now + _ESCAPE_SECONDS
+                else:
+                    # Keep enough bytes to recognise a split closer.
+                    self._paste_tail = paste[-(len(_PASTE_END) - 1) :]
+                    if len(chunk) > self._MOUSE_BYTES:
+                        self._paste_deadline = now + _PASTE_SECONDS
+                break
+            if data.startswith(_PASTE_START, at):
+                at += len(_PASTE_START)
+                self._paste_tail = b""
+                self._paste_deadline = now + _PASTE_SECONDS
+                events.append("paste")
+            elif self._in_string:
                 at = self._skip(data, at)
             elif found := self._STRING.match(data, at):
                 at = found.end()
@@ -856,7 +950,7 @@ class Keys:
                 return end
             end = found.start()
         self._in_string = False
-        return end
+        return found.start() if found[0] == b"\x03" else end
 
     def _event(self, token: bytes) -> str | Click | None:
         if token in self._NAMES:
@@ -875,7 +969,7 @@ class Keys:
         in_string = self._in_string
         if held:
             self._in_string = False  # by Esc, or by the first half of its end
-        if held == b"\x1b" or self._STRING_OPENING.fullmatch(held):
+        if held and (_PASTE_START.startswith(held) or self._STRING_OPENING.fullmatch(held)):
             self._given_up = held
             self._deadline = time.monotonic() + _STRING_SECONDS
         return ["esc"] if held == b"\x1b" and not in_string else []
@@ -966,6 +1060,11 @@ def _loop(
             events = keys.flush()
         # All events of one read share the next frame, so fast scrolling does not lag.
         for event in events:
+            if event == "interrupt-terminal":
+                return 128 + signal.SIGINT
+            if event == "paste":
+                view.paste_ignored()
+                continue
             if event == "q" and not view.opened:
                 return 0
             if isinstance(event, Click):
@@ -1071,7 +1170,12 @@ def _terminal(in_fd: int, out_fd: int, images: Images) -> Iterator[list[Any]]:
     """
     saved = termios.tcgetattr(in_fd)
     try:
-        tty.setcbreak(in_fd)
+        # Read Ctrl+C ourselves so a pasted control byte cannot signal or flush the tty.
+        mode = termios.tcgetattr(in_fd)
+        tty.cfmakecbreak(mode)
+        mode[3] &= ~(termios.ISIG | termios.IEXTEN)
+        mode[0] &= ~(termios.IXON | termios.IXOFF)
+        termios.tcsetattr(in_fd, termios.TCSAFLUSH, mode)
         _write(out_fd, _ENTER)
         yield saved
     finally:

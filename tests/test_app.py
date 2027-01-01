@@ -236,7 +236,7 @@ def test_keys_after_escape_and_alt_work() -> None:
 
 
 def test_unknown_sequences_are_ignored() -> None:
-    assert Keys().feed(b"\x1b[1;5C\x1b[200~\xd0\xb9j") == ["j"]
+    assert Keys().feed(b"\x1b[1;5C\x1b[299~\xd0\xb9j") == ["j"]
 
 
 @pytest.mark.parametrize(
@@ -274,6 +274,75 @@ def test_mouse_events_are_read_even_one_byte_at_a_time(data: bytes, event: str |
 )
 def test_other_mouse_events_are_ignored(data: bytes) -> None:
     assert Keys().feed(data + b"j") == ["j"]
+
+
+def test_paste_markers_split_one_byte_at_a_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 100.0
+    monkeypatch.setattr(app.time, "monotonic", lambda: now)
+    keys = Keys()
+    events = []
+    for byte in b"\x1b[200~r\x03q\x1b[201~":
+        now += 0.01
+        events.extend(keys.feed(bytes([byte])))
+    assert events == ["paste"]
+    assert keys.feed(b"q") == []
+    now += 0.051
+    assert keys.feed(b"q") == ["q"]
+
+
+@pytest.mark.parametrize(
+    ("data", "event"),
+    [(b"q", "q"), (b"\x03", "interrupt-terminal"), (b"\x1b[<00065;12345;12345M", "wheeldown")],
+)
+def test_a_paste_without_an_end_recovers_during_steady_input(
+    monkeypatch: pytest.MonkeyPatch, data: bytes, event: str
+) -> None:
+    now = 100.0
+    monkeypatch.setattr(app.time, "monotonic", lambda: now)
+    keys = Keys()
+    assert keys.feed(b"\x1b[200~bar") == ["paste"]
+    now += 1
+    assert keys.feed(data) == []
+    now += 1
+    assert keys.feed(data) == [event]
+    now += 1
+    assert keys.feed(data) == [event]
+
+
+def test_wheel_events_do_not_extend_the_delay_after_a_paste(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 100.0
+    monkeypatch.setattr(app.time, "monotonic", lambda: now)
+    keys = Keys()
+    wheel = b"\x1b[<65;5;7M"
+    assert keys.feed(b"\x1b[200~bar\x1b[201~" + wheel) == ["paste"]
+    now = 100.030
+    assert keys.feed(wheel) == []
+    now = 100.049
+    assert keys.feed(b"r") == []
+    now = 100.050
+    assert keys.feed(wheel) == ["wheeldown"]
+
+
+def test_a_long_paste_can_keep_arriving_across_reads(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = 100.0
+    monkeypatch.setattr(app.time, "monotonic", lambda: now)
+    keys = Keys()
+    read = b"r" * 1024
+    assert keys.feed(b"\x1b[200~" + read[:1018]) == ["paste"]
+    now = 101.5
+    assert keys.feed(read) == []
+    now = 102.1  # already more than two seconds since the opener
+    assert keys.feed(b"e\x03q\x1b[20") == []
+    now = 102.2
+    assert keys.feed(b"1~") == []
+    now = 102.251
+    assert keys.feed(b"j") == ["j"]
+
+
+def test_ctrl_z_does_not_send_a_pane_key() -> None:
+    assert Keys().feed(b"\x1a") == []
 
 
 # Scrolling and selection
@@ -534,6 +603,43 @@ def test_the_selection_follows_its_cell(ten: Path) -> None:
     _save(ten, _code("new"), *(_code(f"c{i}") for i in range(10)))
     view.poll()
     assert "cell 3/11" in _text(view)[-1]
+
+
+@pytest.mark.parametrize("exists", [False, True])
+def test_an_empty_notebook_keeps_the_quit_hint(path: Path, exists: bool) -> None:
+    if exists:
+        _save(path)
+    view = _open(path, columns=16)
+    assert "q quit" in _text(view)[-1]
+
+
+@pytest.mark.parametrize("name", ["evil\x1b]2;PWN\x07\x1b[31m.ipynb", "with\ta tab.ipynb"])
+@pytest.mark.parametrize("exists", [False, True])
+def test_unprintable_notebook_names_have_no_example(path: Path, name: str, exists: bool) -> None:
+    notebook = path.with_name(name)
+    if exists:
+        _save(notebook)
+    view = _open(notebook, columns=100)
+    frame = "\n".join(view.lines())
+    assert "\x1b]2;PWN" not in frame
+    assert "zoshyt add" not in frame
+    assert "q quit" in frame
+
+
+@pytest.mark.parametrize("start_missing", [False, True])
+def test_a_broken_notebook_offers_no_add_command(path: Path, start_missing: bool) -> None:
+    if start_missing:
+        view = _open(path)
+        assert "zoshyt add" in "\n".join(_text(view))
+    path.write_text('{"cells": [')
+    if not start_missing:
+        view = _open(path)
+    view.poll()
+    assert not any(line.strip() for line in _text(view)[:-1])
+    assert "not valid JSON" in _text(view)[-1]
+    path.unlink()
+    view.poll()
+    assert "zoshyt add" in "\n".join(_text(view))
 
 
 def test_all_cells_can_disappear(ten: Path) -> None:
@@ -1483,6 +1589,34 @@ def test_a_mark_turns_beside_the_running_cell(path: Path, fake: FakeKernel) -> N
     assert set(_first_rows(view).values()) == {""}
 
 
+@pytest.mark.parametrize("new_plot", [False, True])
+def test_zoom_keeps_old_plot_until_a_rerun_finishes(
+    path: Path, fake: FakeKernel, new_plot: bool
+) -> None:
+    old, new = _png(400, 200), _png(300, 200)
+    _save(path, _plot("p", old))
+    view = _open(path)
+    try:
+        _press(view, "r", "z")
+        _wait_for(lambda: fake.started)
+        _save(path, _code("p", 1))
+        view.poll()
+        assert view.opened
+        assert [png for png, _, _ in view.plots()] == [old]
+        assert old in view.pngs()
+        assert "old plot" in _text(view)[-1]
+        if new_plot:
+            _save(path, _plot("p", new))
+            view.poll()
+            assert view.opened
+            assert [png for png, _, _ in view.plots()] == [new]
+            assert "old plot" not in _text(view)[-1]
+    finally:
+        fake.finish(kernel.Outcome.OK)
+    _status_with(view, "cell 1 done")
+    assert view.opened == new_plot
+
+
 def test_the_mark_is_drawn_only_where_the_running_cell_is(ten: Path, fake: FakeKernel) -> None:
     view = _open(ten)
     _press(view, "r", "G")
@@ -1772,11 +1906,53 @@ def _abouts(path: Path) -> list[str | None]:
     return [store.about(cell) for cell in store.load(path).cells]
 
 
+def test_declining_keeps_code_folded_without_sending_later_cells(
+    path: Path, claude: FakeClaude
+) -> None:
+    _save(path, _code("a"))
+    view = _open(path)
+    _press(view, "c")
+    _status_with(view, "Send code via Claude? y/n")
+    assert "a_0 … 3 lines" in _text(view)[0]
+    assert not claude.asked
+    _press(view, "n", "c", "c")
+    _save(path, _code("a"), _code("b"))
+    _poll_for(view, 1.5)
+    assert "b_0 … 3 lines" in "\n".join(_text(view))
+    assert "Send code" not in _text(view)[-1]
+    assert not claude.asked
+
+
+@pytest.mark.parametrize("zoom", [False, True])
+@pytest.mark.parametrize(
+    ("columns", "prompt"), [(24, "Claude · send code y/n"), (40, "Send code via Claude? y/n")]
+)
+def test_paste_keeps_the_consent_question_readable_in_a_narrow_pane(
+    path: Path, claude: FakeClaude, zoom: bool, columns: int, prompt: str
+) -> None:
+    _save(path, _plot("p", _png()))
+    view = _open(path, columns=columns)
+    _press(view, "c")
+    view.poll()
+    if zoom:
+        _press(view, "z")
+        assert view.opened
+    view.paste_ignored()
+    assert prompt in _text(view)[-1]
+    assert not claude.asked
+
+
+def _permit_explanations(view: View) -> None:
+    _status_with(view, "Send code via Claude? y/n")
+    _press(view, "y")
+
+
 def test_c_explains_code_batch_by_batch_without_blocking(path: Path, claude: FakeClaude) -> None:
     _save(path, *(_code(f"c{i}") for i in range(12)))
     view = _open(path, columns=100, lines=60)
     claude.may_answer.clear()
     _press(view, "c")
+    _permit_explanations(view)
     assert "explaining 12 cells" in _text(view)[-1]
     _poll_until(view, lambda: claude.asked)
     _press(view, "j")
@@ -1807,6 +1983,7 @@ def test_only_code_without_an_explanation_is_sent(path: Path, claude: FakeClaude
     assert "Known." in "\n".join(_text(view))
     assert claude.asked == []
     _press(view, "c")
+    _permit_explanations(view)
     assert "explaining 1 cell ·" in _text(view)[-1]
     _poll_until(view, lambda: _idle(view))
     assert claude.asked == [["b"]]
@@ -1829,6 +2006,7 @@ def test_a_cell_without_an_answer_is_asked_again_only_after_c(
     claude.silent = {"b"}
     view = _open(path, columns=100)
     _press(view, "c")
+    _permit_explanations(view)
     _poll_until(view, lambda: _idle(view))
     _poll_for(view, 0.4)
     assert claude.asked == [["a", "b"]]
@@ -1844,6 +2022,7 @@ def test_changed_and_new_cells_are_explained_once_they_settle(
     _save(path, _code("a"))
     view = _open(path, columns=100)
     _press(view, "c")
+    _permit_explanations(view)
     _poll_until(view, lambda: _idle(view))
     claude.sources.clear()
     for lines in range(4, 8):  # someone is still writing
@@ -1864,6 +2043,7 @@ def test_an_answer_for_code_that_changed_meanwhile_is_not_used(
     view = _open(path, columns=100)
     claude.may_answer.clear()
     _press(view, "c")
+    _permit_explanations(view)
     _poll_until(view, lambda: claude.asked)
     _save(path, _code("a", 4))
     view.poll()
@@ -1880,6 +2060,7 @@ def test_code_that_was_away_when_its_answer_came_is_asked_for_again(
     view = _open(path, columns=100)
     claude.may_answer.clear()
     _press(view, "c")
+    _permit_explanations(view)
     _poll_until(view, lambda: claude.asked)
     _save(path, new_markdown_cell("note"))
     view.poll()
@@ -1898,6 +2079,7 @@ def test_a_cell_whose_code_is_shown_is_not_explained(path: Path, claude: FakeCla
     _save(path, _code("a"), _code("b"))
     view = _open(path, columns=100)
     _press(view, "c", "enter")
+    _permit_explanations(view)
     assert "explaining 1 cell ·" in _text(view)[-1]
     _poll_until(view, lambda: _idle(view))
     _poll_for(view, 0.3)
@@ -1912,6 +2094,7 @@ def test_a_failure_is_shown_and_not_tried_again_until_c(ten: Path, claude: FakeC
     claude.error = ExplainError("claude is not logged in")
     view = _open(ten, columns=100)
     _press(view, "c")
+    _permit_explanations(view)
     _status_with(view, "claude is not logged in")
     assert _idle(view)
     _press(view, "row", "j")  # reading on must not hide the reason
@@ -1949,6 +2132,7 @@ def test_a_failed_save_is_shown_and_stops(
     monkeypatch.setattr(store, "set_abouts", fail)
     view = _open(ten, columns=120)
     _press(view, "c")
+    _permit_explanations(view)
     _status_with(view, shown)
     _poll_for(view, 0.3)
     assert len(claude.asked) == 1
@@ -1958,6 +2142,7 @@ def test_showing_code_again_cancels(ten: Path, claude: FakeClaude) -> None:
     claude.may_answer.clear()
     view = _open(ten, columns=100)
     _press(view, "c")
+    _permit_explanations(view)
     _poll_until(view, lambda: claude.asked)
     _press(view, "c")
     assert _idle(view)
@@ -1981,6 +2166,7 @@ def test_nothing_is_asked_while_the_file_is_broken(path: Path, claude: FakeClaud
     assert claude.asked == []
     assert _idle(view)
     _save(path, _code("a"))
+    _permit_explanations(view)
     _poll_until(view, lambda: _abouts(path) == ["About_a"])
 
 
@@ -1988,6 +2174,7 @@ def test_closing_cancels_and_waits(ten: Path, claude: FakeClaude) -> None:
     claude.may_answer.clear()
     view = _open(ten)
     _press(view, "c")
+    _permit_explanations(view)
     _poll_until(view, lambda: claude.asked)
     view.close()
     assert claude.cancelled == 1
@@ -2001,6 +2188,7 @@ def test_closing_does_not_hang_on_a_stuck_request(
     monkeypatch.setattr(app, "_QUIT_SECONDS", 0.1)
     view = _open(ten)
     _press(view, "c")
+    _permit_explanations(view)
     view.poll()
     began = time.monotonic()
     view.close()
@@ -2015,6 +2203,7 @@ def test_a_short_notebook_does_not_jump_to_its_end(ten: Path, claude: FakeClaude
     claude.words = 30
     view = _open(ten, lines=25)
     _press(view, "c", "j", "j")  # all ten cells fit now, and will not when explained
+    _permit_explanations(view)
     _poll_until(view, lambda: _idle(view))
     assert "About_c0" in _text(view)[0]
     assert "cell 3/10" in _text(view)[-1]
@@ -2025,6 +2214,7 @@ def test_one_cell_that_grows_out_of_the_pane_keeps_its_top(path: Path, claude: F
     _save(path, _code("a"))
     view = _open(path, columns=40, lines=6)
     _press(view, "c")
+    _permit_explanations(view)
     _poll_until(view, lambda: _abouts(path)[0] and _idle(view))
     assert "About_a" in _text(view)[0]
 
@@ -2037,6 +2227,7 @@ def test_only_going_to_the_end_makes_a_short_notebook_follow(
     _save(path, _code("a"))
     view = _open(path, columns=40, lines=6)
     _press(view, "c", *keys)
+    _permit_explanations(view)
     _poll_until(view, lambda: _abouts(path)[0] and _idle(view))
     assert ("About_a" in _text(view)[0]) == top
 
@@ -2045,6 +2236,7 @@ def test_the_selected_cell_stays_selected_and_in_view(ten: Path, claude: FakeCla
     claude.words = 30
     view = _open(ten, lines=25)
     _press(view, "c", *"jjjjjjj")
+    _permit_explanations(view)
     _poll_until(view, lambda: _idle(view))
     assert "cell 8/10" in _text(view)[-1]
     assert any("▌" in row and "About_c7" in row for row in _text(view))
@@ -2055,6 +2247,7 @@ def test_the_end_stays_in_view_for_new_cells(path: Path, claude: FakeClaude) -> 
     _save(path, _code("a"), _code("b"))
     view = _open(path, lines=6)  # explained, the last cell would only begin in view
     _press(view, "c", "G")
+    _permit_explanations(view)
     _poll_until(view, lambda: _idle(view))
     assert "cell 2/2" in _text(view)[-1]
     assert "word" in _text(view)[-2]
@@ -2071,6 +2264,7 @@ def test_a_long_output_does_not_move_when_its_cell_is_explained(
     view = _open(path)
     claude.may_answer.clear()
     _press(view, "c", *["row"] * 6)
+    _permit_explanations(view)
     before = _text(view)[:-1]
     assert "line 4" in before[0]
     claude.may_answer.set()
@@ -2085,6 +2279,7 @@ def test_an_opened_output_stays_open_when_explanations_arrive(
     view = _open(path, columns=100)
     claude.may_answer.clear()
     _press(view, "c", "j", "z", "down", "down")
+    _permit_explanations(view)
     before = _text(view)[:-1]
     assert "line 2" in before[0]
     claude.may_answer.set()
@@ -2523,7 +2718,7 @@ class Pane:
     def assert_restored(self) -> None:
         assert self.output.count(b"\x1b[?1049l") == 1
         assert b"\x1b[?25h" in self.output
-        for mode in (b"1000", b"1006"):
+        for mode in (b"1000", b"1006", b"2004"):
             assert self.log.count(b"\x1b[?%sh" % mode) == 1
             assert self.log.rindex(b"\x1b[?%sl" % mode) > self.log.index(b"\x1b[?%sh" % mode)
         assert b"settings restored: True" in self.output
@@ -2709,6 +2904,8 @@ def test_quitting_ends_a_running_claude(
     pane = start(ten)
     pane.wait_for(b"cell 1/10")
     pane.send(b"c")
+    pane.wait_for(b"Send code via Claude? y/n")
+    pane.send(b"y")
     pane.wait_for(b"explaining 10")
     _wait_for(pid.exists)
     asked = time.monotonic()
@@ -3084,6 +3281,27 @@ def test_where_a_text_was_kept_fits_a_narrow_pane_and_stays_until_a_key(
     assert "your text" not in _text(view)[-1]
 
 
+def test_kept_draft_path_takes_priority_over_consent_in_a_narrow_pane(
+    ten: Path, drafts: Path, claude: FakeClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    view = _open(ten, columns=60)
+    _press(view, "c")
+    _status_with(view, "Send code via Claude? y/n")
+    _press(view, "e")
+    assert view.edit
+    # Match the length of a real draft path because the test's folder is longer.
+    where = Path("/tmp/zoshyt-abcdefgh/cell-1.py")
+    monkeypatch.setattr(view.edit.draft, "close", lambda: where)
+    view.edit.draft.file.write_text("mine\n")
+    store.edit_cell(ten, 1, "by the agent")
+    view.finish_edit("")
+    view.poll()
+    assert str(where) in _text(view)[-1]
+    _press(view, "j")
+    assert "Send code via Claude? y/n" in _text(view)[-1]
+    assert not claude.asked
+
+
 @pytest.mark.parametrize("change", ["", "deleted", "swapped"])
 def test_a_text_never_replaces_a_twin_in_a_notebook_without_ids(
     path: Path, drafts: Path, change: str
@@ -3244,6 +3462,7 @@ def test_the_editor_has_the_terminal_and_the_pane_comes_back(
     pane.wait_for(b"EDITING 'a_0")
     before = pane.output[: pane.output.index(b"EDITING")]
     assert b"a=d,d=I" in before and before.index(b"a=d,d=I") < before.index(b"\x1b[?1049l")
+    assert b"\x1b[?2004l" in before
     pane.send(b"write mine\n")
     pane.wait_for(b"DID write")
     pane.size(70, 14)
@@ -3254,6 +3473,7 @@ def test_the_editor_has_the_terminal_and_the_pane_comes_back(
     after = pane.output[pane.output.index(b"EXITING") :]
     assert after.index(b"\x1b[?1049h") < after.index(b"a=t,f=100") < after.index(b"a=p")
     assert b"\x1b[?1000h" in after
+    assert b"\x1b[?2004h" in after
     assert b"cell 1/3" in pane.output
     assert _sources(path)[0] == "mine"
     pane.send(b"j")

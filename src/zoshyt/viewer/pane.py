@@ -4,6 +4,7 @@
 terminal, and leaves what the items are, and where they come from, to its subclasses.
 """
 
+import shlex
 from bisect import bisect_right
 from collections.abc import Collection, Sequence
 from typing import NamedTuple
@@ -17,7 +18,20 @@ from zoshyt.pictures import PictureError
 from zoshyt.viewer import external
 from zoshyt.viewer.kitty import png_size
 from zoshyt.viewer.layout import CellSize, Size, Slice, fit_image, visible_slice
-from zoshyt.viewer.render import External, Full, Output, Page, Plot, Row, Table, open_full, to_ansi
+from zoshyt.viewer.render import (
+    DIM,
+    External,
+    Full,
+    Output,
+    Page,
+    Plot,
+    Row,
+    Table,
+    clean,
+    open_full,
+    to_ansi,
+    wrap,
+)
 from zoshyt.viewer.texts import Found, Key, Spot
 
 _WHEEL_ROWS = 3
@@ -40,6 +54,7 @@ class Zoom(NamedTuple):
     png: bytes
     number: int
     count: int
+    old: bool = False
 
 
 class Sheet(NamedTuple):
@@ -170,6 +185,7 @@ class Pane:
     # What the status line calls an item, the keys it lists, and its answer if `z` finds nothing.
     # A narrow pane shows only the first keys.
     _ITEM = "item"
+    _PASTE_HINT = "Paste ignored"
     _HINTS = "z open  ↑↓ item  q quit  g/G ends"
     _NOTHING = "nothing to open in view"
     needs_text_colour = False  # whether to ask the terminal for `text_colour`, which takes time
@@ -186,6 +202,7 @@ class Pane:
         self._external: External | None = None  # to be opened elsewhere once it is drawn
         self._message = ""  # about the last key; the next key clears it
         self._notice = ""  # about zoshyt itself; the next key clears it too
+        self._paste_notice = False
         self._went_to_end = False  # with G, and not up again since
         self._ids: list[str] = []
         self._page = Page([], [], [], [])
@@ -214,6 +231,10 @@ class Pane:
         """Show news about zoshyt itself until the next key."""
         self._notice, self.changed = text, True
 
+    def paste_ignored(self) -> None:
+        """Show that the paste did not act on the pane."""
+        self._paste_notice, self.changed = True, True
+
     def tick(self, now: float) -> tuple[int, str] | None:
         """The start of the one line that moves by itself, as its number and text, if any.
 
@@ -236,6 +257,24 @@ class Pane:
         """Return the page of the current items for the current size."""
         return self._page
 
+    def _empty_page(
+        self, folder: str, send: tuple[str, ...], receive: tuple[str, ...] | None, detail: str = ""
+    ) -> Page:
+        """Introduce an empty pane, with a shell pipeline when one can be shown."""
+        command = _shell_lines(send, receive, self._columns) if receive else ""
+        where = clean(folder).replace("\n", " ")
+        rows: list[Row] = []
+        for paragraph in (
+            "Nothing here yet.",
+            command,
+            f"Run this in another terminal in {where}" if command else "",
+            detail,
+        ):
+            if paragraph:
+                rows.extend(wrap(Text.styled(paragraph, DIM), self._columns))
+                rows.append([])
+        return Page(rows[:-1], [], [], [])
+
     def _news(self) -> list[str]:
         """What the status line says after the place; empty texts are left out."""
         return [self._message]
@@ -246,6 +285,7 @@ class Pane:
 
     def _clear_news(self) -> None:
         """Forget what a key or a click makes old."""
+        self._paste_notice = False
         self._message = self._notice = ""
 
     def _click_number(self) -> None:
@@ -340,7 +380,7 @@ class Pane:
 
     def _state(self) -> tuple[object, ...]:
         """What a key can change; the pane is drawn again if it did."""
-        news = self._message, self._notice
+        news = self._message, self._notice, self._paste_notice
         return self.scroll, self._selected, self._zoom, self._sheet, news
 
     def _act(self, key: str) -> None:
@@ -486,7 +526,7 @@ class Pane:
         if nothing else is in view.
         """
         opened = self.opened
-        follow = follow and not opened
+        follow = follow and bool(ids) and not opened
         old, old_ids = self._page, self._ids
         chosen = old_ids[self._selected] if old_ids else None
         on_last = self._selected >= len(old_ids) - 1
@@ -509,7 +549,7 @@ class Pane:
 
     def _same_place(self, old: Page, old_ids: list[str], moved: Collection[str]) -> int:
         """Return the scroll position that keeps the content of page `old` where it was."""
-        if not old_ids:
+        if not old_ids or not self._ids:
             return 0
         new_starts = dict(zip(self._ids, self._page.starts, strict=True))
         top = bisect_right(old.starts, self.scroll) - 1
@@ -716,7 +756,8 @@ class Pane:
     def pngs(self) -> list[bytes]:
         """Every plot on the page and in the opened output, in view or not."""
         images = self._sheet.full.images if self._sheet else ()
-        return [plot.png for plot in (*self._page.plots, *images)]
+        zoomed = [self._zoom.png] if self._zoom else []
+        return [*(plot.png for plot in (*self._page.plots, *images)), *zoomed]
 
     def _mark(self, rows: list[Row]) -> list[Row]:
         """Draw a bar beside the selected item; `rows` are the ones in view."""
@@ -736,19 +777,63 @@ class Pane:
         name.truncate(max(1, self._columns // 2), overflow="ellipsis")
         number = self._selected + 1 if self._ids else 0
         place, hints = [name.plain, f"{self._ITEM} {number}/{len(self._ids)}"], self._HINTS
+        if not self._ids:
+            place = ["q quit", *place]
+            hints = hints.replace("  q quit", "")
         if self._sheet:
             # How to leave comes first, and no file name: a pane beside an agent is narrow.
             place = [_SHEET_CLOSE, place[1], *self._sheet.place(self._columns, self._pane_rows)]
             hints = _SHEET_HINTS
         elif self._zoom:
-            place, hints = [_PLOT_CLOSE, *place], ""
-        text = _joined([*place, *self._news(), self._notice])
-        if (urgent := self._urgent()) and text.cell_len > self._columns:
-            text = _joined([*(place[:1] if self.opened else []), *urgent])
+            old = ["old plot"] if self._zoom.old else []
+            place, hints = [_PLOT_CLOSE, *old, *place], ""
+        status = [*place, *self._news(), self._notice]
+        urgent = self._urgent()
+        paste = self._PASTE_HINT if self._paste_notice else ""
+        text = _joined([*status, paste] if urgent else [paste, *status])
+        if urgent and text.cell_len > self._columns:
+            close = place[:1] if self.opened and not paste else []
+            text = _joined([*close, *urgent, paste])
         if hints:
             text.append(f" · {hints}")
         text.truncate(self._columns, overflow="ellipsis", pad=True)
         return [Segment(text.plain, _REVERSE)]
+
+
+def _shell_lines(send: tuple[str, ...], receive: tuple[str, ...], columns: int) -> str:
+    """Break a pipeline into copyable POSIX shell lines."""
+    width = max(8, columns - 2)  # space for a continuation, even next to an apostrophe
+    words = [*(_shell_word(arg, width) for arg in send), ["|"]]
+    words.extend(_shell_word(arg, width) for arg in receive)
+    lines: list[str] = []
+    line = ""
+    for first, *rest in words:
+        joined = f"{line} {first}" if line else first
+        if line and cell_len(joined) > width:
+            lines.append(line if line.endswith(" |") else line + " \\")
+            line = first
+        else:
+            line = joined
+        if rest:
+            # Line continuations without spaces concatenate parts of the same word.
+            lines.extend(part + "\\" for part in [line, *rest[:-1]])
+            line = rest[-1]
+    return "\n".join([*lines, line])
+
+
+def _shell_word(word: str, width: int) -> list[str]:
+    quoted = shlex.quote(word)
+    if cell_len(quoted) <= width:
+        return [quoted]
+    parts = []
+    chunk = ""
+    for char in word:
+        if chunk and cell_len(shlex.quote(chunk + char)) > width:
+            parts.append(shlex.quote(chunk))
+            chunk = char
+        else:
+            chunk += char
+    return [*parts, shlex.quote(chunk)]
 
 
 def _narrowed(plot: Plot, columns: int) -> Plot:

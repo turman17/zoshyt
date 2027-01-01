@@ -791,3 +791,76 @@ def test_a_run_stopped_before_its_code_begins_is_interrupted(
     cell_id = add(shared, "import time; time.sleep(60)")
     result = kernel.execute(shared, cell_id, lambda started: started)
     assert (result.outcome, result.outputs) == (kernel.Outcome.INTERRUPTED, [])
+
+
+def batch(path: Path, *sources: str) -> list[str]:
+    """Add cells, run them all and return their ids."""
+    ids = [add(path, source) for source in sources]
+    assert all(result.outcome is kernel.Outcome.OK for _, result in kernel.execute_all(path))
+    return ids
+
+
+def skip_notes(path: Path) -> list[str | None]:
+    return [store.skip_note(cell) for cell in store.load(path).cells]
+
+
+def test_failed_batch_marks_later_results_before_it_yields_the_failure(path: Path) -> None:
+    _, _, last = batch(path, "print(1)", "print(2)", "print(3)")
+    before = cell(path, last)
+    store.edit_cell(path, 2, "1 / 0")
+    for _, result in kernel.execute_all(path):
+        if result.outcome is kernel.Outcome.FAILED:
+            break  # as the command does
+    note = "Earlier output · run stopped at cell 2"
+    assert skip_notes(path) == [None, None, note]
+    after = cell(path, last)
+    assert (after.outputs, after.execution_count) == (before.outputs, before.execution_count)
+
+    # A successful batch clears the mark, although the output is identical.
+    store.edit_cell(path, 2, "print(2)")
+    assert [number for number, _ in kernel.execute_all(path)] == [1, 2, 3]
+    assert skip_notes(path) == [None, None, None]
+    assert cell(path, last).outputs == before.outputs
+
+
+def test_marked_cell_that_fails_does_not_keep_the_mark(path: Path) -> None:
+    _, last = batch(path, "value = 1", "print(value)")
+    store.edit_cell(path, 1, "1 / 0")
+    list(kernel.execute_all(path))
+    assert skip_notes(path)[1]
+    assert not kernel.run_cell(path, last)  # the new kernel does not have the value
+    assert cell(path, last).outputs[-1].ename == "NameError"
+    assert skip_notes(path) == [None, None]
+
+
+def test_cell_added_during_a_failed_batch_is_not_marked(path: Path) -> None:
+    batch(path, "print(1)", "print(2)")
+    store.edit_cell(path, 1, "import time; time.sleep(1); 1 / 0")
+    with_batch = threading.Thread(target=lambda: list(kernel.execute_all(path)))
+    with_batch.start()
+    wait_for(lambda: store.running_cell(path))
+    new = add(path, "print('new')")
+    outputs = cell(path, store.load(path).cells[1].id).outputs
+    store.set_outputs(path, new, outputs, 1, source="print('new')")
+    with_batch.join(timeout=60)
+    assert skip_notes(path) == [None, "Earlier output · run stopped at cell 1", None]
+
+
+def test_interrupted_batch_marks_nothing(path: Path) -> None:
+    batch(path, "print(1)", "print(2)")
+    store.edit_cell(path, 1, "raise KeyboardInterrupt")
+    assert [r.outcome for _, r in kernel.execute_all(path)] == [kernel.Outcome.INTERRUPTED]
+    assert skip_notes(path) == [None, None]
+
+
+def test_failure_is_reported_even_if_the_marks_cannot_be_saved(
+    path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    batch(path, "print(1)", "print(2)")
+    store.edit_cell(path, 1, "1 / 0")
+
+    def fail(*_: object) -> None:
+        raise store.NotebookError("keeps changing")
+
+    monkeypatch.setattr(store, "mark_skipped", fail)
+    assert [r.outcome for _, r in kernel.execute_all(path)] == [kernel.Outcome.FAILED]

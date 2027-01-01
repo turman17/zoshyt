@@ -24,7 +24,8 @@ directly.
 - See cell 3 with its plots: `zoshyt show notes.ipynb 3` prints the paths of PNG files; open them.
 - When the user says "this cell", "this chart" or "this table", they mean the cell selected in the
   pane. Run `zoshyt show notes.ipynb --selected` first: it prints that cell with its number and
-  plots.
+  plots. If they opened one plot over the pane, its line starts with `[selected plot:`, and they mean
+  that one.
 - Variables persist between cells. `zoshyt run notes.ipynb --all` starts afresh.
 
 Cells run in the nearest `.venv` at or above the notebook, which needs `ipykernel`; without a

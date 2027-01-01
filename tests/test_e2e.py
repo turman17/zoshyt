@@ -139,6 +139,66 @@ def test_the_agent_can_show_the_cell_selected_in_the_pane(
     assert "not open in a pane" in error
 
 
+def test_the_agent_can_tell_which_plot_is_zoomed(path: Path, start: Callable[..., Pane]) -> None:
+    def image(colour: str) -> bytes:
+        file = io.BytesIO()
+        Image.new("RGB", (100, 60), colour).save(file, "PNG")
+        return file.getvalue()
+
+    def save(*outputs: str | bytes) -> None:
+        shown = [
+            nbformat.v4.new_output("stream", text=output)
+            if isinstance(output, str)
+            else nbformat.v4.new_output(
+                "display_data", {"image/png": base64.b64encode(output).decode()}
+            )
+            for output in outputs
+        ]
+        store.set_outputs(path, cell_id, shown, 1, source="plots")
+
+    def wait_for_mark(png: bytes | None, position: int = 0) -> None:
+        """Wait until `show --selected` marks only this plot, and all else is as in `show`."""
+        mark = png and selection.PlotMark.of(png, position, 3)
+        wait_until(lambda: selection.read_with_plot(path) == (cell_id, mark), 1)
+        code, out, error = zoshyt("show", path, "--selected")
+        assert (code, error) == (0, "")
+        files = re.findall(r"^\[selected plot: (.*)\]$", out, re.MULTILINE)
+        assert [Path(file).read_bytes() for file in files] == ([png] if png else [])
+        assert out.replace("[selected plot: ", "[plot: ") == zoshyt("show", path, "1")[1]
+
+    def click_second(pane: Pane) -> None:
+        places = re.findall(rb"\x1b\[(\d+);(\d+)H\x1b_Ga=p", screen_with(pane, b"_Ga=p"))
+        row, column = places[1]
+        pane.send(b"\x1b[<0;%d;%dM" % (int(column), int(row)))
+        pane.wait_for(b"plot 2 of 3")
+
+    red, green, blue = map(image, ("red", "green", "blue"))
+    _, cell_id = store.add_cell(path, "plots")
+    save("a\n", red, "b\n", green, "c\n", blue)
+    first, second = start(path), start(path)
+    click_second(first)
+    wait_for_mark(green, 2)
+    click_second(second)
+    second.send(b"z")
+    second.wait_for(b"q quit")
+    wait_for_mark(None)  # the other pane still shows the plot, but this one was used last
+    first.send(b"z")
+    first.wait_for(b"q quit")
+    click_second(first)
+    wait_for_mark(green, 2)
+    first.output = b""
+    save(green, blue, red)
+    first.wait_for(b"plot 1 of 3")
+    wait_for_mark(green, 1)
+    first.send(b"z")
+    first.wait_for(b"q quit")
+    wait_for_mark(None)
+    first.output = b""
+    save(red, red, red)
+    click_second(first)
+    wait_for_mark(red, 2)
+
+
 def test_the_view_does_not_freeze_during_a_run(path: Path, start: Callable[..., Pane]) -> None:
     store.add_cell(path, SLEEP)
     store.add_cell(path, "2")

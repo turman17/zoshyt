@@ -154,7 +154,8 @@ I watch `notes.ipynb` in a zoshyt pane. Use these commands and do not edit the f
   say what it does.
 - See cell 3 with its plots: `zoshyt show notes.ipynb 3` prints the paths of PNG files; open them.
 - When I say "this cell", "this chart" or "this table", I mean the cell selected in my pane. Run
-  `zoshyt show notes.ipynb --selected` first: it prints that cell with its number and plots.
+  `zoshyt show notes.ipynb --selected` first: it prints that cell with its number and plots. If I
+  opened one plot over the pane, its line starts with `[selected plot:`, and I mean that one.
 - Variables persist between cells. `zoshyt run notes.ipynb --all` starts afresh.
 ````
 
@@ -216,9 +217,11 @@ to fit the pane:
 | `g` / `G` | top / bottom |
 | `z`, `esc` or `q` | close |
 
-A key closes a zoomed plot. While its cell runs again, the previous image stays open with the label
-`old plot` until a replacement appears. The zoom closes if the run finishes without a matching plot.
-An opened table or text shows `old output` while it waits for a replacement.
+A key closes a zoomed plot. The status line says which one it is, such as `plot 2 of 3`, and
+`zoshyt show FILE --selected` marks the same one for the agent. While its cell runs again, the
+previous image stays open with the label `old plot` until a replacement appears. The zoom closes if
+the run finishes without a matching plot. An opened table or text shows `old output` while it waits
+for a replacement.
 
 ### Mouse
 
@@ -349,7 +352,7 @@ Cells are numbered from 1. Cell source is read from stdin.
 | `zoshyt run FILE N` | run a cell, save its output and print the text |
 | `zoshyt run FILE --all` | run every cell on a fresh kernel, up to the first failure |
 | `zoshyt show FILE [N]` | print source and output; save plots as PNG files and print their paths |
-| `zoshyt show FILE --selected` | the same for the cell selected in the open pane, the one with the bar |
+| `zoshyt show FILE --selected` | the same for the cell selected in the open pane, the one with the bar; a plot that is zoomed there is printed as `[selected plot: PATH]` |
 | `zoshyt stop FILE` | end the kernel |
 | `zoshyt watch [FOLDER]` | show new images, diagrams, documents, notes and test results of a project; without FOLDER, of the current one |
 | `zoshyt post [FILE…]` | show images, diagrams or Markdown files there; without FILE, a Markdown note from stdin |
@@ -359,8 +362,12 @@ Cells are numbered from 1. Cell source is read from stdin.
 A styled table is printed as text. If it has more than 60 rows, only the first and last 30 are.
 
 A cell that fails makes the command exit with status 1, an interrupted one with 130. `--selected`
-exits with 1 if the notebook or folder is not open in a pane. With several panes, the one where the
-selection moved last counts.
+exits with 1 if the notebook or folder is not open in a pane. With several panes of a notebook, the
+one where you last selected, opened or closed something counts; with several watch panes, the one
+where the selection moved last.
+
+No plot is marked while the pane shows an `old plot`, or while the plots in the file are not yet
+those in the pane. Nor is one in a terminal without images, where plots open in an image viewer.
 
 `zoshyt test` exits with the code of the command, or like a shell with 127 if it is not found and 126
 if it cannot be started, such as a script without a `#!` line; then there is no card. If the card

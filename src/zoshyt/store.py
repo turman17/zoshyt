@@ -75,6 +75,32 @@ def cell_at(path: str | Path, nb: NotebookNode, number: int) -> NotebookNode:
     return nb.cells[number - 1]
 
 
+def find_cell(path: str | Path, number: int, if_id: str | None = None) -> NotebookNode:
+    """Return cell `number` (from 1) as it is in the file now.
+
+    With `if_id`, raises NotebookError unless it is the cell with this id, which must be in the
+    file: one that only says where a cell is would fit any cell there.
+    """
+    nb, places = load_with_places(path)
+    return _checked_cell(path, nb, places, number, if_id)
+
+
+def _checked_cell(
+    path: str | Path, nb: NotebookNode, places: set[str], number: int, if_id: str | None
+) -> NotebookNode:
+    if if_id is None:
+        return cell_at(path, nb, number)
+    found = None if if_id in places else _number_of(nb, if_id)
+    if found != number:
+        where = f"cell {found} does" if found else "no cell does"
+        raise NotebookError(f"{path}: cell {number} does not have the id {if_id}; {where}")
+    return nb.cells[number - 1]
+
+
+def _number_of(nb: NotebookNode, cell_id: str) -> int | None:
+    return next((n for n, cell in enumerate(nb.cells, 1) if cell.id == cell_id), None)
+
+
 def about(cell: NotebookNode) -> str | None:
     """Return the explanation saved with a cell, cleaned, unless it describes older code."""
     ours = cell.metadata.get("zoshyt")
@@ -123,11 +149,21 @@ def add_cell(
         return len(nb.cells), cell.id
 
 
-def edit_cell(path: str | Path, number: int, source: str, *, about: str | None = None) -> str:
-    """Replace a cell's source, clear its old output and return its id."""
+def edit_cell(
+    path: str | Path,
+    number: int,
+    source: str,
+    *,
+    about: str | None = None,
+    if_id: str | None = None,
+) -> str:
+    """Replace a cell's source, clear its old output and return its id.
+
+    With `if_id`, checks the cell like `find_cell` and writes nothing if it is another one.
+    """
     with _locked(path):
-        nb = load(path)
-        cell = cell_at(path, nb, number)
+        nb, places = load_with_places(path)
+        cell = _checked_cell(path, nb, places, number, if_id)
         _set_source(cell, source)
         if about is not None:
             _set_about(cell, about)

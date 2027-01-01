@@ -22,6 +22,7 @@ from zoshyt.store import NotebookError
 from zoshyt.text import plain
 
 INTERRUPTED = 130  # what shells report for a program ended by Ctrl+C
+_MAY_RUN = "interrupted; the cell may still be running"
 
 # What Python prints for an object without a text form of its own, such as a styled table.
 _REPR = re.compile(r"<.*>")
@@ -34,25 +35,42 @@ _PNG_START = b"\x89PNG\r\n\x1a\n"
 _PNG_END = b"IEND\xaeB`\x82"
 
 
-def run(path: Path, number: int | None) -> int:
-    """Run one cell, or with None every cell on a fresh kernel up to the first failure."""
+def run(path: Path, number: int | None, *, if_id: str | None = None) -> int:
+    """Run one cell, or with None every cell on a fresh kernel up to the first failure.
+
+    With `if_id`, runs nothing if the cell with this number does not have that id.
+    """
     try:
-        return _run_all(path) if number is None else _run_one(path, number)
+        if number is None:
+            return _run_all(path)
+        return _run_one(path, number, store.find_cell(path, number, if_id))
     except KeyboardInterrupt:
-        return _fail("interrupted; the cell may still be running", INTERRUPTED)
+        return _fail(_MAY_RUN, INTERRUPTED)
 
 
-def show(path: Path, number: int | None) -> int:
+def run_added(path: Path, cell_id: str) -> int:
+    """Run the cell that was just added, whatever its number is by now."""
+    try:
+        for number, cell in enumerate(store.load(path).cells, 1):
+            if cell.id == cell_id:
+                return _run_one(path, number, cell)
+    except KeyboardInterrupt:
+        return _fail(_MAY_RUN, INTERRUPTED)
+    raise NotebookError(f"{path}: the new cell is no longer in the notebook")
+
+
+def show(path: Path, number: int | None, *, with_id: bool = False) -> int:
     """Print source and output of one cell, or with None of all; save plots as PNG files."""
     if path.is_dir():
         raise NotebookError(f"{path}: a folder; only `show FOLDER --selected` works")
-    nb = store.load(path)
+    nb, places = store.load_with_places(path)
+    unsaved = places if with_id else None
     if number is None:
-        return _show(path, list(enumerate(nb.cells, 1)), everything=True)
-    return _show(path, [(number, store.cell_at(path, nb, number))])
+        return _show(path, list(enumerate(nb.cells, 1)), everything=True, unsaved=unsaved)
+    return _show(path, [(number, store.cell_at(path, nb, number))], unsaved=unsaved)
 
 
-def show_selected(path: Path) -> int:
+def show_selected(path: Path, *, with_id: bool = False) -> int:
     """Do the same as `show` for the cell, or a folder's card, that is selected in the pane.
 
     The plot that is zoomed there is marked.
@@ -64,9 +82,11 @@ def show_selected(path: Path) -> int:
     except NotebookError:
         store.load(path)  # a missing or broken notebook is the better thing to report
         raise
-    for number, cell in enumerate(store.load(path).cells, 1):
+    nb, places = store.load_with_places(path)
+    for number, cell in enumerate(nb.cells, 1):
         if cell.id == cell_id:
-            return _show(path, [(number, cell)], zoomed=plot and _find_plot(cell, plot))
+            zoomed = plot and _find_plot(cell, plot)
+            return _show(path, [(number, cell)], zoomed=zoomed, unsaved=places if with_id else None)
     raise NotebookError(f"{path}: the selected cell is no longer in the notebook")
 
 
@@ -165,12 +185,18 @@ def _show(
     *,
     everything: bool = False,
     zoomed: int | None = None,
+    unsaved: set[str] | None = None,
 ) -> int:
-    """Print the cells; `zoomed` is the index of the output to mark, if there is just one cell."""
+    """Print the cells; `zoomed` is the index of the output to mark, if there is just one cell.
+
+    Their ids are printed too if `unsaved` says which of them are not in the file.
+    """
     plots = _PlotFolder(path)
     blocks = []
     for n, cell in cells:
         lines = [f"[{n}] {cell.cell_type}"]
+        if unsaved is not None:
+            lines[0] += " · no saved id" if cell.id in unsaved else f" · id {cell.id}"
         if cell.cell_type == "code" and (about := store.about(cell)):
             lines.append(f"about: {_one_line(about)}")
         lines.append(plain(cell.source).rstrip("\n"))
@@ -187,10 +213,9 @@ def _show(
     return 0
 
 
-def _run_one(path: Path, number: int) -> int:
+def _run_one(path: Path, number: int, cell: NotebookNode) -> int:
     from zoshyt import kernel
 
-    cell = store.cell_at(path, store.load(path), number)
     if cell.cell_type != "code":
         print(f"cell {number} is {cell.cell_type}; nothing to run")
         return 0

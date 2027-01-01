@@ -43,6 +43,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         args = parser.parse_args(argv)
         if args.command == "add" and args.markdown and args.about is not None:
             parser.error("argument --about: not allowed with argument --markdown")
+        if args.command == "run" and args.all and args.if_id is not None:
+            parser.error("argument --if-id: not allowed with argument --all")
         if args.command == "test":
             command = args.argv[1:] if args.argv[:1] == ["--"] else args.argv
             if not command:
@@ -73,11 +75,11 @@ def _dispatch(args: argparse.Namespace) -> int:
             return _edit(args)
         case "run":
             # None means every cell, on a fresh kernel.
-            return _module("zoshyt.commands").run(args.file, args.number)
+            return _module("zoshyt.commands").run(args.file, args.number, if_id=args.if_id)
         case "show" if args.selected:
-            return _module("zoshyt.commands").show_selected(args.file)
+            return _module("zoshyt.commands").show_selected(args.file, with_id=args.with_id)
         case "show":
-            return _module("zoshyt.commands").show(args.file, args.number)
+            return _module("zoshyt.commands").show(args.file, args.number, with_id=args.with_id)
         case "stop":
             return _module("zoshyt.commands").stop(args.file)
         case "post":
@@ -93,9 +95,11 @@ def _add(args: argparse.Namespace) -> int:
 
     # Import first: failing after the cell is saved would invite a retry that adds it twice.
     commands = _module("zoshyt.commands") if args.run else None
-    number, _ = store.add_cell(args.file, _read_source(), markdown=args.markdown, about=args.about)
+    source = _read_source()
+    number, cell_id = store.add_cell(args.file, source, markdown=args.markdown, about=args.about)
     print(number, flush=True)
-    return commands.run(args.file, number) if commands else 0
+    # By id: another cell may have this number by now.
+    return commands.run_added(args.file, cell_id) if commands else 0
 
 
 def _edit(args: argparse.Namespace) -> int:
@@ -103,11 +107,11 @@ def _edit(args: argparse.Namespace) -> int:
 
     source = _read_source()
     if args.about is not None:
-        cell = store.cell_at(args.file, store.load(args.file), args.number)
+        cell = store.find_cell(args.file, args.number, args.if_id)
         if cell.cell_type != "code":
             message = f"cell {args.number} is {cell.cell_type}; --about is for code"
             raise _CliError(f"{args.file}: {message}")
-    store.edit_cell(args.file, args.number, source, about=args.about)
+    store.edit_cell(args.file, args.number, source, about=args.about, if_id=args.if_id)
     return 0
 
 
@@ -258,11 +262,14 @@ def _parser() -> argparse.ArgumentParser:
     edit = command("edit", "Replace a cell's source from stdin and clear its output.")
     edit.add_argument("number", type=_cell_number, help="cell number, from 1")
     edit.add_argument("--about", **about)
+    if_id = {"metavar": "ID", "help": "only if the cell has this id, from `show --with-id`"}
+    edit.add_argument("--if-id", **if_id)
 
     run = command("run", "Run a cell, save its output and print the text.")
     which = run.add_mutually_exclusive_group(required=True)
     which.add_argument("number", type=_cell_number, nargs="?", help="cell number, from 1")
     which.add_argument("--all", action="store_true", help="run every cell on a fresh kernel")
+    run.add_argument("--if-id", **if_id)
 
     show = command(
         "show",
@@ -272,6 +279,7 @@ def _parser() -> argparse.ArgumentParser:
     what = show.add_mutually_exclusive_group()
     what.add_argument("number", type=_cell_number, nargs="?", help="cell number (default: all)")
     what.add_argument("--selected", action="store_true", help="what is selected in the pane")
+    show.add_argument("--with-id", action="store_true", help="also print the ids of cells")
 
     command("stop", "Stop the notebook's kernel.")
 

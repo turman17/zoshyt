@@ -1,6 +1,7 @@
 """Tests of `run`, `show` and `stop` through the installed `zoshyt` program, on real kernels."""
 
 import base64
+import io
 import json
 import os
 import re
@@ -17,7 +18,7 @@ from pathlib import Path
 import nbformat
 import pytest
 from jupyter_client.channels import ZMQSocketChannel
-from nbformat.v4 import new_output
+from nbformat.v4 import new_code_cell, new_output
 
 from zoshyt import cli, commands, feed, files, kernel, store
 from zoshyt.selection import PlotMark, Publisher
@@ -90,6 +91,49 @@ def test_run_error_exits_nonzero_with_plain_traceback(path: Path) -> None:
 
 def test_add_run_prints_number_then_output(path: Path) -> None:
     assert zoshyt("add", path, "--run", stdin="print('hi')") == (0, "1\nhi\n", "")
+
+
+def insert_above(path: Path, source: str) -> None:
+    nb = store.load(path)
+    nb.cells.insert(0, new_code_cell(source))
+    nbformat.write(nb, path)
+
+
+def test_add_run_runs_only_the_new_cell_if_another_gets_its_number(
+    path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    store.add_cell(path, "print('old')")
+    add = store.add_cell
+
+    def add_then_shift(*args: object, **kwargs: object) -> tuple[int, str]:
+        added = add(*args, **kwargs)
+        insert_above(path, "print('by the person')")
+        return added
+
+    monkeypatch.setattr(store, "add_cell", add_then_shift)
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"print('new')\n1 / 0")))
+    assert cli.main(["add", str(path), "--run"]) == 1
+    printed = capsys.readouterr()
+    assert printed.out.startswith("2\nnew\n")
+    assert printed.err == "zoshyt: cell 3 failed\n"  # where it is now
+    assert [len(c.outputs) for c in store.load(path).cells] == [0, 0, 2]
+
+
+def test_added_cell_that_was_deleted_is_not_run(path: Path) -> None:
+    store.add_cell(path, "print('other')")
+    with pytest.raises(store.NotebookError, match="the new cell is no longer in the notebook"):
+        commands.run_added(path, "gone")
+    assert not store.load(path).cells[0].outputs
+
+
+def test_run_checks_the_id_first(path: Path) -> None:
+    _, cell_id = store.add_cell(path, "print('mine')")
+    insert_above(path, "print('by the person')")
+    before = path.read_bytes()
+    problem = f"zoshyt: {path}: cell 1 does not have the id {cell_id}; cell 2 does\n"
+    assert zoshyt("run", path, "1", f"--if-id={cell_id}") == (1, "", problem)
+    assert path.read_bytes() == before
+    assert zoshyt("run", path, "2", f"--if-id={cell_id}") == (0, "mine\n", "")
 
 
 def test_run_mentions_a_plot_and_show_exports_it(path: Path) -> None:
@@ -251,6 +295,23 @@ def test_show_prints_cells_with_numbers_source_and_output(path: Path) -> None:
     )
     assert zoshyt("show", path) == (0, everything, "")
     assert zoshyt("show", path, "3") == (0, "[3] code\nx = 1\n", "")
+
+
+def test_show_prints_saved_ids_on_request(path: Path, pane: Publisher) -> None:
+    first, second = (store.add_cell(path, source)[1] for source in ("a", "b"))
+    every = f"[1] code · id {first}\na\n\n[2] code · id {second}\nb\n"
+    assert zoshyt("show", path, "--with-id") == (0, every, "")
+    one = (0, f"[2] code · id {second}\nb\n", "")
+    assert zoshyt("show", path, "2", "--with-id") == one
+    pane.set(second)
+    assert zoshyt("show", path, "--selected", "--with-id") == one
+
+    nb = store.load(path)
+    nb.nbformat_minor = 4
+    for cell in nb.cells:
+        del cell["id"]
+    nbformat.write(nb, path)
+    assert zoshyt("show", path, "1", "--with-id") == (0, "[1] code · no saved id\na\n", "")
 
 
 @pytest.fixture

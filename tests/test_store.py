@@ -99,6 +99,40 @@ def test_edit_unknown_number_raises(path: Path, number: int) -> None:
         store.edit_cell(path, number, "y")
 
 
+def test_find_cell_checks_the_id(path: Path) -> None:
+    ids = [store.add_cell(path, source)[1] for source in ("a", "b")]
+    assert store.find_cell(path, 2).source == "b"
+    assert store.find_cell(path, 2, ids[1]).source == "b"
+    with pytest.raises(store.NotebookError, match=f"cell 2 does not have the id {ids[0]}; cell 1"):
+        store.find_cell(path, 2, ids[0])
+    with pytest.raises(store.NotebookError, match="the id gone; no cell does"):
+        store.find_cell(path, 2, "gone")
+    with pytest.raises(store.NotebookError, match=f"cell 3 does not have the id {ids[1]}; cell 2"):
+        store.find_cell(path, 3, ids[1])
+
+
+def test_a_guarded_edit_of_a_shifted_number_writes_nothing(path: Path) -> None:
+    _, cell_id = store.add_cell(path, "old")
+    nb = store.load(path)
+    nb.cells.insert(0, new_code_cell("by the person"))
+    nbformat.write(nb, path)
+    before = path.read_bytes(), path.stat()
+    with pytest.raises(store.NotebookError, match="; cell 2 does"):
+        store.edit_cell(path, 1, "new", if_id=cell_id)
+    assert (path.read_bytes(), path.stat()) == before
+    assert store.edit_cell(path, 2, "new", if_id=cell_id) == cell_id
+    assert [c.source for c in store.load(path).cells] == ["by the person", "new"]
+
+
+def test_an_id_that_only_says_where_a_cell_is_guards_nothing(path: Path) -> None:
+    write_v4(path, 4, [markdown(), markdown()])
+    assert store.load(path).cells[0].id == "cell-1"
+    before = path.read_bytes()
+    with pytest.raises(store.NotebookError, match="no cell does"):
+        store.edit_cell(path, 1, "new", if_id="cell-1")
+    assert path.read_bytes() == before
+
+
 def test_set_outputs_follows_a_moved_cell(path: Path) -> None:
     _, cell_id = store.add_cell(path, "first")
     store.add_cell(path, "second")

@@ -42,6 +42,8 @@ _WHEEL_COLUMNS = 3
 _SHEET_CLOSE = "z close"
 _SHEET_HINTS = "↑↓←→ scroll  g/G ends"
 _PLOT_CLOSE = "any key closes"
+_PLOT_HINTS = "p pin"
+_COMPARE_KEYS = "space flips, others close"
 
 _SELECTED = Style(color="cyan", bold=True)
 _REVERSE = Style(reverse=True)
@@ -198,6 +200,9 @@ class Pane:
         self._selected = 0
         self._zoom: Zoom | None = None  # the opened output is a plot,
         self._sheet: Sheet | None = None  # or a table or text; never both
+        self._pin: bytes | None = None  # a PNG to compare zoomed plots with, until the pane closes
+        self._on_pin = False  # whether it is shown in place of the zoomed plot
+        self._pin_notice = False  # whether the last key pinned it
         # The row where an opened text is that can change its layout, and what is there.
         self._spot: tuple[int, Spot | None] | None = None
         self._external: External | None = None  # to be opened elsewhere once it is drawn
@@ -286,7 +291,7 @@ class Pane:
 
     def _clear_news(self) -> None:
         """Forget what a key or a click makes old."""
-        self._paste_notice = False
+        self._paste_notice = self._pin_notice = False
         self._message = self._notice = ""
 
     def _click_number(self) -> None:
@@ -341,8 +346,14 @@ class Pane:
             return
         before = self._state()
         self._clear_news()
-        if self._zoom:
-            self._close_opened()  # any key closes the zoomed plot
+        if self._zoom and key == "p":
+            if not self._on_pin:
+                self._pin = self._zoom.png
+            self._pin_notice = True
+        elif self._zoom and key == " " and self._pin:
+            self._on_pin = not self._on_pin
+        elif self._zoom:
+            self._close_opened()  # any other key closes the zoomed plot
         elif self._sheet:
             if key in ("z", "esc", "q"):
                 self._close_opened()
@@ -381,8 +392,9 @@ class Pane:
 
     def _state(self) -> tuple[object, ...]:
         """What a key can change; the pane is drawn again if it did."""
-        news = self._message, self._notice, self._paste_notice
-        return self.scroll, self._selected, self._zoom, self._sheet, news
+        news = self._message, self._notice, self._paste_notice, self._pin_notice
+        pin = self._pin, self._on_pin
+        return self.scroll, self._selected, self._zoom, self._sheet, pin, news
 
     def _act(self, key: str) -> None:
         """Handle a key while no output is open."""
@@ -634,6 +646,7 @@ class Pane:
     def _close_opened(self) -> None:
         """Go back to the page, with the same item selected and in view."""
         self._zoom = self._sheet = None
+        self._on_pin = False
         index = self._selected
         self._scroll_to(self.scroll)
         if index != self._selected:
@@ -747,7 +760,7 @@ class Pane:
         if self._sheet:
             return self._sheet.plots(self._columns, self._pane_rows)
         if self._zoom and self.cell is not None:
-            png = self._zoom.png
+            png = self._pin if self._on_pin and self._pin else self._zoom.png
             pixels, rows = png_size(png), self._pane_rows
             size = fit_image(pixels, self._columns, rows, self.cell, max_height=1.0)
             part = visible_slice(pixels, size, 0, rows)
@@ -755,10 +768,11 @@ class Pane:
         return _in_view(self._page.plots, self.scroll, self._pane_rows)
 
     def pngs(self) -> list[bytes]:
-        """Every plot on the page and in the opened output, in view or not."""
+        """Every plot on the page and in the opened output, in view or not, and the pinned one."""
         images = self._sheet.full.images if self._sheet else ()
         zoomed = [self._zoom.png] if self._zoom else []
-        return [*(plot.png for plot in (*self._page.plots, *images)), *zoomed]
+        pinned = [self._pin] if self._pin else []
+        return [*(plot.png for plot in (*self._page.plots, *images)), *zoomed, *pinned]
 
     def _mark(self, rows: list[Row]) -> list[Row]:
         """Draw a bar beside the selected item; `rows` are the ones in view."""
@@ -781,24 +795,32 @@ class Pane:
         if not self._ids:
             place = ["q quit", *place]
             hints = hints.replace("  q quit", "")
+        side = ""  # of the comparison with the pinned plot; always first
         if self._sheet:
             # How to leave comes first, and no file name: a pane beside an agent is narrow.
             place = [_SHEET_CLOSE, place[1], *self._sheet.place(self._columns, self._pane_rows)]
             hints = _SHEET_HINTS
         elif self._zoom:
-            what = []
-            if self._zoom.old:
-                what = ["old plot"]
+            what = ""
+            if self._on_pin:
+                side = "pinned"  # and nothing about the live plot
+            elif self._zoom.old:
+                what = "old plot"
             elif self._NUMBERS_PLOTS:
-                what = [f"plot {self._zoom.number + 1} of {self._zoom.count}"]
-            place, hints = [_PLOT_CLOSE, *what, *place], ""
+                what = f"plot {self._zoom.number + 1} of {self._zoom.count}"
+            if self._pin:
+                side = side or "current"
+                done = "plot pinned" if self._pin_notice else ""
+                place, hints = [done, what, _COMPARE_KEYS, *place], ""
+            else:
+                place, hints = [_PLOT_CLOSE, what, *place], _PLOT_HINTS
         status = [*place, *self._news(), self._notice]
         urgent = self._urgent()
         paste = self._PASTE_HINT if self._paste_notice else ""
-        text = _joined([*status, paste] if urgent else [paste, *status])
+        text = _joined([side, *status, paste] if urgent else [side, paste, *status])
         if urgent and text.cell_len > self._columns:
-            close = place[:1] if self.opened and not paste else []
-            text = _joined([*close, *urgent, paste])
+            close = place[:1] if self.opened and not paste and not side else []
+            text = _joined([side, *close, *urgent, paste])
         if hints:
             text.append(f" · {hints}")
         text.truncate(self._columns, overflow="ellipsis", pad=True)

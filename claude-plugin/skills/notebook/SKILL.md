@@ -17,8 +17,12 @@ directly.
   ```
 - Add text: `zoshyt add notes.ipynb --markdown`, with the text on stdin. Where a picture explains
   better, such as a flow or a design, put a `mermaid` code block in it.
-- Fix cell 3: `zoshyt edit notes.ipynb 3` with the new source on stdin, then
-  `zoshyt run notes.ipynb 3`.
+- Fix cell 3: numbers shift when the user adds a cell, so get its id with
+  `zoshyt show notes.ipynb 3 --with-id` and check that it is the cell you mean. Then
+  `zoshyt edit notes.ipynb 3 --if-id=ID` with the new source on stdin, and
+  `zoshyt run notes.ipynb 3 --if-id=ID`. An error that the cell does not have the id means that
+  nothing was changed or run: it names the number to use now. Editing keeps the id. Leave
+  `--if-id` out only for a cell with `no saved id`.
 - Whenever you add or edit a code cell, pass `--about` with 1-3 plain sentences, without code, that
   say what it does.
 - See cell 3 with its plots: `zoshyt show notes.ipynb 3` prints the paths of PNG files; open them.

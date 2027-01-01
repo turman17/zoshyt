@@ -148,8 +148,12 @@ I watch `notes.ipynb` in a zoshyt pane. Use these commands and do not edit the f
   ```
 - Add text: `zoshyt add notes.ipynb --markdown`, with the text on stdin. Where a picture explains
   better, such as a flow or a design, put a `mermaid` code block in it.
-- Fix cell 3: `zoshyt edit notes.ipynb 3` with the new source on stdin, then
-  `zoshyt run notes.ipynb 3`.
+- Fix cell 3: numbers shift when I add a cell, so get its id with
+  `zoshyt show notes.ipynb 3 --with-id` and check that it is the cell you mean. Then
+  `zoshyt edit notes.ipynb 3 --if-id=ID` with the new source on stdin, and
+  `zoshyt run notes.ipynb 3 --if-id=ID`. An error that the cell does not have the id means that
+  nothing was changed or run: it names the number to use now. Editing keeps the id. Leave
+  `--if-id` out only for a cell with `no saved id`.
 - Whenever you add or edit a code cell, pass `--about` with 1-3 plain sentences, without code, that
   say what it does.
 - See cell 3 with its plots: `zoshyt show notes.ipynb 3` prints the paths of PNG files; open them.
@@ -201,6 +205,7 @@ A notebook is a standard `.ipynb` file, and all commands share one live Python k
 | `r` | run the selected cell; further cells wait their turn. A mark turns beside the running cell, `*` is beside those that wait, and `✓` or `✗` shows how the last one ended until the next key |
 | `i` | cancel your first `r` that has not begun; otherwise interrupt the running cell, also one that a command started |
 | `e` | [edit](#edit-a-cell) the selected cell in your own editor |
+| `b` | [add](#add-a-cell) a code cell below the selected cell, in your own editor |
 | `enter` | toggle the selected cell between code and its explanation. Requests require approval and happen while `c` hides the code |
 | `c` | show [explanations](#explanations) in place of all code; again to show the code. New cells follow, and `enter` still works on one cell |
 | `z` | open a plot, diagram, long table or long text over the whole pane: the first one in view of the selected cell, else of any cell |
@@ -262,6 +267,20 @@ Your text is then kept in a file, and the status line says where until the next 
 
 An editor with a window of its own must wait until you close the file, such as
 `EDITOR="code --wait"`. Without `--wait` it returns at once, and nothing you write there is saved.
+
+### Add a cell
+
+`b` opens an empty Python file in the same editor. Write some code, save and close it: that puts a new
+code cell directly below the selected one, and selects it. Nothing runs until you press `r`. Close the
+file empty, or with only spaces and blank lines, and nothing is added.
+
+The agent can go on meanwhile: the new cell goes below the same cell, wherever that is by then. If that
+cell is gone, the editor ends with an error or the notebook cannot be saved, nothing is added. What you
+wrote is then kept in a file, as with `e`. In a notebook without cell ids, nothing is added either if any
+cell changed meanwhile.
+
+The cells below get new numbers. An agent that [checks the id](#commands) of a cell gets an error
+then, and does not change or run the wrong one.
 
 ### Explanations
 
@@ -365,16 +384,22 @@ Cells are numbered from 1. Cell source is read from stdin.
 |---|---|
 | `zoshyt add FILE [--run] [--about TEXT]` | append a code cell and print its number; `--run` also runs it, `--about` saves its explanation |
 | `zoshyt add FILE --markdown` | append a text cell |
-| `zoshyt edit FILE N [--about TEXT]` | replace a cell's source and clear its output; `--about` explains the new code |
-| `zoshyt run FILE N` | run a cell, save its output and print the text |
+| `zoshyt edit FILE N [--about TEXT] [--if-id=ID]` | replace a cell's source and clear its output; `--about` explains the new code |
+| `zoshyt run FILE N [--if-id=ID]` | run a cell, save its output and print the text |
 | `zoshyt run FILE --all` | run every cell on a fresh kernel, up to the first failure |
 | `zoshyt show FILE [N]` | print source and output; save plots as PNG files and print their paths |
 | `zoshyt show FILE --selected` | the same for the cell selected in the open pane, the one with the bar; a plot that is zoomed there is printed as `[selected plot: PATH]` |
+| `zoshyt show FILE … --with-id` | also print the id of each cell, such as `[3] code · id 1f0c2a9b` |
 | `zoshyt stop FILE` | end the kernel |
 | `zoshyt watch [FOLDER]` | show new images, diagrams, documents, notes and test results of a project; without FOLDER, of the current one |
 | `zoshyt post [FILE…]` | show images, diagrams or Markdown files there; without FILE, a Markdown note from stdin |
 | `zoshyt test COMMAND…` | run a command, such as tests, with the same output and exit code, and show its result there |
 | `zoshyt show FOLDER --selected` | print the card selected in the watch pane: a note's text; the path of a file, as a JSON string if it has unprintable characters; or the result of a run, with its failures and the path of the whole output |
+
+Numbers change when cells are added or removed above, but ids stay. With `--if-id=ID`, `edit` and `run`
+do nothing and exit with status 1 if cell N does not have that id, and the error says which cell does.
+In notebooks without cell ids (before nbformat 4.5), `--with-id` prints `no saved id` until zoshyt first
+saves the file.
 
 A styled table is printed as text. If it has more than 60 rows, only the first and last 30 are.
 
@@ -416,8 +441,8 @@ cannot be saved, it prints one warning and the code stays that of the command.
 - Editing a long cell above the part you are reading moves that part.
 - In notebooks without cell ids (before nbformat 4.5), the selection and folds stay with the position
   when another program moves cells.
-- `e` changes one cell in your editor. The pane cannot add, delete or move cells, and `zoshyt watch`
-  has no editing.
+- `e` changes one cell in your editor and `b` adds a code cell. The pane cannot add text cells, or
+  delete or move cells, and `zoshyt watch` has no editing.
 - An editor that is suspended, as with `Ctrl+Z` in vim, comes back at once.
 - No widgets, HTML or LaTeX output. Python kernels only.
 

@@ -3629,6 +3629,174 @@ def test_e_says_why_there_is_nothing_to_edit(
     assert view.edit is None and "cannot write a file" in _text(view)[-1]
 
 
+# Adding a cell
+
+
+def _begin_insert(view: View, text: str) -> None:
+    """Press `b` and write this in the editor."""
+    _press(view, "b")
+    assert view.edit
+    view.edit.draft.file.write_text(text)
+
+
+def test_b_inserts_a_cell_below_the_selected_one_and_selects_it(path: Path, drafts: Path) -> None:
+    _save(path, _printed("a", "output a"), _printed("b", "output b"))
+    view = _open(path)
+    _press(view, "b")
+    assert view.edit and view.edit.argv == ["no-such-editor"]
+    assert view.edit.draft.file.name == "new-cell.py"
+    assert view.edit.draft.file.read_text().strip() == ""
+    assert view.edit.draft.file.parent.stat().st_mode & 0o077 == 0
+    view.edit.draft.file.write_text("variation\n")
+    before = view._acted
+    view.finish_edit("")
+    assert _sources(path) == ["a_0", "variation", "b_0"]
+    cells = store.load(path).cells
+    assert [len(c.outputs) for c in cells] == [1, 0, 1]
+    assert view.selected == cells[1].id
+    assert view._acted > before  # so `show --selected` means this pane
+    assert "cell 2 added" in _text(view)[-1]
+    assert not view._runs
+    assert not list(drafts.iterdir())
+
+
+@pytest.mark.parametrize("text", ["", "\n", " \n\t\n"])
+def test_whitespace_alone_adds_nothing(path: Path, drafts: Path, text: str) -> None:
+    _save(path, _code("a"))
+    before = path.stat()
+    view = _open(path)
+    _begin_insert(view, text)
+    view.finish_edit("")
+    assert path.stat() == before
+    assert "nothing added" in _text(view)[-1]
+    assert not list(drafts.iterdir())
+
+
+def test_an_unchanged_draft_of_a_failed_editor_is_not_kept(path: Path, drafts: Path) -> None:
+    _save(path, _code("a"))
+    view = _open(path)
+    _press(view, "b")
+    view.finish_edit("not saved: the editor ended with 1")
+    assert "the editor ended with 1" in _text(view)[-1]
+    assert "your text" not in _text(view)[-1]
+    assert not list(drafts.iterdir())
+
+
+@pytest.mark.parametrize("failure", ["editor", "deleted", "broken", "not written"])
+def test_a_cell_that_cannot_be_added_is_kept_as_a_file(
+    path: Path, drafts: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    _save(path, _code("a", 1), _code("b", 1))
+    view = _open(path, columns=200)
+    _begin_insert(view, "mine\n")
+    problem = reason = ""
+    match failure:
+        case "editor":
+            problem = reason = "not saved: the editor ended with 1"
+        case "deleted":
+            _save(path, _code("b", 1))
+            reason = "the cell was deleted meanwhile"
+        case "broken":
+            path.write_text("{")
+            reason = "not valid JSON"
+        case _:
+
+            def fail(*_: object) -> None:
+                raise OSError("No space left on device")
+
+            monkeypatch.setattr(os, "fsync", fail)
+            reason = "No space left on device"
+    before = path.read_bytes()
+    view.finish_edit(problem)
+    assert path.read_bytes() == before
+    [kept] = drafts.glob("*/new-cell.py")
+    assert kept.read_text() == "mine\n"
+    assert str(kept) in _text(view)[-1] and reason in _text(view)[-1]
+
+
+def test_a_cell_is_added_below_one_that_moved_and_changed(path: Path, drafts: Path) -> None:
+    _save(path, _code("a", 1), _code("b", 1))
+    view = _open(path)
+    _begin_insert(view, "mine\n")
+    _save(path, _code("new", 1), _code("b", 1), _code("a", 1))
+    store.edit_cell(path, 3, "by the agent")
+    store.add_cell(path, "appended")
+    view.finish_edit("")
+    assert _sources(path) == ["new_0", "b_0", "by the agent", "mine", "appended"]
+    assert "cell 4 added" in _text(view)[-1]
+    assert view.selected == store.load(path).cells[3].id
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_a_notebook_without_ids_must_be_the_same_to_add_a_cell(
+    path: Path, drafts: Path, changed: bool
+) -> None:
+    def save(*names: str) -> None:
+        nb = new_notebook(cells=[new_code_cell(name) for name in names])
+        nb.nbformat_minor = 4
+        for cell in nb.cells:
+            del cell["id"]
+        nbformat.write(nb, path)
+
+    save("a", "b")
+    view = _open(path, columns=200)
+    _begin_insert(view, "mine\n")
+    if changed:
+        save("new", "a", "b")
+    view.finish_edit("")
+    assert _sources(path) == (["new", "a", "b"] if changed else ["a", "mine", "b"])
+    assert len(list(drafts.glob("*/new-cell.py"))) == changed
+    assert ("the notebook changed meanwhile" in _text(view)[-1]) == changed
+
+
+def test_b_does_nothing_without_a_cell_or_in_an_opened_output(path: Path, drafts: Path) -> None:
+    view = _open(path)
+    _press(view, "b")
+    assert view.edit is None  # no notebook yet
+    _save(path, _plot("p", _png()), _table("t", 100))
+    view.poll()
+    _press(view, "g", "z")
+    assert view.opened
+    _press(view, "b")  # any key closes a plot
+    assert not view.opened and view.edit is None
+    _press(view, "j", "z")
+    assert view.opened
+    _press(view, "b")
+    assert view.opened and view.edit is None
+    assert not list(drafts.iterdir())
+
+
+def test_an_added_cell_comes_into_view(ten: Path, drafts: Path) -> None:
+    view = _open(ten)
+    _press(view, "j", "j")
+    _begin_insert(view, "mine_1\nmine_2\n")
+    view.finish_edit("")
+    assert view._ids.index(view.selected) == 3
+    assert any("mine_2" in line for line in _text(view))
+
+
+@pytest.mark.parametrize("key", ["b", "e"])
+def test_a_resize_after_the_editor_keeps_the_cell_selected_and_in_view(
+    path: Path, drafts: Path, key: str
+) -> None:
+    """Herdr takes a column for its scroll bar from some editors, and gives it back afterwards."""
+    _save(path, new_code_cell("\n".join(["y" * 50] * 6), id="tall"), _code("a", 1), _code("b", 12))
+    view = _open(path)
+    if key == "e":
+        _press(view, "j")
+    _press(view, key)
+    assert view.edit
+    view.edit.draft.file.write_text("mine\n")
+    view.finish_edit("")
+    chosen = view.selected
+    assert view._ids.index(chosen) == 1
+    for columns in (50, 60, 50):  # where the lines above are wrapped, and are not
+        view.resize(columns, 11, CELL)
+        view.poll()
+        assert view.selected == chosen
+        assert any("mine" in line for line in _text(view))
+
+
 # A program that does what it is told, a line at a time, and like vim has its own screen.
 _EDITOR = """
 import os, signal, sys, tty

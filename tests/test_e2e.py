@@ -365,6 +365,68 @@ def test_a_cell_is_edited_by_hand_while_the_agent_works(
     assert_clean_exit(pane, 0)
 
 
+def test_a_cell_is_added_by_hand_while_the_agent_works(
+    path: Path, start: Callable[..., Pane]
+) -> None:
+    store.add_cell(path, "x = 1")
+    _, target = store.add_cell(path, "print('old')")
+    pane = start(path)
+    pane.wait_for(b"cell 1/2")
+    pane.send(b"b")
+    pane.wait_for(b"EDITING")
+    assert zoshyt("add", path, "--run", stdin="print('from the agent')")[:2] == (
+        0,
+        "3\nfrom the agent\n",
+    )
+    pane.send(b"write print(x * 42)\n")
+    pane.wait_for(b"DID write")
+    pane.send(b"exit 0\n")
+    pane.wait_for(b"cell 2 added")
+    pane.wait_for(b"cell 2/4")
+    cells = store.load(path).cells
+    assert [c.source for c in cells] == [
+        "x = 1",
+        "print(x * 42)",
+        "print('old')",
+        "print('from the agent')",
+    ]
+    assert cells[1].outputs == []
+    assert zoshyt("show", path, "--selected")[1] == "[2] code\nprint(x * 42)\n"
+
+    # The agent still takes its cell for number 2.
+    before = path.read_bytes()
+    for command in ("edit", "run"):
+        code, out, err = zoshyt(command, path, "2", f"--if-id={target}", stdin="wrong")
+        assert (code, out) == (1, "") and "; cell 3 does" in err
+    assert path.read_bytes() == before
+    assert zoshyt("edit", path, "3", f"--if-id={target}", stdin="print('fixed')")[0] == 0
+    assert zoshyt("run", path, "3", f"--if-id={target}") == (0, "fixed\n", "")
+
+    assert zoshyt("run", path, "1")[0] == 0
+    pane.send(b"r")
+    pane.wait_for(b"cell 2 done")
+    assert store.load(path).cells[1].outputs[0].text == "42\n"
+
+    pane.send(b"b")
+    pane.wait_for(b"EDITING")
+    nb = store.load(path)
+    del nb.cells[1]
+    nbformat.write(nb, path)
+    pane.send(b"write mine\n")
+    pane.wait_for(b"DID write")
+    pane.send(b"exit 0\n")
+    status = screen_with(pane, b"your text: ")
+    kept = Path(re.search(rb"your text: (/tmp/zoshyt-\S+/new-cell\.py)", status)[1].decode())
+    try:
+        assert kept.read_text() == "mine\n"
+    finally:
+        shutil.rmtree(kept.parent)
+    assert store.load(path).cells == nb.cells
+    pane.log = pane.log[pane.log.rindex(b"\x1b[?1049h") :]  # each editor left and came back
+    pane.send(b"q")
+    assert_clean_exit(pane, 0)
+
+
 @pytest.fixture
 def claude_calls(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """Put a stand-in `claude` on PATH, alone, so that the real one cannot be found.

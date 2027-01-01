@@ -8,6 +8,7 @@ from pathlib import Path
 
 import nbformat
 import pytest
+from nbformat import NotebookNode
 from nbformat.v4 import new_code_cell, new_output
 
 from zoshyt import store
@@ -446,3 +447,137 @@ def test_replace_source_gives_up_on_a_file_that_keeps_changing(
     with pytest.raises(store.NotebookError, match="keeps changing"):
         store.replace_source(path, cell_id, "new", expected="old")
     assert [c.source for c in store.load(path).cells] == ["old", *added]
+
+
+def with_result(path: Path, source: str, text: str = "1\n", about: str | None = None) -> str:
+    """Add a cell that has run, and return its id."""
+    _, cell_id = store.add_cell(path, source, about=about)
+    store.set_outputs(path, cell_id, [new_output("stream", text=text)], 1, source=source)
+    return cell_id
+
+
+def skip_notes(path: Path) -> list[str | None]:
+    return [store.skip_note(cell) for cell in store.load(path).cells]
+
+
+NOTE = "Earlier output · run stopped at cell 2"
+
+
+def test_mark_skipped_marks_only_later_code_cells_with_output(path: Path) -> None:
+    for source in "abc":
+        with_result(path, source)
+    store.add_cell(path, "# Text", markdown=True)
+    store.add_cell(path, "never run")
+    before = store.load(path)
+    with_result(path, "added meanwhile")
+    store.mark_skipped(path, before, 2)
+    assert skip_notes(path) == [None, None, NOTE, None, None, None]
+    nbformat.validate(nbformat.read(path, as_version=4))
+
+
+def test_mark_skipped_keeps_results_and_other_metadata(path: Path) -> None:
+    with_result(path, "a")
+    with_result(path, "b")
+    with_result(path, "c", about="Shows c.")
+    nb = store.load(path)
+    nb.cells[2].metadata.tags = ["mine"]
+    nb.cells[2].metadata.zoshyt.other = 1
+    nbformat.write(nb, path)
+    before = store.load(path)
+    store.mark_skipped(path, before, 2)
+    cell = store.load(path).cells[2]
+    assert store.skip_note(cell) == NOTE
+    assert (cell.outputs, cell.execution_count) == (before.cells[2].outputs, 1)
+    assert (cell.metadata.tags, cell.metadata.zoshyt.other) == (["mine"], 1)
+    assert store.about(cell) == "Shows c."
+
+
+def test_mark_skipped_leaves_a_result_that_changed_meanwhile(path: Path) -> None:
+    with_result(path, "a")
+    changed = with_result(path, "b")
+    edited = with_result(path, "c")
+    before = store.load(path)
+    store.set_outputs(path, changed, [new_output("stream", text="2\n")], 1, source="b")
+    assert store.replace_source(path, edited, "new", expected="c")
+    content = path.read_bytes()
+    store.mark_skipped(path, before, 1)
+    assert path.read_bytes() == content
+
+
+def test_mark_skipped_keeps_a_change_by_another_program(
+    path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for source in "abc":
+        with_result(path, source)
+    edit_before_replacing(path, monkeypatch, 1)
+    store.mark_skipped(path, store.load(path), 2)
+    assert [c.source for c in store.load(path).cells] == ["a", "b", "c", "new 0"]
+    assert skip_notes(path) == [None, None, NOTE, None]
+
+
+def marked(path: Path) -> NotebookNode:
+    """A notebook whose third and last cell was skipped."""
+    for source in "abc":
+        with_result(path, source, about=f"Shows {source}.")
+    store.mark_skipped(path, store.load(path), 2)
+    return store.load(path)
+
+
+def test_skip_note_stays_with_a_moved_cell(path: Path) -> None:
+    nb = marked(path)
+    nb.cells.insert(0, nb.cells.pop())
+    nbformat.write(nb, path)
+    assert skip_notes(path) == [NOTE, None, None]
+
+
+@pytest.mark.parametrize("change", ["id", "source", "execution_count", "outputs"])
+def test_skip_note_is_ignored_if_the_cell_differs(path: Path, change: str) -> None:
+    nb = marked(path)
+    new = {"id": "copy", "source": "d", "execution_count": 2}
+    nb.cells[2][change] = new.get(change, [new_output("stream", text="2\n")])
+    nbformat.write(nb, path)
+    assert skip_notes(path) == [None, None, None]
+
+
+@pytest.mark.parametrize("number", [0, -1, True, "2", 2.5, None])
+def test_skip_note_ignores_an_invalid_number(path: Path, number: object) -> None:
+    nb = marked(path)
+    nb.cells[2].metadata.zoshyt.skipped.stopped_at = number
+    assert store.skip_note(nb.cells[2]) is None
+
+
+@pytest.mark.parametrize("ours", ["text", {"skipped": "text"}, {"skipped": {}}])
+def test_skip_note_ignores_metadata_of_another_form(path: Path, ours: object) -> None:
+    nb = marked(path)
+    nb.cells[2].metadata.zoshyt = ours
+    assert store.skip_note(nb.cells[2]) is None
+
+
+def test_new_outputs_clear_the_mark_even_if_identical(path: Path) -> None:
+    cell = marked(path).cells[2]
+    store.set_outputs(path, cell.id, cell.outputs, cell.execution_count, source="c")
+    after = store.load(path).cells[2]
+    assert "skipped" not in after.metadata.zoshyt
+    assert store.about(after) == "Shows c."
+
+
+def test_new_source_clears_the_mark(path: Path) -> None:
+    marked(path)
+    store.edit_cell(path, 3, "c")
+    assert "skipped" not in store.load(path).cells[2].metadata.zoshyt
+
+
+def test_a_cleared_mark_leaves_no_empty_metadata(path: Path) -> None:
+    with_result(path, "a")
+    cell_id = with_result(path, "b")
+    store.mark_skipped(path, store.load(path), 1)
+    store.set_outputs(path, cell_id, [], None, source="b")
+    assert store.load(path).cells[1].metadata == {}
+
+
+def test_a_new_explanation_keeps_the_mark(path: Path) -> None:
+    with_result(path, "a")
+    cell_id = with_result(path, "b")
+    store.mark_skipped(path, store.load(path), 1)
+    store.set_abouts(path, {cell_id: ("b", "Shows b.")})
+    assert skip_notes(path) == [None, "Earlier output · run stopped at cell 1"]

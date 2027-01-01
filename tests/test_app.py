@@ -1814,6 +1814,34 @@ def test_pinning_and_flipping_count_as_using_the_pane(path: Path) -> None:
         view.close()
 
 
+def test_p_on_a_plot_that_is_pinned_already_counts_as_using_the_pane(path: Path) -> None:
+    _save(path, _plot("p", _png()), _code("b"))
+    first, second = _open(path, lines=61), _open(path, lines=61)
+    _press(first, "z", "p")
+    for _ in range(2):  # the second time, the status line is the same too
+        _press(second, "G", "g", "G")
+        assert _published(second) == ("b", None)
+        first.changed = False
+        _press(first, "p")
+        assert first.changed  # or the loop would not publish it
+        assert _published(first)[0] == "p"
+    for view in (first, second):
+        view.close()
+
+
+def test_p_on_the_pinned_side_keeps_the_pin_and_says_nothing_new(path: Path) -> None:
+    red, green = _png(400, 200), _png(400, 210)
+    _save(path, _plot("p", red), _plot("q", green))
+    view = _open(path, columns=100, lines=61)
+    _press(view, "z", "p", "z", "j", "z", " ")
+    before = _text(view)[-1], view._acted
+    _press(view, "p")
+    assert (_text(view)[-1], view._acted) == before
+    assert [png for png, _, _ in view.plots()] == [red]
+    _press(view, " ")
+    assert [png for png, _, _ in view.plots()] == [green]
+
+
 def test_a_new_pane_has_no_pin(path: Path) -> None:
     _save(path, _plot("p", _png()))
     view = _open(path)

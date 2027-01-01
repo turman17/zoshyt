@@ -379,9 +379,10 @@ class View(Pane):
         if self._kept and not key.startswith("wheel"):  # which a trackpad also sends by accident
             self._kept, self.changed = "", True
         before = self.selected, self.opened, self._pin, self._on_pin
+        pins = key == "p" and self._zoom is not None and not self._on_pin  # maybe the same again
         super().press(key)
-        if (self.selected, self.opened, self._pin, self._on_pin) != before:
-            self._acted = time.monotonic_ns()
+        if pins or (self.selected, self.opened, self._pin, self._on_pin) != before:
+            self._acted, self.changed = time.monotonic_ns(), True
         self._load_near()
 
     def click(self, row: int, column: int) -> None:

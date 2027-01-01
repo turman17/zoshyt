@@ -354,7 +354,7 @@ class Pane:
         if self._zoom and key == "p":
             if not self._on_pin:
                 self._pin = self._zoom.png
-            self._pin_notice = True
+                self._pin_notice = True
         elif self._zoom and key == " " and self._pin:
             self._on_pin = not self._on_pin
         elif self._zoom:

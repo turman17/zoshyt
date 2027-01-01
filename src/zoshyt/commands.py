@@ -202,9 +202,10 @@ def _show(
         lines.append(plain(cell.source).rstrip("\n"))
         if cell.get("outputs"):
             lines.append("--- output")
-            if note := store.skip_note(cell):
+            shown = list(_output_lines(cell, n, plots, zoomed))
+            if shown and (note := store.skip_note(cell)):
                 lines.append(note)
-            lines += _output_lines(cell, n, plots, zoomed)
+            lines += shown
         plots.remove_old(n)
         blocks.append("\n".join(lines))
     if everything:

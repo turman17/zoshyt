@@ -913,3 +913,12 @@ def test_show_warns_above_results_that_a_failed_batch_skipped(path: Path, pane: 
 
     zoshyt("run", path, "3")
     assert "Earlier output" not in zoshyt("show", path)[1]
+
+
+@pytest.mark.parametrize("output", [{"output_type": "display_data", "data": {}}, stream("")])
+def test_show_does_not_warn_if_the_skipped_output_is_empty(path: Path, output: dict) -> None:
+    store.add_cell(path, "1 / 0")
+    with_output(path, "x", output)
+    store.mark_skipped(path, store.load(path), 1)
+    assert store.skip_note(store.load(path).cells[1])
+    assert "Earlier output" not in zoshyt("show", path)[1]

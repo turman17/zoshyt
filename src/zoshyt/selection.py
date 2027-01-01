@@ -1,22 +1,38 @@
-"""Which cell is selected in a pane, for other zoshyt processes.
+"""Which cell is selected in a pane, and which of its plots is zoomed, for other processes.
 
 Each pane keeps one small file in the runtime directory and holds a lock on it while it lives.
 The system frees the lock when a pane crashes, so a file without a lock means no pane.
 """
 
 import fcntl
+import hashlib
 import os
+import re
 import time
 import uuid
 from collections.abc import Iterator
 from contextlib import suppress
 from pathlib import Path
+from typing import NamedTuple, Self
 
 from zoshyt import store
 from zoshyt.store import NotebookError
 
 # After a dot: the clean-up after a kernel deletes every file named "<notebook key>-*".
 _SUFFIX = ".selection"
+_PLOT = re.compile(r"(\d+) (\d+) ([0-9a-f]{64})")
+
+
+class PlotMark(NamedTuple):
+    """Which plot of a cell is zoomed: its place among the plots, from 1, and what it is."""
+
+    position: int
+    count: int
+    digest: str
+
+    @classmethod
+    def of(cls, png: bytes, position: int, count: int) -> Self:
+        return cls(position, count, hashlib.sha256(png).hexdigest())
 
 
 class Publisher:
@@ -28,27 +44,40 @@ class Publisher:
     def __init__(self, path: str | Path) -> None:
         self._fd: int | None = None
         self._file: Path | None = None
-        self._published: str | None = None
+        self._published = ""  # the record in the file
+        self._cell_id: str | None = None  # in that record,
+        self._acted = 0  # and its time
         self._started = False  # whether a cell was published
         with suppress(OSError):
             _remove_crashed(path)
             self._open(path)
 
-    def set(self, cell_id: str | None) -> None:
-        """Publish the selected cell, or None for no cell; does nothing if it did not change.
+    def set(
+        self, cell_id: str | None, plot: PlotMark | None = None, *, acted: int | None = None
+    ) -> None:
+        """Publish the selected cell, or None for no cell, and its zoomed plot.
 
-        The first cell is where the pane starts, so it does not count as a move.
+        `acted` is when the user last chose something in this pane, by `time.monotonic_ns`, or 0.
+        Without it, every other cell counts as chosen now, except the first: the pane starts there.
         """
-        if self._fd is None or cell_id == self._published:
+        if self._fd is None:
             return
-        # One write, so a reader sees the old line or the new one; the rest of a longer old
-        # line stays behind the newline. All processes share this clock, and nobody can set it.
-        moved = time.monotonic_ns() if self._started else 0
-        line = f"{moved} {cell_id or ''}\n"
+        if acted is None:
+            acted = self._acted
+            if self._started and cell_id != self._cell_id:
+                acted = time.monotonic_ns()
+        # The plot has a line of its own, as older versions take all of the first for the cell.
+        place = " ".join(map(str, plot)) if plot else ""
+        record = f"{acted} {cell_id or ''}\n{place}\n"
+        if record == self._published:
+            return
+        # One write, so a reader sees the old record or the new one; the rest of a longer old
+        # record stays behind the last newline. All processes share this clock, and nobody can
+        # set it.
         with suppress(OSError):
-            os.pwrite(self._fd, line.encode(), 0)
-            self._published = cell_id
-            self._started = True
+            os.pwrite(self._fd, record.encode(), 0)
+            self._published, self._cell_id, self._acted = record, cell_id, acted
+            self._started |= cell_id is not None
 
     def close(self) -> None:
         """Stop counting as an open pane."""
@@ -77,34 +106,43 @@ class Publisher:
 
 
 def read(path: str | Path) -> str:
-    """Return the id of the selected cell, from the open pane where the selection moved last.
+    """Return the id of the selected cell; see `read_with_plot`."""
+    return read_with_plot(path)[0]
 
-    If it moved in none of them, any of them counts.
+
+def read_with_plot(path: str | Path) -> tuple[str, PlotMark | None]:
+    """Return the selected cell's id and its zoomed plot, from the pane where the user acted last.
+
+    If that was in none of them, any of them counts.
     Raises NotebookError if the notebook is not open in a pane or no cell is selected there.
     """
-    panes = [_parse(line) for _, line in _files(path) if line is not None]
+    panes = [_parse(record) for _, record in _files(path) if record is not None]
     if not panes:
         raise NotebookError(f"{path}: not open in a pane")
-    _, cell_id = max(panes)
+    _, cell_id, plot = max(panes, key=lambda pane: pane[:2])
     if not cell_id:
         raise NotebookError(f"{path}: no cell is selected in the pane")
-    return cell_id
+    return cell_id, plot
 
 
-def _parse(line: str) -> tuple[int, str]:
-    """Return when the selection moved and the cell's id; a pane that just opened has no cell."""
-    moved, _, cell_id = line.partition(" ")
-    return int(moved or 0), cell_id
+def _parse(record: str) -> tuple[int, str, PlotMark | None]:
+    """Return when the user acted, the cell's id and the plot; a new pane has no cell."""
+    line, _, place = record.partition("\n")
+    acted, _, cell_id = line.partition(" ")
+    # Behind the line of an older version can be the end of a longer one.
+    found = _PLOT.fullmatch(place.rstrip("\n"))
+    plot = PlotMark(int(found[1]), int(found[2]), found[3]) if found else None
+    return int(acted or 0), cell_id, plot
 
 
 def _remove_crashed(path: str | Path) -> None:
-    for file, line in _files(path):
-        if line is None:
+    for file, record in _files(path):
+        if record is None:
             file.unlink(missing_ok=True)
 
 
 def _files(path: str | Path) -> Iterator[tuple[Path, str | None]]:
-    """Yield each pane's file and its line, or None if that pane is gone."""
+    """Yield each pane's file and its record, or None if that pane is gone."""
     everything = store.runtime_path(path, "")
     for file in everything.parent.glob(f"{everything.name}.*{_SUFFIX}"):
         with suppress(FileNotFoundError), file.open(encoding="utf-8") as f:
@@ -112,6 +150,6 @@ def _files(path: str | Path) -> Iterator[tuple[Path, str | None]]:
                 # Shared, so that two processes that look at once do not take each other for a pane.
                 fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
             except BlockingIOError:
-                yield file, f.readline().rstrip("\n")
+                yield file, f.readline() + f.readline()
             else:
                 yield file, None

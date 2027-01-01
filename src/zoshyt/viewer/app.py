@@ -366,9 +366,13 @@ class View(Pane):
     def resize(self, columns: int, lines: int, cell: CellSize | None) -> None:
         edited = self._edited if self.selected == self._edited else None
         super().resize(columns, lines, cell)
-        # Herdr can resize the pane just after the editor. That must not push the cell out of view.
-        if edited and not self.opened and self.selected != edited:
-            self._select(self._ids.index(edited))
+        # Herdr can resize the pane just after the editor. That must not push the cell out of view,
+        # nor a part of it, unless it is too tall anyway.
+        if edited and not self.opened:
+            index = self._ids.index(edited)
+            start, end = self._extent(index)
+            if self.selected != edited or end - start <= self._pane_rows:
+                self._select(index)
         self._load_near()
 
     def press(self, key: str) -> None:

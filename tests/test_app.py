@@ -3838,6 +3838,36 @@ def test_a_resize_after_the_editor_keeps_the_cell_selected_and_in_view(
         assert any("mine" in line for line in _text(view))
 
 
+@pytest.mark.parametrize("key", ["b", "e"])
+def test_a_resize_after_the_editor_keeps_all_of_the_cell_in_view(
+    path: Path, drafts: Path, key: str
+) -> None:
+    _save(path, new_code_cell("\n".join(["y" * 50] * 4), id="tall"), _code("a", 1), _code("b", 12))
+    view = _open(path)
+    if key == "e":
+        _press(view, "j")
+    _press(view, key)
+    assert view.edit
+    view.edit.draft.file.write_text("mine_1\nmine_2\nmine_3\n")
+    view.finish_edit("")
+    view.resize(50, 11, CELL)  # 4 more rows above, so only the first line would be in view
+    text = "\n".join(_text(view))
+    assert all(f"mine_{i}" in text for i in (1, 2, 3))
+
+
+def test_a_resize_after_the_editor_keeps_the_place_in_a_cell_that_does_not_fit(
+    path: Path, drafts: Path
+) -> None:
+    _save(path, _code("a", 1), _code("b", 40))
+    view = _open(path)
+    _press(view, "j", *["row"] * 15)
+    top = _text(view)[0]
+    _press(view, "e")
+    view.finish_edit("")
+    view.resize(59, 11, CELL)
+    assert _text(view)[0].split() == top.split()
+
+
 # A program that does what it is told, a line at a time, and like vim has its own screen.
 _EDITOR = """
 import os, signal, sys, tty

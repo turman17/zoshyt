@@ -388,6 +388,155 @@ def test_an_opened_image_stays_until_its_new_version_is_drawn(
     assert [plot[0] for plot in view.plots()] == [pictures.there["a.png"].png]
 
 
+# Comparing with a pinned picture
+
+
+def _shown(view: FeedView) -> list[bytes]:
+    return [png for png, _, _ in view.plots()]
+
+
+def test_a_pinned_image_is_compared_with_the_one_that_replaces_it(
+    root: Path, pictures: Pictures, show: Callable[..., FeedView]
+) -> None:
+    pictures.add("a.png", 400, 200)
+    _add(root, "a.png", b"old")
+    view = show()
+    _press(view, "z")
+    assert not _text(view)[-1].startswith((" current", " pinned"))
+    view.changed = False
+    _press(view, "p")
+    assert view.opened and view.changed
+    assert _text(view)[-1].startswith(" current · plot pinned")
+    old = pictures.there["a.png"].png
+    pictures.add("a.png", 200, 400)
+    _add(root, "a.png", b"new")
+    _settle(view)
+    new = pictures.there["a.png"].png
+    assert _shown(view) == [new]
+    for png, side in ((old, " pinned"), (new, " current"), (old, " pinned")):
+        view.changed = False
+        _press(view, " ")
+        assert view.changed
+        assert _shown(view) == [png]
+        assert _text(view)[-1].startswith(side)
+        assert "plot pinned" not in _text(view)[-1]
+        assert {old, new} <= set(view.pngs())
+
+
+def test_both_sides_fit_the_pane_after_every_resize(
+    root: Path, pictures: Pictures, show: Callable[..., FeedView]
+) -> None:
+    pictures.add("wide.png", 400, 200)
+    pictures.add("tall.png", 200, 400)
+    _add(root, "wide.png", b"x")
+    view = show()
+    _press(view, "z", "p", "z")
+    _add(root, "tall.png", b"x")
+    _settle(view)
+    _press(view, "G", "z")
+    for columns, lines in ((60, 11), (30, 41), (100, 21)):
+        view.resize(columns, lines, CELL)
+        for name in ("tall.png", "wide.png"):
+            [(png, column, part)] = view.plots()
+            assert png == pictures.there[name].png
+            assert part.columns == columns or part.rows == lines - 1
+            assert (part.y, part.height) == (0, pictures.there[name].height)
+            assert column == (columns - part.columns) // 2
+            _press(view, " ")
+
+
+def test_the_pin_stays_when_its_card_is_removed(
+    root: Path, pictures: Pictures, show: Callable[..., FeedView], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name, width in (("a.png", 400), ("b.png", 300)):
+        pictures.add(name, width, 200)
+        _add(root, name, b"x")
+    view = show(lines=61)
+    _press(view, "g", "z", "p", " ")
+    pinned = pictures.there["a.png"].png
+    assert _shown(view) == [pinned]
+    view._feed = view._feed[1:]
+    view._update(is_new=True)
+    assert not view.opened  # the pin does not stand in for the missing picture
+    assert _shown(view) == [pictures.there["b.png"].png]
+    _press(view, "z")
+    assert _text(view)[-1].startswith(" current")
+    assert _shown(view) == [pictures.there["b.png"].png]
+    _press(view, " ")
+    assert _shown(view) == [pinned]
+
+
+def test_only_a_live_picture_replaces_the_pin(
+    root: Path, pictures: Pictures, show: Callable[..., FeedView]
+) -> None:
+    for name, width in (("a.png", 400), ("b.png", 300)):
+        pictures.add(name, width, 200)
+        _add(root, name, b"x")
+    first, second = (pictures.there[name].png for name in ("a.png", "b.png"))
+    view = show(lines=61)
+    _press(view, "g", "z", "p", "z", "G", "z", " ", "p")
+    assert _shown(view) == [first]
+    assert _text(view)[-1].startswith(" pinned")
+    _press(view, " ", "p", "z", "g", "z", " ")
+    assert _shown(view) == [second]
+
+
+@pytest.mark.parametrize("key", ["esc", "z", "q", "j", "click"])
+@pytest.mark.parametrize("side", [[], [" "]])
+def test_other_keys_and_clicks_close_either_side_and_keep_the_pin(
+    root: Path, pictures: Pictures, show: Callable[..., FeedView], key: str, side: list[str]
+) -> None:
+    pictures.add("a.png")
+    _add(root, "a.png", b"x")
+    view = show()
+    _press(view, "z", "p", *side)
+    if key == "click":
+        view.click(3, 3)
+    else:
+        _press(view, key)
+    assert not view.opened
+    assert not _text(view)[-1].startswith((" pinned", " current"))
+    _press(view, "z")
+    assert _text(view)[-1].startswith(" current")
+    assert "plot pinned" not in _text(view)[-1]
+
+
+def test_space_without_a_pin_closes_and_a_text_cannot_be_pinned(
+    root: Path, pictures: Pictures, show: Callable[..., FeedView]
+) -> None:
+    pictures.add("a.png")
+    _add(root, "a.png", b"x")
+    view = show()
+    _press(view, "z", " ")
+    assert not view.opened
+    _add(root, "plan.md", "\n".join(f"- line {i}" for i in range(50)))
+    _settle(view)
+    _press(view, "G", "z")
+    before = _text(view)
+    _press(view, "p", " ")
+    assert view.opened
+    assert _text(view) == before
+    _press(view, "z", "g", "z", " ")
+    assert not view.opened
+
+
+def test_the_side_stays_first_in_the_status_line(
+    root: Path, pictures: Pictures, show: Callable[..., FeedView]
+) -> None:
+    pictures.add("a.png")
+    _add(root, "a.png", b"x")
+    view = show(columns=46)
+    _press(view, "z", "p", " ")
+    view.paste_ignored()
+    assert _text(view)[-1].startswith(" pinned · Paste ignored")
+    _press(view, " ")
+    view._watcher.problem = "a problem that is too long for a pane beside an agent"
+    view.poll()
+    assert _text(view)[-1].startswith(" current · a problem")
+    view.paste_ignored()
+    assert _text(view)[-1].startswith(" current · a problem")
+
+
 # Diagrams
 
 

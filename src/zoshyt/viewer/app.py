@@ -33,7 +33,7 @@ from rich.style import Style
 
 from zoshyt import explain, store, updates
 from zoshyt.pictures import Pictures
-from zoshyt.selection import Publisher
+from zoshyt.selection import PlotMark, Publisher
 from zoshyt.text import plain
 from zoshyt.viewer import editor
 from zoshyt.viewer.editor import Draft, EditorError
@@ -94,13 +94,17 @@ class Report(NamedTuple):
 
 
 class Edit(NamedTuple):
-    """A cell that is open in the person's editor, and the text it had then."""
+    """A cell that is open in the person's editor, and the text it had then.
+
+    Or a new cell, which has none yet, to go below the one with this id.
+    """
 
     cell_id: str
     source: str
     only_in: NotebookNode | None  # the notebook then, if the id alone could mean another cell now
     argv: list[str]
     draft: Draft
+    is_new: bool = False
 
 
 class Job:
@@ -275,8 +279,9 @@ class View(Pane):
 
     _ITEM = "cell"
     _PASTE_HINT = "Paste ignored · e edit cell"
-    _HINTS = "z open  c code  ↑↓ cell  q quit  r run  e edit  ⏎ fold  i interrupt  g/G ends"
+    _HINTS = "z open  c code  ↑↓ cell  q quit  r run  e edit  b add  ⏎ fold  i interrupt  g/G ends"
     _NOTHING = "no plot or shortened output in view"
+    _NUMBERS_PLOTS = True
     needs_text_colour = True  # for formulas and diagrams, which can arrive later
 
     def __init__(self, path: Path, *, ai: bool = True) -> None:
@@ -289,8 +294,10 @@ class View(Pane):
         self._ended: Report | None = None  # the last run; the next key clears it
         self.edit: Edit | None = None  # for the loop, which starts the editor and waits for it
         self._kept = ""  # where a text is that was not saved; the next key clears it
+        self._edited: str | None = None  # the cell just edited or added; the next key clears it
         self._runner = Runner(path)
         self._publisher: Publisher | None = None
+        self._acted = 0  # when the user last selected, opened, closed, pinned or flipped
         self._step = 0  # of the mark beside the running cell
         self._runs: list[str] = []  # cells to run, by id; the first one is running
         self._consent: bool | None = None if ai else False
@@ -303,6 +310,7 @@ class View(Pane):
         self._stamp: tuple[int, int, int] | None = None
         self._nb: NotebookNode | None = None
         self._places: set[str] = set()  # ids that are not in the file
+        self._skipped: dict[str, str | None] = {}  # the warning above its outputs, by cell id
         self._pictures = Pictures()  # which starts no helper until one is drawn
         self._formulas = Formulas(self._pictures)
         self._near: set[str] = set()  # the cells whose pictures are drawn
@@ -322,12 +330,15 @@ class View(Pane):
         self._runner.close()
 
     def publish(self) -> None:
-        """Tell other processes which cell is selected, once the notebook was loaded."""
+        """Tell other processes which cell and plot are selected, once the notebook was loaded."""
         if self._nb is None:
             return
         if self._publisher is None:
             self._publisher = Publisher(self.path)
-        self._publisher.set(self.selected)
+        zoom, plot = self._zoom, None
+        if zoom and not zoom.old and not self._on_pin:
+            plot = PlotMark.of(zoom.png, zoom.number + 1, zoom.count)
+        self._publisher.set(self.selected, plot, acted=self._acted)
 
     # Events
 
@@ -353,7 +364,15 @@ class View(Pane):
             self.changed = True
 
     def resize(self, columns: int, lines: int, cell: CellSize | None) -> None:
+        edited = self._edited if self.selected == self._edited else None
         super().resize(columns, lines, cell)
+        # Herdr can resize the pane just after the editor. That must not push the cell out of view,
+        # nor a part of it, unless it is too tall anyway.
+        if edited and not self.opened:
+            index = self._ids.index(edited)
+            start, end = self._extent(index)
+            if self.selected != edited or end - start <= self._pane_rows:
+                self._select(index)
         self._load_near()
 
     def press(self, key: str) -> None:
@@ -363,10 +382,17 @@ class View(Pane):
             return
         if self._kept and not key.startswith("wheel"):  # which a trackpad also sends by accident
             self._kept, self.changed = "", True
+        before = self.selected, self.opened, self._pin, self._on_pin
+        pins = key == "p" and self._zoom is not None and not self._on_pin  # maybe the same again
         super().press(key)
+        if pins or (self.selected, self.opened, self._pin, self._on_pin) != before:
+            self._acted, self.changed = time.monotonic_ns(), True
         self._load_near()
 
     def click(self, row: int, column: int) -> None:
+        if self.opened or self._item_at(row) is not None:
+            # Also on the selected cell: another pane may have been used since.
+            self._acted, self.changed = time.monotonic_ns(), True
         super().click(row, column)
         self._load_near()
 
@@ -407,9 +433,10 @@ class View(Pane):
             for cell in nb.cells
             if cell.cell_type == "code" and cell.source.strip() and store.about(cell) is None
         }
+        self._skipped = {cell.id: store.skip_note(cell) for cell in nb.cells}
         follow = not first and not stay and self._at_bottom()
         if self._nb is not None and _content(nb) == _content(self._nb):
-            # Only explanations arrived.
+            # Only explanations or warnings about skipped results arrived.
             chosen = self._selected
             first_seen, last_seen = self._seen() if self._ids else (0, 0)
             self._take(nb, follow=self._stays_at_end())
@@ -433,6 +460,8 @@ class View(Pane):
             self._run()
         elif key == "e":
             self._edit()
+        elif key == "b":
+            self._insert()
         elif key == "i":
             self._message = "interrupting"
             self._runner.interrupt()
@@ -477,6 +506,7 @@ class View(Pane):
             text_colour=self.text_colour,
             background=self.background,
             near=self._near,
+            skipped=self._skipped,
         )
 
     def _refresh(self) -> None:
@@ -679,6 +709,20 @@ class View(Pane):
         only_in = self._nb if cell.id in self._places and len(twins) > 1 else None
         self.edit = Edit(cell.id, cell.source, only_in, argv, draft)
 
+    def _insert(self) -> None:
+        """Get everything ready for the loop to open a new cell in the editor."""
+        if self._nb is None:
+            return
+        try:
+            argv = editor.command()
+            draft = Draft("", "new-cell.py")
+        except EditorError as e:
+            self._message = str(e)
+            return
+        cell_id = self._ids[self._selected]
+        only_in = self._nb if cell_id in self._places else None
+        self.edit = Edit(cell_id, "", only_in, argv, draft, is_new=True)
+
     def finish_edit(self, problem: str) -> None:
         """Save what was written in the editor, or say where it is kept if that cannot be.
 
@@ -686,13 +730,19 @@ class View(Pane):
         """
         if self.edit is None:
             return
-        (cell_id, source, only_in, _, draft), self.edit = self.edit, None
+        (cell_id, source, only_in, _, draft, is_new), self.edit = self.edit, None
         self._take_reports()  # of runs that ended meanwhile, which would replace the message
         done = ""
         try:
             if not problem:
                 text = draft.text()
-                if text == source:
+                if is_new:
+                    if not text.strip():
+                        done = "nothing added"
+                    elif new_id := store.insert_below(self.path, cell_id, text, only_in=only_in):
+                        cell_id, done = new_id, "added"
+                        self._acted = time.monotonic_ns()  # it will be selected
+                elif text == source:
                     done = "not changed"
                 elif store.replace_source(
                     self.path, cell_id, text, expected=source, only_in=only_in
@@ -705,12 +755,15 @@ class View(Pane):
         self._reload(stay=True)
         if cell_id in self._ids and cell_id != self.selected:
             self._select(self._ids.index(cell_id))
+        self._edited = self.selected
         if done:
             draft.remove()
-            self._message = f"{self._name(cell_id)} {done}"
+            self._message = done if done == "nothing added" else f"{self._name(cell_id)} {done}"
         else:
             is_there = cell_id in self._ids
             what = f"{self._name(cell_id)} changed" if is_there else "the cell was deleted"
+            if is_new and only_in:
+                what = "the notebook changed"
             self._message = problem or f"{what} meanwhile"
             if kept := draft.close():
                 self._kept = f"your text: {kept}"
@@ -753,6 +806,9 @@ class View(Pane):
     def _source(self, item_id: str) -> str:
         return self._nb.cells[self._ids.index(item_id)].source
 
+    def _is_earlier(self, item_id: str) -> bool:
+        return self._skipped.get(item_id) is not None
+
     def _may_return(self, sheet: Sheet) -> bool:
         """A run first clears the outputs of its cell, so one that is missing stays as it was."""
         cell = self._nb.cells[self._ids.index(sheet.output.cell_id)]
@@ -763,7 +819,7 @@ class View(Pane):
 
     def _clear_news(self) -> None:
         super()._clear_news()
-        self._ended = None
+        self._ended = self._edited = None
 
     def _end_state(self) -> str:
         return self._name(self._ended.cell_id) + self._ended.text if self._ended else ""
@@ -776,7 +832,7 @@ class View(Pane):
         """In a narrow pane, a text to rescue and how the run ended matter more than the place."""
         if self._kept:
             where = self._kept
-            short = re.sub(r"/cell-\d+\.\w+$", "", where.removeprefix("your text: "))
+            short = re.sub(r"/(cell-\d+|new-cell)\.\w+$", "", where.removeprefix("your text: "))
             if len(where) + 2 > self._columns > len(short):  # with a space before, `…` after
                 where = short  # the folder is enough to find it
             return [where, self._message, self._end_state()]
@@ -786,7 +842,7 @@ class View(Pane):
 
 
 def _content(nb: NotebookNode) -> list[tuple[str, str, str, list[NotebookNode]]]:
-    """Everything that the pane shows of a notebook, except explanations."""
+    """Everything that the pane shows of a notebook, except what is in the metadata."""
     return [(c.id, c.cell_type, c.source, c.get("outputs", [])) for c in nb.cells]
 
 

@@ -220,3 +220,71 @@ def test_closing_twice_and_setting_after_that_are_harmless(path: Path) -> None:
     pane.close()
     pane.set("a")
     assert files(path) == []
+
+
+# The zoomed plot
+
+
+def test_the_zoomed_plot_is_read_with_its_cell_until_it_closes(path: Path) -> None:
+    pane = selection.Publisher(path)
+    plot = selection.PlotMark.of(b"png", 2, 3)
+    pane.set("a", plot)
+    assert selection.read_with_plot(path) == ("a", plot)
+    assert selection.read(path) == "a"
+    pane.set("a")
+    assert selection.read_with_plot(path) == ("a", None)
+    pane.close()
+
+
+@pytest.mark.parametrize(
+    "record", ["5 b\n", "5 b\nest-of-a-longer-id\n", "5 b\n2 3 short\n", "5 b"]
+)
+def test_a_record_without_a_whole_plot_has_only_the_cell(path: Path, record: str) -> None:
+    """Panes of older versions write one line, and leave the end of a longer one behind it."""
+    pane = selection.Publisher(path)
+    [file] = files(path)
+    file.write_text(record)
+    assert selection.read_with_plot(path) == ("b", None)
+    pane.close()
+
+
+def test_an_older_version_still_finds_the_cell_on_the_first_line(path: Path) -> None:
+    pane = selection.Publisher(path)
+    pane.set("a", selection.PlotMark.of(b"png", 1, 1))
+    [file] = files(path)
+    assert file.read_text().split("\n")[0] == "0 a"
+    pane.close()
+
+
+def test_a_plot_that_changes_by_itself_does_not_win_over_another_pane(path: Path) -> None:
+    first, second = selection.Publisher(path), selection.Publisher(path)
+    old, new = selection.PlotMark.of(b"old", 1, 1), selection.PlotMark.of(b"new", 1, 2)
+    first.set("a", old, acted=10)
+    second.set("b", acted=20)
+    first.set("a", new, acted=10)
+    assert selection.read_with_plot(path) == ("b", None)
+    first.set("c", acted=10)  # nor does a cell
+    assert selection.read(path) == "b"
+    first.set("c", acted=30)  # the user chose the same cell again
+    assert selection.read(path) == "c"
+    second.close()
+    first.close()
+
+
+def test_panes_without_an_action_can_be_compared(path: Path) -> None:
+    first, second = selection.Publisher(path), selection.Publisher(path)
+    first.set("a", selection.PlotMark.of(b"png", 1, 1), acted=0)
+    second.set("a", acted=0)
+    assert selection.read(path) == "a"
+    first.close()
+    second.close()
+
+
+def test_the_plot_of_a_crashed_pane_does_not_count(path: Path, crashed: None) -> None:
+    [file] = files(path)
+    plot = selection.PlotMark.of(b"png", 1, 1)
+    file.write_text(f"99999999999999999999 a\n1 1 {plot.digest}\n")
+    pane = selection.Publisher(path)
+    pane.set("a")
+    assert selection.read_with_plot(path) == ("a", None)
+    pane.close()

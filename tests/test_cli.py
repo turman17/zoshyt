@@ -90,6 +90,7 @@ def test_stdin_that_is_not_utf8_is_a_clear_error(path: Path) -> None:
         ["add", "--markdown", "--run"],
         ["show", "2", "--selected"],
         ["show", "--selected", "2"],
+        ["run", "--all", "--if-id", "x"],
     ],
 )
 def test_bad_arguments_exit_2(path: Path, args: list[str]) -> None:
@@ -153,21 +154,42 @@ def test_open_passes_on_whether_the_ai_may_be_asked(
 
 
 def test_show_selected_has_its_own_command(path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[Path] = []
-    fake_module(monkeypatch, "zoshyt.commands", show_selected=lambda p: calls.append(p) or 7)
+    calls: list[tuple[Path, bool]] = []
+
+    def record(file: Path, *, with_id: bool) -> int:
+        calls.append((file, with_id))
+        return 7
+
+    fake_module(monkeypatch, "zoshyt.commands", show_selected=record)
     assert cli.main(["show", str(path), "--selected"]) == 7
-    assert calls == [path]
+    assert cli.main(["show", str(path), "--selected", "--with-id"]) == 7
+    assert calls == [(path, False), (path, True)]
+
+
+def test_edit_with_another_id_is_an_error_and_changes_nothing(path: Path) -> None:
+    _, first = store.add_cell(path, "a")
+    store.add_cell(path, "# Title", markdown=True)
+    before = path.read_bytes()
+    for about in ([], ["--about", "Sets x."]):  # which also looks at the cell
+        result = zoshyt("edit", path, "2", f"--if-id={first}", *about, stdin=b"x = 1")
+        assert (result.returncode, result.stdout) == (1, b"")
+        problem = f"zoshyt: {path}: cell 2 does not have the id {first}; cell 1 does\n"
+        assert result.stderr.decode() == problem
+        assert path.read_bytes() == before
+    assert zoshyt("edit", path, "1", "--if-id", first, stdin=b"x = 1").returncode == 0
+    assert store.load(path).cells[0].source == "x = 1"
 
 
 def test_add_run_prints_number_then_runs_it(path: Path) -> None:
     code = (
         "import sys, types; m = types.ModuleType('zoshyt.commands');"
-        "m.run = lambda p, n: print('ran', n) or 5; sys.modules['zoshyt.commands'] = m;"
+        "m.run_added = lambda p, i: print('ran', i) or 5; sys.modules['zoshyt.commands'] = m;"
         "from zoshyt.cli import main; sys.exit(main())"
     )
     argv = [sys.executable, "-c", code, "add", str(path), "--run"]
     result = subprocess.run(argv, input=b"x", capture_output=True, env=ENV, timeout=60)
-    assert (result.returncode, result.stdout) == (5, b"1\nran 1\n")
+    assert result.returncode == 5
+    assert result.stdout.decode() == f"1\nran {store.load(path).cells[0].id}\n"
 
 
 @pytest.mark.parametrize("args", [["add"], ["add", "--run"], ["edit", "1"]])

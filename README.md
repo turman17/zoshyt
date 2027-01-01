@@ -148,13 +148,18 @@ I watch `notes.ipynb` in a zoshyt pane. Use these commands and do not edit the f
   ```
 - Add text: `zoshyt add notes.ipynb --markdown`, with the text on stdin. Where a picture explains
   better, such as a flow or a design, put a `mermaid` code block in it.
-- Fix cell 3: `zoshyt edit notes.ipynb 3` with the new source on stdin, then
-  `zoshyt run notes.ipynb 3`.
+- Fix cell 3: numbers shift when I add a cell, so get its id with
+  `zoshyt show notes.ipynb 3 --with-id` and check that it is the cell you mean. Then
+  `zoshyt edit notes.ipynb 3 --if-id=ID` with the new source on stdin, and
+  `zoshyt run notes.ipynb 3 --if-id=ID`. An error that the cell does not have the id means that
+  nothing was changed or run: it names the number to use now. Editing keeps the id. Leave
+  `--if-id` out only for a cell with `no saved id`.
 - Whenever you add or edit a code cell, pass `--about` with 1-3 plain sentences, without code, that
   say what it does.
 - See cell 3 with its plots: `zoshyt show notes.ipynb 3` prints the paths of PNG files; open them.
 - When I say "this cell", "this chart" or "this table", I mean the cell selected in my pane. Run
-  `zoshyt show notes.ipynb --selected` first: it prints that cell with its number and plots.
+  `zoshyt show notes.ipynb --selected` first: it prints that cell with its number and plots. If I
+  opened one plot over the pane, its line starts with `[selected plot:`, and I mean that one.
 - Variables persist between cells. `zoshyt run notes.ipynb --all` starts afresh.
 ````
 
@@ -200,6 +205,7 @@ A notebook is a standard `.ipynb` file, and all commands share one live Python k
 | `r` | run the selected cell; further cells wait their turn. A mark turns beside the running cell, `*` is beside those that wait, and `✓` or `✗` shows how the last one ended until the next key |
 | `i` | cancel your first `r` that has not begun; otherwise interrupt the running cell, also one that a command started |
 | `e` | [edit](#edit-a-cell) the selected cell in your own editor |
+| `b` | [add](#add-a-cell) a code cell below the selected cell, in your own editor |
 | `enter` | toggle the selected cell between code and its explanation. Requests require approval and happen while `c` hides the code |
 | `c` | show [explanations](#explanations) in place of all code; again to show the code. New cells follow, and `enter` still works on one cell |
 | `z` | open a plot, diagram, long table or long text over the whole pane: the first one in view of the selected cell, else of any cell |
@@ -216,9 +222,28 @@ to fit the pane:
 | `g` / `G` | top / bottom |
 | `z`, `esc` or `q` | close |
 
-A key closes a zoomed plot. While its cell runs again, the previous image stays open with the label
-`old plot` until a replacement appears. The zoom closes if the run finishes without a matching plot.
-An opened table or text shows `old output` while it waits for a replacement.
+Any key but `p` closes a zoomed plot. The status line says which one it is, such as `plot 2 of 3`, and
+`zoshyt show FILE --selected` marks the same one for the agent. While its cell runs again, the
+previous image stays open with the label `old plot` until a replacement appears. The zoom closes if
+the run finishes without a matching plot. An opened table or text shows `old output` while it waits
+for a replacement.
+
+If `zoshyt run FILE --all` stops at a cell that fails, the results of later cells stay, and a line above
+each one says so: `Earlier output · run stopped at cell 2`. `zoshyt show` prints the same line, and the
+status line says `Earlier output` while such a result is open. The line goes when the cell runs again
+or its code is edited.
+
+To compare a plot with a later one, pin it:
+
+| Key in a zoomed plot | Action |
+|---|---|
+| `p` | pin the plot, in place of the one pinned before |
+| `space` | with a pin, flip between the pinned plot and the current one |
+
+Then run the cell again, or close the plot and zoom another. The status line starts with `pinned` or
+`current`. The pinned plot keeps its pixels until you pin another or quit the pane. It is only for
+you: while it is shown, `zoshyt show FILE --selected` prints the current cell and marks no plot. This
+works in the watch pane too, also when an image file is replaced.
 
 ### Mouse
 
@@ -242,6 +267,20 @@ Your text is then kept in a file, and the status line says where until the next 
 
 An editor with a window of its own must wait until you close the file, such as
 `EDITOR="code --wait"`. Without `--wait` it returns at once, and nothing you write there is saved.
+
+### Add a cell
+
+`b` opens an empty Python file in the same editor. Write some code, save and close it: that puts a new
+code cell directly below the selected one, and selects it. Nothing runs until you press `r`. Close the
+file empty, or with only spaces and blank lines, and nothing is added.
+
+The agent can go on meanwhile: the new cell goes below the same cell, wherever that is by then. If that
+cell is gone, the editor ends with an error or the notebook cannot be saved, nothing is added. What you
+wrote is then kept in a file, as with `e`. In a notebook without cell ids, nothing is added either if any
+cell changed meanwhile.
+
+The cells below get new numbers. An agent that [checks the id](#commands) of a cell gets an error
+then, and does not change or run the wrong one.
 
 ### Explanations
 
@@ -345,22 +384,32 @@ Cells are numbered from 1. Cell source is read from stdin.
 |---|---|
 | `zoshyt add FILE [--run] [--about TEXT]` | append a code cell and print its number; `--run` also runs it, `--about` saves its explanation |
 | `zoshyt add FILE --markdown` | append a text cell |
-| `zoshyt edit FILE N [--about TEXT]` | replace a cell's source and clear its output; `--about` explains the new code |
-| `zoshyt run FILE N` | run a cell, save its output and print the text |
+| `zoshyt edit FILE N [--about TEXT] [--if-id=ID]` | replace a cell's source and clear its output; `--about` explains the new code |
+| `zoshyt run FILE N [--if-id=ID]` | run a cell, save its output and print the text |
 | `zoshyt run FILE --all` | run every cell on a fresh kernel, up to the first failure |
 | `zoshyt show FILE [N]` | print source and output; save plots as PNG files and print their paths |
-| `zoshyt show FILE --selected` | the same for the cell selected in the open pane, the one with the bar |
+| `zoshyt show FILE --selected` | the same for the cell selected in the open pane, the one with the bar; a plot that is zoomed there is printed as `[selected plot: PATH]` |
+| `zoshyt show FILE … --with-id` | also print the id of each cell, such as `[3] code · id 1f0c2a9b` |
 | `zoshyt stop FILE` | end the kernel |
 | `zoshyt watch [FOLDER]` | show new images, diagrams, documents, notes and test results of a project; without FOLDER, of the current one |
 | `zoshyt post [FILE…]` | show images, diagrams or Markdown files there; without FILE, a Markdown note from stdin |
 | `zoshyt test COMMAND…` | run a command, such as tests, with the same output and exit code, and show its result there |
 | `zoshyt show FOLDER --selected` | print the card selected in the watch pane: a note's text; the path of a file, as a JSON string if it has unprintable characters; or the result of a run, with its failures and the path of the whole output |
 
+Numbers change when cells are added or removed above, but ids stay. With `--if-id=ID`, `edit` and `run`
+do nothing and exit with status 1 if cell N does not have that id, and the error says which cell does.
+In notebooks without cell ids (before nbformat 4.5), `--with-id` prints `no saved id` until zoshyt first
+saves the file.
+
 A styled table is printed as text. If it has more than 60 rows, only the first and last 30 are.
 
 A cell that fails makes the command exit with status 1, an interrupted one with 130. `--selected`
-exits with 1 if the notebook or folder is not open in a pane. With several panes, the one where the
-selection moved last counts.
+exits with 1 if the notebook or folder is not open in a pane. With several panes of a notebook, the
+one where you last selected, opened or closed something counts; with several watch panes, the one
+where the selection moved last.
+
+No plot is marked while the pane shows an `old plot`, or while the plots in the file are not yet
+those in the pane. Nor is one in a terminal without images, where plots open in an image viewer.
 
 `zoshyt test` exits with the code of the command, or like a shell with 127 if it is not found and 126
 if it cannot be started, such as a script without a `#!` line; then there is no card. If the card
@@ -370,6 +419,12 @@ cannot be saved, it prints one warning and the code stays that of the command.
 
 - JupyterLab does not know zoshyt's file lock. With the same notebook open in both, either can
   overwrite the other's changes.
+- `Earlier output` only says that `run --all` did not get to the cell. It does not know whether the
+  result would be different, and single runs or an interrupted `run --all` add no such line. The number
+  is that of the failed cell at the time, also if cells move later. The warning is saved in the
+  `.ipynb`, in the cell's metadata, so it travels with a shared notebook. It is ignored once the
+  cell's id, code, execution count or output differs. If another program runs the cell with exactly
+  the same result and keeps the metadata, the warning stays.
 - The pane uses the mouse, so selecting text needs your terminal's bypass key. That is often
   `Shift`, but it depends on the terminal.
 - Quitting the pane while a cell started with `r` is running leaves the cell running in the kernel.
@@ -386,8 +441,8 @@ cannot be saved, it prints one warning and the code stays that of the command.
 - Editing a long cell above the part you are reading moves that part.
 - In notebooks without cell ids (before nbformat 4.5), the selection and folds stay with the position
   when another program moves cells.
-- `e` changes one cell in your editor. The pane cannot add, delete or move cells, and `zoshyt watch`
-  has no editing.
+- `e` changes one cell in your editor and `b` adds a code cell. The pane cannot add text cells, or
+  delete or move cells, and `zoshyt watch` has no editing.
 - An editor that is suspended, as with `Ctrl+Z` in vim, comes back at once.
 - No widgets, HTML or LaTeX output. Python kernels only.
 

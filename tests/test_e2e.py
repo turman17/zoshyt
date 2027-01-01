@@ -139,6 +139,66 @@ def test_the_agent_can_show_the_cell_selected_in_the_pane(
     assert "not open in a pane" in error
 
 
+def test_the_agent_can_tell_which_plot_is_zoomed(path: Path, start: Callable[..., Pane]) -> None:
+    def image(colour: str) -> bytes:
+        file = io.BytesIO()
+        Image.new("RGB", (100, 60), colour).save(file, "PNG")
+        return file.getvalue()
+
+    def save(*outputs: str | bytes) -> None:
+        shown = [
+            nbformat.v4.new_output("stream", text=output)
+            if isinstance(output, str)
+            else nbformat.v4.new_output(
+                "display_data", {"image/png": base64.b64encode(output).decode()}
+            )
+            for output in outputs
+        ]
+        store.set_outputs(path, cell_id, shown, 1, source="plots")
+
+    def wait_for_mark(png: bytes | None, position: int = 0) -> None:
+        """Wait until `show --selected` marks only this plot, and all else is as in `show`."""
+        mark = png and selection.PlotMark.of(png, position, 3)
+        wait_until(lambda: selection.read_with_plot(path) == (cell_id, mark), 1)
+        code, out, error = zoshyt("show", path, "--selected")
+        assert (code, error) == (0, "")
+        files = re.findall(r"^\[selected plot: (.*)\]$", out, re.MULTILINE)
+        assert [Path(file).read_bytes() for file in files] == ([png] if png else [])
+        assert out.replace("[selected plot: ", "[plot: ") == zoshyt("show", path, "1")[1]
+
+    def click_second(pane: Pane) -> None:
+        places = re.findall(rb"\x1b\[(\d+);(\d+)H\x1b_Ga=p", screen_with(pane, b"_Ga=p"))
+        row, column = places[1]
+        pane.send(b"\x1b[<0;%d;%dM" % (int(column), int(row)))
+        pane.wait_for(b"plot 2 of 3")
+
+    red, green, blue = map(image, ("red", "green", "blue"))
+    _, cell_id = store.add_cell(path, "plots")
+    save("a\n", red, "b\n", green, "c\n", blue)
+    first, second = start(path), start(path)
+    click_second(first)
+    wait_for_mark(green, 2)
+    click_second(second)
+    second.send(b"z")
+    second.wait_for(b"q quit")
+    wait_for_mark(None)  # the other pane still shows the plot, but this one was used last
+    first.send(b"z")
+    first.wait_for(b"q quit")
+    click_second(first)
+    wait_for_mark(green, 2)
+    first.output = b""
+    save(green, blue, red)
+    first.wait_for(b"plot 1 of 3")
+    wait_for_mark(green, 1)
+    first.send(b"z")
+    first.wait_for(b"q quit")
+    wait_for_mark(None)
+    first.output = b""
+    save(red, red, red)
+    click_second(first)
+    wait_for_mark(red, 2)
+
+
 def test_the_view_does_not_freeze_during_a_run(path: Path, start: Callable[..., Pane]) -> None:
     store.add_cell(path, SLEEP)
     store.add_cell(path, "2")
@@ -300,6 +360,68 @@ def test_a_cell_is_edited_by_hand_while_the_agent_works(
     finally:
         shutil.rmtree(kept.parent)
     assert store.load(path).cells[1].source == "y = 2"
+    pane.log = pane.log[pane.log.rindex(b"\x1b[?1049h") :]  # each editor left and came back
+    pane.send(b"q")
+    assert_clean_exit(pane, 0)
+
+
+def test_a_cell_is_added_by_hand_while_the_agent_works(
+    path: Path, start: Callable[..., Pane]
+) -> None:
+    store.add_cell(path, "x = 1")
+    _, target = store.add_cell(path, "print('old')")
+    pane = start(path)
+    pane.wait_for(b"cell 1/2")
+    pane.send(b"b")
+    pane.wait_for(b"EDITING")
+    assert zoshyt("add", path, "--run", stdin="print('from the agent')")[:2] == (
+        0,
+        "3\nfrom the agent\n",
+    )
+    pane.send(b"write print(x * 42)\n")
+    pane.wait_for(b"DID write")
+    pane.send(b"exit 0\n")
+    pane.wait_for(b"cell 2 added")
+    pane.wait_for(b"cell 2/4")
+    cells = store.load(path).cells
+    assert [c.source for c in cells] == [
+        "x = 1",
+        "print(x * 42)",
+        "print('old')",
+        "print('from the agent')",
+    ]
+    assert cells[1].outputs == []
+    assert zoshyt("show", path, "--selected")[1] == "[2] code\nprint(x * 42)\n"
+
+    # The agent still takes its cell for number 2.
+    before = path.read_bytes()
+    for command in ("edit", "run"):
+        code, out, err = zoshyt(command, path, "2", f"--if-id={target}", stdin="wrong")
+        assert (code, out) == (1, "") and "; cell 3 does" in err
+    assert path.read_bytes() == before
+    assert zoshyt("edit", path, "3", f"--if-id={target}", stdin="print('fixed')")[0] == 0
+    assert zoshyt("run", path, "3", f"--if-id={target}") == (0, "fixed\n", "")
+
+    assert zoshyt("run", path, "1")[0] == 0
+    pane.send(b"r")
+    pane.wait_for(b"cell 2 done")
+    assert store.load(path).cells[1].outputs[0].text == "42\n"
+
+    pane.send(b"b")
+    pane.wait_for(b"EDITING")
+    nb = store.load(path)
+    del nb.cells[1]
+    nbformat.write(nb, path)
+    pane.send(b"write mine\n")
+    pane.wait_for(b"DID write")
+    pane.send(b"exit 0\n")
+    status = screen_with(pane, b"your text: ")
+    kept = Path(re.search(rb"your text: (/tmp/zoshyt-\S+/new-cell\.py)", status)[1].decode())
+    try:
+        assert kept.read_text() == "mine\n"
+    finally:
+        shutil.rmtree(kept.parent)
+    assert store.load(path).cells == nb.cells
     pane.log = pane.log[pane.log.rindex(b"\x1b[?1049h") :]  # each editor left and came back
     pane.send(b"q")
     assert_clean_exit(pane, 0)

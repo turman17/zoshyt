@@ -913,3 +913,39 @@ def test_emoji_made_with_joiners_stay_whole() -> None:
     text = f"{family} {coder} {heart}"
     assert body(page(code("x", stream(f"\x1b[31m{text}\x1b[0m\n"))))[-1] == text
     assert body(page(new_markdown_cell(text))) == [text]
+
+
+# Results that a stopped batch skipped
+
+
+def skipped(tmp_path: Path, *outputs: NotebookNode) -> tuple[NotebookNode, NotebookNode]:
+    """A notebook whose second cell was skipped, before and after it was marked."""
+    path = tmp_path / "nb.ipynb"
+    store.add_cell(path, "a")
+    _, cell_id = store.add_cell(path, "x\ny", about="Shows x.")
+    store.set_outputs(path, cell_id, outputs, 1, source="x\ny")
+    before = store.load(path)
+    store.mark_skipped(path, before, 1)
+    return before, store.load(path)
+
+
+def test_skipped_result_has_a_warning_above_it(tmp_path: Path) -> None:
+    before, after = skipped(tmp_path, stream("1\n"), plot(PNG))
+    renderer = Renderer()
+    renderer.render(before, WIDTH, 50, CELL)
+    shown = renderer.render(after, WIDTH, 50, CELL)  # not the cell from before
+    warning = "Earlier output · run stopped at cell 1"
+    assert body(shown)[2:7] == ["x", "y", "", warning, "1"]
+    assert (shown.plots[0].row, shown.outputs[1].rows.start) == (7, 7)
+    assert warning not in body(renderer.render(before, WIDTH, 50, CELL))
+
+
+def test_warning_stays_on_folded_code_and_wraps_in_a_narrow_pane(tmp_path: Path) -> None:
+    _, nb = skipped(tmp_path, stream("1\n"))
+    shown = Renderer().render(nb, 24, 50, CELL, folded={nb.cells[1].id})
+    assert body(shown)[2:] == ["Shows x.", "", "Earlier output · run", "stopped at cell 1", "1"]
+
+
+def test_nothing_shown_has_no_warning(tmp_path: Path) -> None:
+    _, nb = skipped(tmp_path, display())
+    assert body(Renderer().render(nb, WIDTH, 50, CELL))[2:] == ["x", "y"]

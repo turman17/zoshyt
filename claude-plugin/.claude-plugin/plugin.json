@@ -1,7 +1,7 @@
 {
   "name": "zoshyt",
   "displayName": "Zoshyt",
-  "version": "0.1.5",
+  "version": "0.2.0",
   "description": "Claude shows its plots, diagrams, notes, test results and notebooks in a Zoshyt pane beside it",
   "author": { "name": "Turman", "url": "https://github.com/turman17" },
   "homepage": "https://zoshyt.dev",

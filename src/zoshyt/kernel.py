@@ -101,13 +101,14 @@ def execute_all(path: str | Path) -> Iterator[tuple[int, Result]]:
     """Run all code cells like `execute`, on a fresh kernel, up to the first that fails.
 
     Yields each cell's number and result. Other runs wait until the whole batch is done.
+    After a failure, the results of later cells are marked as earlier ones in the notebook.
     """
     number, run = 1, None
     try:
         with _locked(path, store.RUN_LOCK) as lock:
-            cells = store.load(path).cells
+            nb = store.load(path)
             stop(path)
-            for number, cell in enumerate(cells, 1):
+            for number, cell in enumerate(nb.cells, 1):
                 if cell.cell_type != "code":
                     continue
                 run = _Run(path, cell.id)
@@ -115,6 +116,11 @@ def execute_all(path: str | Path) -> Iterator[tuple[int, Result]]:
                     result = run.run(lock)
                 except NotebookError as e:
                     raise NotebookError(f"cell {number}: {e}") from e
+                if result.outcome is Outcome.FAILED:
+                    # Before the result is given: the caller may stop reading there. If the marks
+                    # cannot be saved, the error of the cell still matters more.
+                    with suppress(NotebookError, OSError):
+                        store.mark_skipped(path, nb, number)
                 yield number, result
                 if result.outcome is not Outcome.OK:
                     return

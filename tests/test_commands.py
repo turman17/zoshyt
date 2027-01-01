@@ -1,5 +1,7 @@
 """Tests of `run`, `show` and `stop` through the installed `zoshyt` program, on real kernels."""
 
+import base64
+import io
 import json
 import os
 import re
@@ -16,10 +18,10 @@ from pathlib import Path
 import nbformat
 import pytest
 from jupyter_client.channels import ZMQSocketChannel
-from nbformat.v4 import new_output
+from nbformat.v4 import new_code_cell, new_output
 
 from zoshyt import cli, commands, feed, files, kernel, store
-from zoshyt.selection import Publisher
+from zoshyt.selection import PlotMark, Publisher
 
 ZOSHYT = str(Path(sys.executable).with_name("zoshyt"))
 PLOT = "import matplotlib.pyplot as plt\nplt.plot([1, 2]);"
@@ -89,6 +91,82 @@ def test_run_error_exits_nonzero_with_plain_traceback(path: Path) -> None:
 
 def test_add_run_prints_number_then_output(path: Path) -> None:
     assert zoshyt("add", path, "--run", stdin="print('hi')") == (0, "1\nhi\n", "")
+
+
+def insert_above(path: Path, source: str) -> None:
+    nb = store.load(path)
+    nb.cells.insert(0, new_code_cell(source))
+    nbformat.write(nb, path)
+
+
+def test_add_run_runs_only_the_new_cell_if_another_gets_its_number(
+    path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    store.add_cell(path, "print('old')")
+    add = store.add_cell
+
+    def add_then_shift(*args: object, **kwargs: object) -> tuple[int, str]:
+        added = add(*args, **kwargs)
+        insert_above(path, "print('by the person')")
+        return added
+
+    monkeypatch.setattr(store, "add_cell", add_then_shift)
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"print('new')\n1 / 0")))
+    assert cli.main(["add", str(path), "--run"]) == 1
+    printed = capsys.readouterr()
+    assert printed.out.startswith("2\nnew\n")
+    assert printed.err == "zoshyt: cell 3 failed\n"  # where it is now
+    assert [len(c.outputs) for c in store.load(path).cells] == [0, 0, 2]
+
+
+@pytest.mark.parametrize("added", [False, True])
+@pytest.mark.parametrize("gone", [False, True])
+def test_messages_after_a_run_have_the_number_of_then(
+    path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    added: bool,
+    gone: bool,
+) -> None:
+    show = f"display({{'image/png': {plot_data()!r}}}, raw=True)"
+    _, cell_id = store.add_cell(path, f"{show}\n1 / 0")
+    execute = kernel.execute
+
+    def execute_then_shift(*args: object) -> kernel.Result:
+        result = execute(*args)
+        insert_above(path, "by the person")
+        if gone:
+            nb = store.load(path)
+            del nb.cells[1]
+            nbformat.write(nb, path)
+        return result
+
+    monkeypatch.setattr(kernel, "execute", execute_then_shift)
+    if added:
+        assert commands.run_added(path, cell_id) == 1
+    else:
+        assert commands.run(path, 1, if_id=cell_id) == 1
+    number = 1 if gone else 2  # the last one that it had
+    printed = capsys.readouterr()
+    assert f"zoshyt show {path} {number}]" in printed.out
+    assert printed.err == f"zoshyt: cell {number} failed\n"
+
+
+def test_added_cell_that_was_deleted_is_not_run(path: Path) -> None:
+    store.add_cell(path, "print('other')")
+    with pytest.raises(store.NotebookError, match="the new cell is no longer in the notebook"):
+        commands.run_added(path, "gone")
+    assert not store.load(path).cells[0].outputs
+
+
+def test_run_checks_the_id_first(path: Path) -> None:
+    _, cell_id = store.add_cell(path, "print('mine')")
+    insert_above(path, "print('by the person')")
+    before = path.read_bytes()
+    problem = f"zoshyt: {path}: cell 1 does not have the id {cell_id}; cell 2 does\n"
+    assert zoshyt("run", path, "1", f"--if-id={cell_id}") == (1, "", problem)
+    assert path.read_bytes() == before
+    assert zoshyt("run", path, "2", f"--if-id={cell_id}") == (0, "mine\n", "")
 
 
 def test_run_mentions_a_plot_and_show_exports_it(path: Path) -> None:
@@ -250,6 +328,23 @@ def test_show_prints_cells_with_numbers_source_and_output(path: Path) -> None:
     )
     assert zoshyt("show", path) == (0, everything, "")
     assert zoshyt("show", path, "3") == (0, "[3] code\nx = 1\n", "")
+
+
+def test_show_prints_saved_ids_on_request(path: Path, pane: Publisher) -> None:
+    first, second = (store.add_cell(path, source)[1] for source in ("a", "b"))
+    every = f"[1] code · id {first}\na\n\n[2] code · id {second}\nb\n"
+    assert zoshyt("show", path, "--with-id") == (0, every, "")
+    one = (0, f"[2] code · id {second}\nb\n", "")
+    assert zoshyt("show", path, "2", "--with-id") == one
+    pane.set(second)
+    assert zoshyt("show", path, "--selected", "--with-id") == one
+
+    nb = store.load(path)
+    nb.nbformat_minor = 4
+    for cell in nb.cells:
+        del cell["id"]
+    nbformat.write(nb, path)
+    assert zoshyt("show", path, "1", "--with-id") == (0, "[1] code · no saved id\na\n", "")
 
 
 @pytest.fixture
@@ -761,3 +856,102 @@ def test_show_leaves_out_an_explanation_of_older_code_or_of_text(path: Path) -> 
     store.edit_cell(path, 1, "x = 2")
     store.add_cell(path, "# Title", markdown=True, about="A title.")
     assert zoshyt("show", path) == (0, "[1] code\nx = 2\n\n[2] markdown\n# Title\n", "")
+
+
+# The zoomed plot in `show --selected`
+
+ONE = base64.b64decode(plot_data())
+RED, GREEN, BLUE = ONE + b"red", ONE + b"green", ONE + b"blue"  # readers stop at the PNG's end
+CUT = ONE[:30]  # the pane shows it, as it has a size, and `show` does not save it
+NO_SIZE = ONE[:16] + bytes(8) + ONE[24:]  # the other way round
+
+
+def zoomed(path: Path, pane: Publisher, *outputs: bytes | dict, zoom: PlotMark) -> str:
+    """Return what `show --selected` prints for a cell with these PNGs and other outputs."""
+    shown = [png(base64.b64encode(o).decode()) if isinstance(o, bytes) else o for o in outputs]
+    number = with_output(path, "plots", *shown)
+    pane.set(store.load(path).cells[number - 1].id, zoom)
+    code, out, err = zoshyt("show", path, "--selected")
+    assert (code, err) == (0, "")
+    # Apart from the mark, it is what `show` prints.
+    assert out.replace("[selected plot: ", "[plot: ") == zoshyt("show", path, str(number))[1]
+    return out
+
+
+def marked(output: str) -> list[Path]:
+    return [Path(p) for p in re.findall(r"^\[selected plot: (/.*\.png)\]$", output, re.MULTILINE)]
+
+
+def test_show_selected_marks_the_zoomed_plot(path: Path, pane: Publisher) -> None:
+    outputs = [stream("a\n"), RED, stream("b\n"), stream("c\n"), GREEN, BLUE]
+    out = zoomed(path, pane, *outputs, zoom=PlotMark.of(GREEN, 2, 3))
+    [file] = marked(out)
+    assert file.name == "1-2.png"
+    assert file.read_bytes() == GREEN
+    assert len(plot_paths(out)) == 2
+
+
+def test_show_selected_marks_one_of_equal_plots(path: Path, pane: Publisher) -> None:
+    out = zoomed(path, pane, RED, RED, RED, zoom=PlotMark.of(RED, 2, 3))
+    assert [file.name for file in marked(out)] == ["1-2.png"]
+
+
+@pytest.mark.parametrize(
+    "outputs",
+    [
+        [GREEN, RED, BLUE],  # moved
+        [RED, BLUE, BLUE],  # changed
+        [RED, GREEN],  # others came or went
+        [RED, GREEN, BLUE, BLUE],
+        [RED],
+        [],
+    ],
+)
+def test_show_selected_marks_nothing_if_the_plots_changed(
+    path: Path, pane: Publisher, outputs: list[bytes]
+) -> None:
+    assert marked(zoomed(path, pane, *outputs, zoom=PlotMark.of(GREEN, 2, 3))) == []
+
+
+def test_show_selected_does_not_count_what_is_no_plot_anywhere(path: Path, pane: Publisher) -> None:
+    out = zoomed(path, pane, b"hello", RED, GREEN, zoom=PlotMark.of(GREEN, 2, 2))
+    assert [file.read_bytes() for file in marked(out)] == [GREEN]
+
+
+@pytest.mark.parametrize(
+    "outputs",
+    [[CUT, RED, RED, NO_SIZE], [CUT, RED, RED], [RED, RED, NO_SIZE]],
+)
+def test_show_selected_marks_nothing_if_the_pane_counts_other_plots(
+    path: Path, pane: Publisher, outputs: list[bytes]
+) -> None:
+    """With the first, both count three, but the second of them is not the same one."""
+    count = sum(png != NO_SIZE for png in outputs)
+    assert marked(zoomed(path, pane, *outputs, zoom=PlotMark.of(RED, 2, count))) == []
+
+
+def test_show_warns_above_results_that_a_failed_batch_skipped(path: Path, pane: Publisher) -> None:
+    for source in ("print(1)", "print(2)", "print(3)"):
+        store.add_cell(path, source)
+    assert zoshyt("run", path, "--all")[0] == 0
+    store.edit_cell(path, 2, "1 / 0")
+    assert zoshyt("run", path, "--all")[0] == 1
+    pane.set(store.load(path).cells[2].id)
+    skipped = "[3] code\nprint(3)\n--- output\nEarlier output · run stopped at cell 2\n3\n"
+    everything = zoshyt("show", path)[1]
+    assert everything.endswith(f"\n\n{skipped}")
+    assert everything.count("Earlier output") == 1
+    assert zoshyt("show", path, "3")[1] == skipped
+    assert zoshyt("show", path, "--selected")[1] == skipped
+
+    zoshyt("run", path, "3")
+    assert "Earlier output" not in zoshyt("show", path)[1]
+
+
+@pytest.mark.parametrize("output", [{"output_type": "display_data", "data": {}}, stream("")])
+def test_show_does_not_warn_if_the_skipped_output_is_empty(path: Path, output: dict) -> None:
+    store.add_cell(path, "1 / 0")
+    with_output(path, "x", output)
+    store.mark_skipped(path, store.load(path), 1)
+    assert store.skip_note(store.load(path).cells[1])
+    assert "Earlier output" not in zoshyt("show", path)[1]

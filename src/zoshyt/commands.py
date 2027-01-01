@@ -13,6 +13,7 @@ import sys
 import tempfile
 import unicodedata
 from collections.abc import Iterator
+from contextlib import suppress
 from pathlib import Path
 
 from nbformat import NotebookNode
@@ -22,6 +23,7 @@ from zoshyt.store import NotebookError
 from zoshyt.text import plain
 
 INTERRUPTED = 130  # what shells report for a program ended by Ctrl+C
+_MAY_RUN = "interrupted; the cell may still be running"
 
 # What Python prints for an object without a text form of its own, such as a styled table.
 _REPR = re.compile(r"<.*>")
@@ -34,36 +36,58 @@ _PNG_START = b"\x89PNG\r\n\x1a\n"
 _PNG_END = b"IEND\xaeB`\x82"
 
 
-def run(path: Path, number: int | None) -> int:
-    """Run one cell, or with None every cell on a fresh kernel up to the first failure."""
+def run(path: Path, number: int | None, *, if_id: str | None = None) -> int:
+    """Run one cell, or with None every cell on a fresh kernel up to the first failure.
+
+    With `if_id`, runs nothing if the cell with this number does not have that id.
+    """
     try:
-        return _run_all(path) if number is None else _run_one(path, number)
+        if number is None:
+            return _run_all(path)
+        return _run_one(path, number, store.find_cell(path, number, if_id))
     except KeyboardInterrupt:
-        return _fail("interrupted; the cell may still be running", INTERRUPTED)
+        return _fail(_MAY_RUN, INTERRUPTED)
 
 
-def show(path: Path, number: int | None) -> int:
+def run_added(path: Path, cell_id: str) -> int:
+    """Run the cell that was just added, whatever its number is by now."""
+    try:
+        for number, cell in enumerate(store.load(path).cells, 1):
+            if cell.id == cell_id:
+                return _run_one(path, number, cell)
+    except KeyboardInterrupt:
+        return _fail(_MAY_RUN, INTERRUPTED)
+    raise NotebookError(f"{path}: the new cell is no longer in the notebook")
+
+
+def show(path: Path, number: int | None, *, with_id: bool = False) -> int:
     """Print source and output of one cell, or with None of all; save plots as PNG files."""
     if path.is_dir():
         raise NotebookError(f"{path}: a folder; only `show FOLDER --selected` works")
-    nb = store.load(path)
+    nb, places = store.load_with_places(path)
+    unsaved = places if with_id else None
     if number is None:
-        return _show(path, list(enumerate(nb.cells, 1)), everything=True)
-    return _show(path, [(number, store.cell_at(path, nb, number))])
+        return _show(path, list(enumerate(nb.cells, 1)), everything=True, unsaved=unsaved)
+    return _show(path, [(number, store.cell_at(path, nb, number))], unsaved=unsaved)
 
 
-def show_selected(path: Path) -> int:
-    """Do the same as `show` for the cell, or a folder's card, that is selected in the pane."""
+def show_selected(path: Path, *, with_id: bool = False) -> int:
+    """Do the same as `show` for the cell, or a folder's card, that is selected in the pane.
+
+    The plot that is zoomed there is marked.
+    """
     if path.is_dir():
         return _show_card(path)
     try:
-        cell_id = selection.read(path)
+        cell_id, plot = selection.read_with_plot(path)
     except NotebookError:
         store.load(path)  # a missing or broken notebook is the better thing to report
         raise
-    for number, cell in enumerate(store.load(path).cells, 1):
+    nb, places = store.load_with_places(path)
+    for number, cell in enumerate(nb.cells, 1):
         if cell.id == cell_id:
-            return _show(path, [(number, cell)])
+            zoomed = plot and _find_plot(cell, plot)
+            return _show(path, [(number, cell)], zoomed=zoomed, unsaved=places if with_id else None)
     raise NotebookError(f"{path}: the selected cell is no longer in the notebook")
 
 
@@ -126,16 +150,63 @@ def stop(path: Path) -> int:
     return 0
 
 
-def _show(path: Path, cells: list[tuple[int, NotebookNode]], *, everything: bool = False) -> int:
+def _find_plot(cell: NotebookNode, plot: selection.PlotMark) -> int | None:
+    """Return the index of the output with this plot, or None if it is not there any more.
+
+    The pane and `show` each skip some broken PNGs. If not the same ones, their numbers differ.
+    """
+    from zoshyt.viewer.kitty import png_size
+
+    found = []
+    for index, output in enumerate(cell.get("outputs", [])):
+        if not _is_plot(output):
+            continue
+        try:
+            png = base64.b64decode(output.data["image/png"])
+        except ValueError:
+            continue
+        try:
+            png_size(png)
+            in_pane = True
+        except ValueError:
+            in_pane = False
+        if in_pane != _is_png(png):
+            return None
+        if in_pane:
+            found.append((index, png))
+    if len(found) != plot.count or not 1 <= plot.position <= plot.count:
+        return None
+    index, png = found[plot.position - 1]
+    return index if selection.PlotMark.of(png, plot.position, plot.count) == plot else None
+
+
+def _show(
+    path: Path,
+    cells: list[tuple[int, NotebookNode]],
+    *,
+    everything: bool = False,
+    zoomed: int | None = None,
+    unsaved: set[str] | None = None,
+) -> int:
+    """Print the cells; `zoomed` is the index of the output to mark, if there is just one cell.
+
+    Their ids are printed too if `unsaved` says which of them are not in the file.
+    """
     plots = _PlotFolder(path)
     blocks = []
     for n, cell in cells:
         lines = [f"[{n}] {cell.cell_type}"]
+        if unsaved is not None:
+            lines[0] += " · no saved id" if cell.id in unsaved else f" · id {cell.id}"
         if cell.cell_type == "code" and (about := store.about(cell)):
             lines.append(f"about: {_one_line(about)}")
         lines.append(plain(cell.source).rstrip("\n"))
         if cell.get("outputs"):
-            lines += ["--- output", *_output_lines(cell, n, plots)]
+            lines.append("--- output")
+            shown = list(_output_lines(cell, n, plots, zoomed))
+            if shown and (note := store.skip_note(cell)):
+                lines.append(note)
+            lines += shown
         plots.remove_old(n)
         blocks.append("\n".join(lines))
     if everything:
@@ -144,18 +215,26 @@ def _show(path: Path, cells: list[tuple[int, NotebookNode]], *, everything: bool
     return 0
 
 
-def _run_one(path: Path, number: int) -> int:
+def _run_one(path: Path, number: int, cell: NotebookNode) -> int:
     from zoshyt import kernel
 
-    cell = store.cell_at(path, store.load(path), number)
     if cell.cell_type != "code":
         print(f"cell {number} is {cell.cell_type}; nothing to run")
         return 0
     result = kernel.execute(path, cell.id)
+    number = _number_now(path, cell.id) or number
     if result.outcome is kernel.Outcome.CANCELLED:
         return _fail(f"interrupted; cell {number} was not run", INTERRUPTED)
     print("\n".join(_run_lines(path, number, result.outputs)) or "(no output)", flush=True)
     return _exit_code(result.outcome.value, number)
+
+
+def _number_now(path: Path, cell_id: str) -> int | None:
+    """Return the number of a cell, which others can change during a run, or None if it is gone."""
+    with suppress(NotebookError):  # the result of the run matters more than a broken file
+        cells = store.load(path).cells
+        return next((n for n, cell in enumerate(cells, 1) if cell.id == cell_id), None)
+    return None
 
 
 def _run_all(path: Path) -> int:
@@ -196,13 +275,20 @@ def _run_lines(path: Path, number: int, outputs: list[NotebookNode]) -> list[str
     return lines
 
 
-def _output_lines(cell: NotebookNode, number: int, plots: "_PlotFolder") -> Iterator[str]:
-    for output in cell.outputs:
+def _output_lines(
+    cell: NotebookNode, number: int, plots: "_PlotFolder", zoomed: int | None
+) -> Iterator[str]:
+    for index, output in enumerate(cell.outputs):
         if _is_plot(output):
             saved = plots.save(number, output.data["image/png"])
-            yield f"[plot: {saved or 'invalid PNG data, not saved'}]"
+            name = "selected plot" if index == zoomed else "plot"
+            yield f"[{name}: {saved or 'invalid PNG data, not saved'}]"
         elif text := _text(output):
             yield text
+
+
+def _is_png(data: bytes) -> bool:
+    return data.startswith(_PNG_START) and _PNG_END in data
 
 
 def _is_plot(output: NotebookNode) -> bool:
@@ -281,7 +367,7 @@ class _PlotFolder:
             png = base64.b64decode(data)
         except ValueError:
             return None
-        if not png.startswith(_PNG_START) or _PNG_END not in png:
+        if not _is_png(png):
             return None
         self._create()
         position = list(self.saved.values()).count(number) + 1

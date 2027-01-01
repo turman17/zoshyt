@@ -7,6 +7,7 @@ Cell numbers start at 1. Cell ids stay the same when cells move.
 
 import fcntl
 import hashlib
+import json
 import os
 import re
 import unicodedata
@@ -74,6 +75,32 @@ def cell_at(path: str | Path, nb: NotebookNode, number: int) -> NotebookNode:
     return nb.cells[number - 1]
 
 
+def find_cell(path: str | Path, number: int, if_id: str | None = None) -> NotebookNode:
+    """Return cell `number` (from 1) as it is in the file now.
+
+    With `if_id`, raises NotebookError unless it is the cell with this id, which must be in the
+    file: one that only says where a cell is would fit any cell there.
+    """
+    nb, places = load_with_places(path)
+    return _checked_cell(path, nb, places, number, if_id)
+
+
+def _checked_cell(
+    path: str | Path, nb: NotebookNode, places: set[str], number: int, if_id: str | None
+) -> NotebookNode:
+    if if_id is None:
+        return cell_at(path, nb, number)
+    found = None if if_id in places else _number_of(nb, if_id)
+    if found != number:
+        where = f"cell {found} does" if found else "no cell does"
+        raise NotebookError(f"{path}: cell {number} does not have the id {if_id}; {where}")
+    return nb.cells[number - 1]
+
+
+def _number_of(nb: NotebookNode, cell_id: str) -> int | None:
+    return next((n for n, cell in enumerate(nb.cells, 1) if cell.id == cell_id), None)
+
+
 def about(cell: NotebookNode) -> str | None:
     """Return the explanation saved with a cell, cleaned, unless it describes older code."""
     ours = cell.metadata.get("zoshyt")
@@ -93,6 +120,21 @@ def clean_about(text: str) -> str:
     return text.encode(errors="ignore").decode().strip()
 
 
+def skip_note(cell: NotebookNode) -> str | None:
+    """Return a warning if a batch stopped before it ran this cell again, which has older output.
+
+    None if anything about the result is different by now, also in a copy of the cell.
+    """
+    ours = cell.metadata.get("zoshyt")
+    mark = ours.get("skipped") if isinstance(ours, dict) else None
+    if not isinstance(mark, dict) or not cell.get("outputs"):
+        return None
+    number = mark.get("stopped_at")
+    if type(number) is not int or number < 1 or mark != _skip_mark(cell, number):
+        return None
+    return f"Earlier output · run stopped at cell {number}"
+
+
 def add_cell(
     path: str | Path, source: str, *, markdown: bool = False, about: str | None = None
 ) -> tuple[int, str]:
@@ -107,11 +149,21 @@ def add_cell(
         return len(nb.cells), cell.id
 
 
-def edit_cell(path: str | Path, number: int, source: str, *, about: str | None = None) -> str:
-    """Replace a cell's source, clear its old output and return its id."""
+def edit_cell(
+    path: str | Path,
+    number: int,
+    source: str,
+    *,
+    about: str | None = None,
+    if_id: str | None = None,
+) -> str:
+    """Replace a cell's source, clear its old output and return its id.
+
+    With `if_id`, checks the cell like `find_cell` and writes nothing if it is another one.
+    """
     with _locked(path):
-        nb = load(path)
-        cell = cell_at(path, nb, number)
+        nb, places = load_with_places(path)
+        cell = _checked_cell(path, nb, places, number, if_id)
         _set_source(cell, source)
         if about is not None:
             _set_about(cell, about)
@@ -152,6 +204,31 @@ def replace_source(
     raise NotebookError(f"{path}: keeps changing; the cell is not saved")
 
 
+def insert_below(
+    path: str | Path, cell_id: str, source: str, *, only_in: NotebookNode | None = None
+) -> str | None:
+    """Insert a code cell below the one with this id, wherever it is now. Return the new id.
+
+    Returns None and writes nothing if that cell is gone. An id that is not in the file only says
+    where the cell was: it needs `only_in`, and the cells must be the same as in that notebook.
+    Like `replace_source`, this never undoes a write by a program that does not use our lock.
+    """
+    new = new_code_cell(source)
+    with _locked(path):
+        for _ in range(_TRIES):
+            stamp = _stamp(path)
+            nb, places = load_with_places(path)
+            number = _number_of(nb, cell_id)
+            if number is None or (only_in is None and cell_id in places):
+                return None
+            if only_in is not None and nb.cells != only_in.cells:
+                return None
+            nb.cells.insert(number, new)
+            if _write(path, nb, stamp):
+                return new.id
+    raise NotebookError(f"{path}: keeps changing; the cell is not inserted")
+
+
 def set_abouts(path: str | Path, abouts: Mapping[str, tuple[str, str]]) -> set[str]:
     """Save generated explanations, given as {cell id: (the code it describes, text)}.
 
@@ -170,6 +247,26 @@ def set_abouts(path: str | Path, abouts: Mapping[str, tuple[str, str]]) -> set[s
             if not missing or _write(path, nb, stamp):
                 return {cell.id for cell in current}
     raise NotebookError(f"{path}: keeps changing; explanations not saved")
+
+
+def mark_skipped(path: str | Path, before: NotebookNode, stopped_at: int) -> None:
+    """Mark the results that a batch left as they were when it stopped at this cell.
+
+    `before` is the notebook as the batch found it. Only code cells after that one in it are
+    marked, and only if they still have the same source and output. Like `set_abouts`, this never
+    undoes a write by a program that does not use our lock.
+    """
+    skipped = {c.id: _result(c) for c in before.cells[stopped_at:] if c.get("outputs")}
+    with _locked(path):
+        for _ in range(_TRIES):
+            stamp = _stamp(path)
+            nb = load(path)
+            cells = [c for c in nb.cells if c.id in skipped and _result(c) == skipped[c.id]]
+            for cell in cells:
+                _set_ours(cell, skipped=_skip_mark(cell, stopped_at))
+            if not cells or _write(path, nb, stamp):
+                return
+    raise NotebookError(f"{path}: keeps changing; skipped results not marked")
 
 
 def set_outputs(
@@ -194,6 +291,7 @@ def set_outputs(
             raise NotebookError(f"{path}: cell {cell_id} was edited while it ran; output not saved")
         cell.outputs = list(outputs)
         cell.execution_count = execution_count
+        _clear_skipped(cell)
         _write(path, nb)
 
 
@@ -202,17 +300,40 @@ def _set_source(cell: NotebookNode, source: str) -> None:
     if cell.cell_type == "code":
         cell.outputs = []
         cell.execution_count = None
+        _clear_skipped(cell)
 
 
 def _set_about(cell: NotebookNode, text: str) -> None:
+    _set_ours(cell, about=text, source=_fingerprint(cell.source))
+
+
+def _set_ours(cell: NotebookNode, **values: object) -> None:
+    """Save values in our part of the cell's metadata, beside what is there."""
     ours = cell.metadata.get("zoshyt")
     kept = ours if isinstance(ours, dict) else {}
-    cell.metadata["zoshyt"] = {**kept, "about": text, "source": _fingerprint(cell.source)}
+    cell.metadata["zoshyt"] = {**kept, **values}
 
 
-def _fingerprint(source: str) -> str:
+def _clear_skipped(cell: NotebookNode) -> None:
+    ours = cell.metadata.get("zoshyt")
+    if isinstance(ours, dict) and "skipped" in ours:
+        del ours["skipped"]
+        if not ours:
+            del cell.metadata["zoshyt"]
+
+
+def _skip_mark(cell: NotebookNode, stopped_at: int) -> dict[str, object]:
+    result = _fingerprint(json.dumps(_result(cell), sort_keys=True))
+    return {"stopped_at": stopped_at, "id": cell.id, "result": result}
+
+
+def _result(cell: NotebookNode) -> list[object]:
+    return [cell.source, cell.execution_count, cell.outputs]
+
+
+def _fingerprint(text: str) -> str:
     # JSON can hold half of a surrogate pair, which plain UTF-8 refuses.
-    return hashlib.sha256(source.encode("utf-8", "surrogatepass")).hexdigest()
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def runtime_path(path: str | Path, suffix: str) -> Path:

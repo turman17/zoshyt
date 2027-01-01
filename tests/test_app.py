@@ -1353,6 +1353,101 @@ def test_the_cell_of_an_opened_output_stays_selected(path: Path, cell: NotebookN
     assert any("▌" in line for line in _text(view)[:-1])
 
 
+def _published(view: View) -> tuple[str, selection.PlotMark | None]:
+    view.publish()
+    return selection.read_with_plot(view.path)
+
+
+def test_the_zoomed_plot_is_counted_and_published_until_it_closes(path: Path) -> None:
+    red, green, blue = _png(400, 200), _png(400, 210), _png(400, 220)
+    cell = _plot("p", red, green, blue)
+    for at in (2, 1, 0):  # texts and tables are not counted
+        cell.outputs.insert(at, new_output("stream", text=f"text {at}\n"))
+    cell.outputs.insert(1, _table("t", 2).outputs[0])
+    _save(path, _code("a"), cell)
+    view = _open(path, lines=81)
+    _, column, part = view.plots()[1]
+    view.click(part.row, column)
+    assert "plot 2 of 3" in _text(view)[-1]
+    assert _published(view) == ("p", selection.PlotMark.of(green, 2, 3))
+    _press(view, "z")
+    assert "plot 2 of 3" not in _text(view)[-1]
+    assert _published(view) == ("p", None)
+    _press(view, "z")
+    assert "plot 1 of 3" in _text(view)[-1]
+    assert _published(view) == ("p", selection.PlotMark.of(red, 1, 3))
+    view.close()
+
+
+def test_the_number_of_the_zoomed_plot_can_be_read_in_a_narrow_pane(path: Path) -> None:
+    _save(path, _plot("p", _png()))
+    view = _open(path, columns=32)
+    _press(view, "z")
+    assert "plot 1 of 1" in _text(view)[-1]
+
+
+def test_a_zoomed_plot_that_moved_or_changed_is_published_again(path: Path) -> None:
+    red, green, blue = _png(400, 200), _png(400, 210), _png(400, 220)
+    _save(path, _plot("p", red, green))
+    view = _open(path, lines=61)
+    _, column, part = view.plots()[1]
+    view.click(part.row, column)
+    for pngs, mark in (
+        ([green, red, blue], selection.PlotMark.of(green, 1, 3)),
+        ([blue, red, red], selection.PlotMark.of(blue, 1, 3)),
+    ):
+        _save(path, _plot("p", *pngs))
+        view.poll()
+        assert view.changed
+        assert f"plot {mark.position} of 3" in _text(view)[-1]
+        assert _published(view) == ("p", mark)
+    _save(path, _plot("p", red, red))
+    view.poll()
+    assert _published(view) == ("p", None)
+    view.close()
+
+
+def test_only_the_user_moves_the_selection_to_another_pane(path: Path) -> None:
+    red, green = _png(400, 200), _png(400, 210)
+    _save(path, _plot("p", red), _code("b"))
+    first, second = _open(path, lines=61), _open(path, lines=61)
+    _press(first, "z")
+    assert _published(first) == ("p", selection.PlotMark.of(red, 1, 1))
+    _press(second, "G")
+    assert _published(second) == ("b", None)
+    _save(path, _plot("p", green), _code("b"), _code("new"))
+    for view in (first, second):
+        view.poll()
+        assert _published(view)[0] == second.selected
+    _press(first, "z")  # closing is the user's too
+    assert _published(first) == ("p", None)
+    _press(second, "wheeldown")  # does nothing there
+    assert _published(second) == ("p", None)
+    second.changed = False
+    second.click(second._page.starts[second._selected], 20)  # the cell that is selected already
+    assert second.changed
+    assert _published(second) == (second.selected, None)
+    for view in (first, second):
+        view.close()
+
+
+def test_a_pane_that_follows_new_cells_does_not_take_the_selection(path: Path) -> None:
+    _save(path, _code("a"), _code("b"))
+    chosen, follower = _open(path), _open(path)
+    _press(chosen, "j", "k")
+    assert _published(chosen) == ("a", None)
+    _press(follower, "G")
+    assert _published(follower) == ("b", None)
+    _press(chosen, "j", "k")
+    assert _published(chosen) == ("a", None)
+    _save(path, _code("a"), _code("b"), _code("new"))
+    follower.poll()
+    assert follower.selected == "new"
+    assert _published(follower) == ("a", None)
+    for view in (chosen, follower):
+        view.close()
+
+
 # Mouse
 
 
@@ -1615,6 +1710,147 @@ def test_zoom_keeps_old_plot_until_a_rerun_finishes(
         fake.finish(kernel.Outcome.OK)
     _status_with(view, "cell 1 done")
     assert view.opened == new_plot
+
+
+def test_an_old_plot_is_not_published(path: Path, fake: FakeKernel) -> None:
+    old, new = _png(400, 200), _png(300, 200)
+    _save(path, _plot("p", old))
+    view = _open(path)
+    try:
+        _press(view, "r", "z")
+        _wait_for(lambda: fake.started)
+        assert _published(view)[1] is not None
+        _save(path, _code("p", 1))
+        view.poll()
+        assert view.opened
+        assert " of " not in _text(view)[-1]
+        assert _published(view) == ("p", None)
+        _save(path, _plot("p", new))
+        view.poll()
+        assert _published(view) == ("p", selection.PlotMark.of(new, 1, 1))
+    finally:
+        fake.finish(kernel.Outcome.OK)
+        view.close()
+
+
+def test_a_pinned_plot_is_compared_while_its_cell_runs_again(path: Path, fake: FakeKernel) -> None:
+    old, new = _png(400, 200), _png(300, 200)
+    _save(path, _plot("p", old))
+    view = _open(path)
+    try:
+        _press(view, "r", "z", "p")
+        assert _text(view)[-1].startswith(" current · plot pinned · plot 1 of 1")
+        _wait_for(lambda: fake.started)
+        _save(path, _code("p", 1))
+        view.poll()
+        assert _text(view)[-1].startswith(" current · plot pinned · old plot")
+        _press(view, " ")
+        assert _text(view)[-1].startswith(" pinned")
+        assert "old plot" not in _text(view)[-1]
+        _save(path, _plot("p", new))
+        view.poll()
+        for png, status in ((old, " pinned"), (new, " current · plot 1 of 1"), (old, " pinned")):
+            assert [shown for shown, _, _ in view.plots()] == [png]
+            assert _text(view)[-1].startswith(status)
+            _press(view, " ")
+    finally:
+        fake.finish(kernel.Outcome.OK)
+        view.close()
+
+
+def test_the_pin_does_not_stand_in_for_a_plot_that_is_gone(path: Path, fake: FakeKernel) -> None:
+    old = _png(400, 200)
+    _save(path, _plot("p", old))
+    view = _open(path)
+    try:
+        _press(view, "r", "z", "p", " ")
+        _wait_for(lambda: fake.started)
+        _save(path, _code("p", 1))
+        view.poll()
+        assert view.opened
+    finally:
+        fake.finish(kernel.Outcome.OK)
+    _status_with(view, "cell 1 done")
+    assert not view.opened
+    assert view.plots() == []
+    _save(path, _plot("p", _png(300, 200)))
+    view.poll()
+    _press(view, "z")
+    assert [png for png, _, _ in view.plots()] == [_png(300, 200)]
+    _press(view, " ")
+    assert [png for png, _, _ in view.plots()] == [old]
+    view.close()
+
+
+def test_the_pinned_plot_is_never_published(path: Path) -> None:
+    red, green = _png(400, 200), _png(400, 210)
+    _save(path, _plot("p", red), _plot("q", green))
+    view = _open(path, lines=61)
+    _press(view, "z", "p")
+    assert _published(view) == ("p", selection.PlotMark.of(red, 1, 1))
+    _press(view, "z", "j", "z")
+    live = ("q", selection.PlotMark.of(green, 1, 1))
+    assert _published(view) == live
+    _press(view, " ")
+    assert _published(view) == ("q", None)
+    _save(path, _plot("p", red), _plot("q", red))  # also if the live plot is the same now
+    view.poll()
+    assert _published(view) == ("q", None)
+    _press(view, " ")
+    assert _published(view) == ("q", selection.PlotMark.of(red, 1, 1))
+    view.close()
+
+
+def test_pinning_and_flipping_count_as_using_the_pane(path: Path) -> None:
+    _save(path, _plot("p", _png()), _code("b"))
+    first, second = _open(path, lines=61), _open(path, lines=61)
+    _press(first, "z")
+    for key in ("p", " ", " "):
+        _press(second, "G", "g", "G")
+        assert _published(second) == ("b", None)
+        _press(first, key)
+        assert _published(first)[0] == "p"
+    for view in (first, second):
+        view.close()
+
+
+def test_p_on_a_plot_that_is_pinned_already_counts_as_using_the_pane(path: Path) -> None:
+    _save(path, _plot("p", _png()), _code("b"))
+    first, second = _open(path, lines=61), _open(path, lines=61)
+    _press(first, "z", "p")
+    for _ in range(2):  # the second time, the status line is the same too
+        _press(second, "G", "g", "G")
+        assert _published(second) == ("b", None)
+        first.changed = False
+        _press(first, "p")
+        assert first.changed  # or the loop would not publish it
+        assert _published(first)[0] == "p"
+    for view in (first, second):
+        view.close()
+
+
+def test_p_on_the_pinned_side_keeps_the_pin_and_says_nothing_new(path: Path) -> None:
+    red, green = _png(400, 200), _png(400, 210)
+    _save(path, _plot("p", red), _plot("q", green))
+    view = _open(path, columns=100, lines=61)
+    _press(view, "z", "p", "z", "j", "z", " ")
+    before = _text(view)[-1], view._acted
+    _press(view, "p")
+    assert (_text(view)[-1], view._acted) == before
+    assert [png for png, _, _ in view.plots()] == [red]
+    _press(view, " ")
+    assert [png for png, _, _ in view.plots()] == [green]
+
+
+def test_a_new_pane_has_no_pin(path: Path) -> None:
+    _save(path, _plot("p", _png()))
+    view = _open(path)
+    _press(view, "z", "p")
+    view.close()
+    view = _open(path)
+    _press(view, "z", " ")
+    assert not view.opened
+    view.close()
 
 
 def test_the_mark_is_drawn_only_where_the_running_cell_is(ten: Path, fake: FakeKernel) -> None:
@@ -3421,6 +3657,217 @@ def test_e_says_why_there_is_nothing_to_edit(
     assert view.edit is None and "cannot write a file" in _text(view)[-1]
 
 
+# Adding a cell
+
+
+def _begin_insert(view: View, text: str) -> None:
+    """Press `b` and write this in the editor."""
+    _press(view, "b")
+    assert view.edit
+    view.edit.draft.file.write_text(text)
+
+
+def test_b_inserts_a_cell_below_the_selected_one_and_selects_it(path: Path, drafts: Path) -> None:
+    _save(path, _printed("a", "output a"), _printed("b", "output b"))
+    view = _open(path)
+    _press(view, "b")
+    assert view.edit and view.edit.argv == ["no-such-editor"]
+    assert view.edit.draft.file.name == "new-cell.py"
+    assert view.edit.draft.file.read_text().strip() == ""
+    assert view.edit.draft.file.parent.stat().st_mode & 0o077 == 0
+    view.edit.draft.file.write_text("variation\n")
+    before = view._acted
+    view.finish_edit("")
+    assert _sources(path) == ["a_0", "variation", "b_0"]
+    cells = store.load(path).cells
+    assert [len(c.outputs) for c in cells] == [1, 0, 1]
+    assert view.selected == cells[1].id
+    assert view._acted > before  # so `show --selected` means this pane
+    assert "cell 2 added" in _text(view)[-1]
+    assert not view._runs
+    assert not list(drafts.iterdir())
+
+
+@pytest.mark.parametrize("text", ["", "\n", " \n\t\n"])
+def test_whitespace_alone_adds_nothing(path: Path, drafts: Path, text: str) -> None:
+    _save(path, _code("a"))
+    before = path.stat()
+    view = _open(path)
+    _begin_insert(view, text)
+    view.finish_edit("")
+    assert path.stat() == before
+    assert "nothing added" in _text(view)[-1]
+    assert not list(drafts.iterdir())
+
+
+def test_an_unchanged_draft_of_a_failed_editor_is_not_kept(path: Path, drafts: Path) -> None:
+    _save(path, _code("a"))
+    view = _open(path)
+    _press(view, "b")
+    view.finish_edit("not saved: the editor ended with 1")
+    assert "the editor ended with 1" in _text(view)[-1]
+    assert "your text" not in _text(view)[-1]
+    assert not list(drafts.iterdir())
+
+
+@pytest.mark.parametrize("failure", ["editor", "deleted", "broken", "not written"])
+def test_a_cell_that_cannot_be_added_is_kept_as_a_file(
+    path: Path, drafts: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    _save(path, _code("a", 1), _code("b", 1))
+    view = _open(path, columns=200)
+    _begin_insert(view, "mine\n")
+    problem = reason = ""
+    match failure:
+        case "editor":
+            problem = reason = "not saved: the editor ended with 1"
+        case "deleted":
+            _save(path, _code("b", 1))
+            reason = "the cell was deleted meanwhile"
+        case "broken":
+            path.write_text("{")
+            reason = "not valid JSON"
+        case _:
+
+            def fail(*_: object) -> None:
+                raise OSError("No space left on device")
+
+            monkeypatch.setattr(os, "fsync", fail)
+            reason = "No space left on device"
+    before = path.read_bytes()
+    view.finish_edit(problem)
+    assert path.read_bytes() == before
+    [kept] = drafts.glob("*/new-cell.py")
+    assert kept.read_text() == "mine\n"
+    assert str(kept) in _text(view)[-1] and reason in _text(view)[-1]
+
+
+def test_the_folder_of_a_new_cell_that_was_kept_fits_a_narrow_pane(
+    ten: Path, drafts: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    view = _open(ten, columns=24)
+    _begin_insert(view, "mine\n")
+    assert view.edit
+    # As long as it is in reality; the folder of a test has a longer path.
+    kept = Path("/tmp/zoshyt-abcdefgh") / view.edit.draft.file.name
+    monkeypatch.setattr(view.edit.draft, "close", lambda: kept)
+    view.finish_edit("not saved: the editor ended with 1")
+    assert "/tmp/zoshyt-abcdefgh" in _text(view)[-1]
+
+
+def test_a_cell_is_added_below_one_that_moved_and_changed(path: Path, drafts: Path) -> None:
+    _save(path, _code("a", 1), _code("b", 1))
+    view = _open(path)
+    _begin_insert(view, "mine\n")
+    _save(path, _code("new", 1), _code("b", 1), _code("a", 1))
+    store.edit_cell(path, 3, "by the agent")
+    store.add_cell(path, "appended")
+    view.finish_edit("")
+    assert _sources(path) == ["new_0", "b_0", "by the agent", "mine", "appended"]
+    assert "cell 4 added" in _text(view)[-1]
+    assert view.selected == store.load(path).cells[3].id
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_a_notebook_without_ids_must_be_the_same_to_add_a_cell(
+    path: Path, drafts: Path, changed: bool
+) -> None:
+    def save(*names: str) -> None:
+        nb = new_notebook(cells=[new_code_cell(name) for name in names])
+        nb.nbformat_minor = 4
+        for cell in nb.cells:
+            del cell["id"]
+        nbformat.write(nb, path)
+
+    save("a", "b")
+    view = _open(path, columns=200)
+    _begin_insert(view, "mine\n")
+    if changed:
+        save("new", "a", "b")
+    view.finish_edit("")
+    assert _sources(path) == (["new", "a", "b"] if changed else ["a", "mine", "b"])
+    assert len(list(drafts.glob("*/new-cell.py"))) == changed
+    assert ("the notebook changed meanwhile" in _text(view)[-1]) == changed
+
+
+def test_b_does_nothing_without_a_cell_or_in_an_opened_output(path: Path, drafts: Path) -> None:
+    view = _open(path)
+    _press(view, "b")
+    assert view.edit is None  # no notebook yet
+    _save(path, _plot("p", _png()), _table("t", 100))
+    view.poll()
+    _press(view, "g", "z")
+    assert view.opened
+    _press(view, "b")  # any key closes a plot
+    assert not view.opened and view.edit is None
+    _press(view, "j", "z")
+    assert view.opened
+    _press(view, "b")
+    assert view.opened and view.edit is None
+    assert not list(drafts.iterdir())
+
+
+def test_an_added_cell_comes_into_view(ten: Path, drafts: Path) -> None:
+    view = _open(ten)
+    _press(view, "j", "j")
+    _begin_insert(view, "mine_1\nmine_2\n")
+    view.finish_edit("")
+    assert view._ids.index(view.selected) == 3
+    assert any("mine_2" in line for line in _text(view))
+
+
+@pytest.mark.parametrize("key", ["b", "e"])
+def test_a_resize_after_the_editor_keeps_the_cell_selected_and_in_view(
+    path: Path, drafts: Path, key: str
+) -> None:
+    """Herdr takes a column for its scroll bar from some editors, and gives it back afterwards."""
+    _save(path, new_code_cell("\n".join(["y" * 50] * 6), id="tall"), _code("a", 1), _code("b", 12))
+    view = _open(path)
+    if key == "e":
+        _press(view, "j")
+    _press(view, key)
+    assert view.edit
+    view.edit.draft.file.write_text("mine\n")
+    view.finish_edit("")
+    chosen = view.selected
+    assert view._ids.index(chosen) == 1
+    for columns in (50, 60, 50):  # where the lines above are wrapped, and are not
+        view.resize(columns, 11, CELL)
+        view.poll()
+        assert view.selected == chosen
+        assert any("mine" in line for line in _text(view))
+
+
+@pytest.mark.parametrize("key", ["b", "e"])
+def test_a_resize_after_the_editor_keeps_all_of_the_cell_in_view(
+    path: Path, drafts: Path, key: str
+) -> None:
+    _save(path, new_code_cell("\n".join(["y" * 50] * 4), id="tall"), _code("a", 1), _code("b", 12))
+    view = _open(path)
+    if key == "e":
+        _press(view, "j")
+    _press(view, key)
+    assert view.edit
+    view.edit.draft.file.write_text("mine_1\nmine_2\nmine_3\n")
+    view.finish_edit("")
+    view.resize(50, 11, CELL)  # 4 more rows above, so only the first line would be in view
+    text = "\n".join(_text(view))
+    assert all(f"mine_{i}" in text for i in (1, 2, 3))
+
+
+def test_a_resize_after_the_editor_keeps_the_place_in_a_cell_that_does_not_fit(
+    path: Path, drafts: Path
+) -> None:
+    _save(path, _code("a", 1), _code("b", 40))
+    view = _open(path)
+    _press(view, "j", *["row"] * 15)
+    top = _text(view)[0]
+    _press(view, "e")
+    view.finish_edit("")
+    view.resize(59, 11, CELL)
+    assert _text(view)[0].split() == top.split()
+
+
 # A program that does what it is told, a line at a time, and like vim has its own screen.
 _EDITOR = """
 import os, signal, sys, tty
@@ -3586,3 +4033,80 @@ def test_a_pane_that_is_ended_ends_the_editor_and_restores_the_terminal(
     kept = [file.read_text() for file in ten.with_name("drafts").glob("*/*")]
     assert kept == (["mine\n"] if written else [])
     assert _sources(ten)[0] == "c0_0\nc0_1\nc0_2"
+
+
+def _mark_skipped(path: Path) -> None:
+    store.mark_skipped(path, store.load(path), 1)
+
+
+@pytest.mark.parametrize("columns", [94, 46])
+@pytest.mark.parametrize("kind", ["plot", "text"])
+def test_an_opened_result_says_that_it_is_an_earlier_one(
+    path: Path, kind: str, columns: int
+) -> None:
+    last = _plot("b", _png()) if kind == "plot" else _printed("b", _numbered(50))
+    _save(path, _code("a"), last)
+    view = _open(path, columns)
+    _press(view, "G", "z")
+    assert view.opened
+    assert "Earlier output" not in _text(view)[-1]
+    _mark_skipped(path)  # only metadata changes
+    view.poll()
+    assert view.opened and view.changed
+    assert "Earlier output" in _text(view)[-1]
+    view.resize(columns - 4, 11, CELL)
+    assert "Earlier output" in _text(view)[-1]
+    store.set_outputs(path, "b", last.outputs, 1, source=last.source)  # an identical new result
+    view.poll()
+    assert view.opened
+    assert "Earlier output" not in _text(view)[-1]
+
+
+def test_a_pinned_plot_is_not_called_earlier_output(path: Path) -> None:
+    _save(path, _code("a"), _plot("b", _png()))
+    _mark_skipped(path)
+    view = _open(path, 94)
+    _press(view, "G", "z", "p")
+    assert "Earlier output" in _text(view)[-1]
+    _press(view, " ")
+    assert "Earlier output" not in _text(view)[-1]
+
+
+def test_skip_notes_are_worked_out_once_per_reload(
+    path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each one takes a hash of all outputs of the cell, which can be large."""
+    _save(path, _code("a"), _plot("b", _png()), _code("c", 30))
+    _mark_skipped(path)
+    asked: list[str] = []
+    skip_note = store.skip_note
+
+    def count(cell: NotebookNode) -> str | None:
+        asked.append(cell.id)
+        return skip_note(cell)
+
+    monkeypatch.setattr(store, "skip_note", count)
+    view = _open(path)
+    assert sorted(asked) == ["a", "b", "c"]
+    view.resize(50, 30, CELL)
+    _press(view, "enter", "c", "c", "pagedown", "g")
+    view._refresh()  # as when a formula is drawn
+    view.poll()
+    assert len(asked) == 3
+    assert any("Earlier output" in line for line in _text(view))
+    store.edit_cell(path, 1, "new")
+    view.poll()
+    assert sorted(asked) == ["a", "a", "b", "b", "c", "c"]
+
+
+def test_a_mark_keeps_the_place_and_shows_after_reopening(path: Path) -> None:
+    _save(path, _code("a"), _printed("b", "result"), _code("c", 30))
+    view = _open(path)
+    _press(view, "j")
+    _mark_skipped(path)
+    view.poll()
+    assert view.selected == "b"
+    for shown in (view, _open(path)):
+        text = _text(shown)
+        at = next(i for i, line in enumerate(text) if line.endswith("result"))
+        assert text[at - 1].endswith("Earlier output · run stopped at cell 1")

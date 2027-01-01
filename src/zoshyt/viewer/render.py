@@ -7,7 +7,7 @@ colours and text styles (SGR). Rows and columns are terminal cells counted from 
 import base64
 import io
 import re
-from collections.abc import Callable, Collection, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from functools import lru_cache
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -40,6 +40,7 @@ _CODE_THEME = "ansi_dark"
 DIM = Style(dim=True)
 # Explanations stand for code: unlike notes and output, and in no colour that code has.
 _ABOUT = Style(color="green", italic=True)
+_WARNING = Style(color="yellow")
 _TAB = 8
 # Below this text width, the number column costs more than it helps.
 _MIN_TEXT_WIDTH = 10
@@ -165,6 +166,7 @@ class _Content(NamedTuple):
     outputs: list[NotebookNode]
     about: str | None  # the explanation, if it is shown in place of the code
     laid: "Laid | None"  # the source with its formulas and diagrams, if it is Markdown with any
+    skipped: str | None  # the warning above outputs that a stopped batch left there
 
 
 class _Rendered(NamedTuple):
@@ -197,6 +199,7 @@ class Renderer:
         text_colour: str = "#dddddd",
         background: str = "#000000",
         near: Collection[str] | None = None,
+        skipped: Mapping[str, str | None] | None = None,
     ) -> Page:
         """Lay out the notebook for a pane `width` columns wide, cell numbers included.
 
@@ -204,8 +207,11 @@ class Renderer:
         whose code is shown as its explanation, or as one line if it has none. `shade` is the
         background colour of code, if any. Formulas and diagrams have the `text_colour`,
         on the terminal's `background`, and only those in the cells whose ids are in `near` are
-        drawn, or all without it.
+        drawn, or all without it. `skipped` has the result of `store.skip_note` by cell id, which
+        takes long for large outputs; without it, this is worked out here.
         """
+        if skipped is None:
+            skipped = {node.id: store.skip_note(node) for node in nb.cells}
         width = max(1, width)
         gutter = max(3, len(str(len(nb.cells)))) + 1
         if width < gutter + _MIN_TEXT_WIDTH:
@@ -223,7 +229,14 @@ class Renderer:
             hidden = settings.folded and node.cell_type == "code"
             about = store.about(node) if hidden else None
             outputs = node.get("outputs", [])
-            content = _Content(node.cell_type, node.source, outputs, about, laid.get(node.id))
+            content = _Content(
+                node.cell_type,
+                node.source,
+                outputs,
+                about,
+                laid.get(node.id),
+                skipped.get(node.id),
+            )
             done = self._cells.get(node.id)
             if done is None or done.settings != settings or done.content != content:
                 done = _render_cell(node.id, content, settings)
@@ -266,7 +279,7 @@ def to_ansi(row: Row) -> str:
 
 
 def _render_cell(cell_id: str, content: _Content, settings: _Settings) -> _Rendered:
-    kind, source, outputs, about, laid = content
+    kind, source, outputs, about, laid, skipped = content
     width = settings.width
     plots = []
     if laid:
@@ -284,6 +297,8 @@ def _render_cell(cell_id: str, content: _Content, settings: _Settings) -> _Rende
     shown = []
     rows.append([])
     code_rows = len(rows)
+    warning = wrap(Text.styled(skipped, _WARNING), width) if skipped else []
+    rows += warning
     if laid and laid.has_diagram:
         place = range(code_rows - 1), range(settings.gutter, settings.gutter + width)
         shown.append(Output(cell_id, 0, *place, Document(source), laid.has_image))
@@ -320,8 +335,8 @@ def _render_cell(cell_id: str, content: _Content, settings: _Settings) -> _Rende
         if full is not None:
             place = range(start, len(rows)), range(settings.gutter, right)
             shown.append(Output(cell_id, number, *place, full, openable))
-    if len(rows) == code_rows:
-        rows.pop()
+    if len(rows) == code_rows + len(warning):  # the outputs have nothing to show
+        del rows[code_rows - 1 :]
     if settings.gutter:
         blank = Segment(" " * settings.gutter)
         rows = [[blank, *row] for row in rows]

@@ -3742,6 +3742,19 @@ def test_a_cell_that_cannot_be_added_is_kept_as_a_file(
     assert str(kept) in _text(view)[-1] and reason in _text(view)[-1]
 
 
+def test_the_folder_of_a_new_cell_that_was_kept_fits_a_narrow_pane(
+    ten: Path, drafts: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    view = _open(ten, columns=24)
+    _begin_insert(view, "mine\n")
+    assert view.edit
+    # As long as it is in reality; the folder of a test has a longer path.
+    kept = Path("/tmp/zoshyt-abcdefgh") / view.edit.draft.file.name
+    monkeypatch.setattr(view.edit.draft, "close", lambda: kept)
+    view.finish_edit("not saved: the editor ended with 1")
+    assert "/tmp/zoshyt-abcdefgh" in _text(view)[-1]
+
+
 def test_a_cell_is_added_below_one_that_moved_and_changed(path: Path, drafts: Path) -> None:
     _save(path, _code("a", 1), _code("b", 1))
     view = _open(path)

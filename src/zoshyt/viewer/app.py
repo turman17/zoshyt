@@ -828,7 +828,7 @@ class View(Pane):
         """In a narrow pane, a text to rescue and how the run ended matter more than the place."""
         if self._kept:
             where = self._kept
-            short = re.sub(r"/cell-\d+\.\w+$", "", where.removeprefix("your text: "))
+            short = re.sub(r"/(cell-\d+|new-cell)\.\w+$", "", where.removeprefix("your text: "))
             if len(where) + 2 > self._columns > len(short):  # with a space before, `…` after
                 where = short  # the folder is enough to find it
             return [where, self._message, self._end_state()]

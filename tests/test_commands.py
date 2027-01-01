@@ -119,6 +119,39 @@ def test_add_run_runs_only_the_new_cell_if_another_gets_its_number(
     assert [len(c.outputs) for c in store.load(path).cells] == [0, 0, 2]
 
 
+@pytest.mark.parametrize("added", [False, True])
+@pytest.mark.parametrize("gone", [False, True])
+def test_messages_after_a_run_have_the_number_of_then(
+    path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    added: bool,
+    gone: bool,
+) -> None:
+    show = f"display({{'image/png': {plot_data()!r}}}, raw=True)"
+    _, cell_id = store.add_cell(path, f"{show}\n1 / 0")
+    execute = kernel.execute
+
+    def execute_then_shift(*args: object) -> kernel.Result:
+        result = execute(*args)
+        insert_above(path, "by the person")
+        if gone:
+            nb = store.load(path)
+            del nb.cells[1]
+            nbformat.write(nb, path)
+        return result
+
+    monkeypatch.setattr(kernel, "execute", execute_then_shift)
+    if added:
+        assert commands.run_added(path, cell_id) == 1
+    else:
+        assert commands.run(path, 1, if_id=cell_id) == 1
+    number = 1 if gone else 2  # the last one that it had
+    printed = capsys.readouterr()
+    assert f"zoshyt show {path} {number}]" in printed.out
+    assert printed.err == f"zoshyt: cell {number} failed\n"
+
+
 def test_added_cell_that_was_deleted_is_not_run(path: Path) -> None:
     store.add_cell(path, "print('other')")
     with pytest.raises(store.NotebookError, match="the new cell is no longer in the notebook"):

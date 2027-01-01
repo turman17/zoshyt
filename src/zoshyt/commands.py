@@ -13,6 +13,7 @@ import sys
 import tempfile
 import unicodedata
 from collections.abc import Iterator
+from contextlib import suppress
 from pathlib import Path
 
 from nbformat import NotebookNode
@@ -221,10 +222,19 @@ def _run_one(path: Path, number: int, cell: NotebookNode) -> int:
         print(f"cell {number} is {cell.cell_type}; nothing to run")
         return 0
     result = kernel.execute(path, cell.id)
+    number = _number_now(path, cell.id) or number
     if result.outcome is kernel.Outcome.CANCELLED:
         return _fail(f"interrupted; cell {number} was not run", INTERRUPTED)
     print("\n".join(_run_lines(path, number, result.outputs)) or "(no output)", flush=True)
     return _exit_code(result.outcome.value, number)
+
+
+def _number_now(path: Path, cell_id: str) -> int | None:
+    """Return the number of a cell, which others can change during a run, or None if it is gone."""
+    with suppress(NotebookError):  # the result of the run matters more than a broken file
+        cells = store.load(path).cells
+        return next((n for n, cell in enumerate(cells, 1) if cell.id == cell_id), None)
+    return None
 
 
 def _run_all(path: Path) -> int:

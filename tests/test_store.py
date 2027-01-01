@@ -483,6 +483,74 @@ def test_replace_source_gives_up_on_a_file_that_keeps_changing(
     assert [c.source for c in store.load(path).cells] == ["old", *added]
 
 
+def test_insert_below_follows_a_moved_cell_and_leaves_the_others(path: Path) -> None:
+    _, anchor = store.add_cell(path, "anchor")
+    store.add_cell(path, "other")
+    store.set_outputs(path, anchor, [new_output("stream", text="1\n")], 3, source="anchor")
+    nb = store.load(path)
+    nb.cells.reverse()
+    nbformat.write(nb, path)
+    store.add_cell(path, "by the agent")
+    before = store.load(path).cells
+
+    new_id = store.insert_below(path, anchor, "new")
+    cells = store.load(path).cells
+    assert [c.source for c in cells] == ["other", "anchor", "new", "by the agent"]
+    new = cells.pop(2)
+    assert (new.id, new.cell_type, new.outputs, new.execution_count) == (new_id, "code", [], None)
+    assert cells == before
+
+
+def test_insert_below_a_missing_cell_writes_nothing(path: Path) -> None:
+    store.add_cell(path, "other")
+    before = path.read_bytes()
+    assert store.insert_below(path, "gone", "new") is None
+    assert path.read_bytes() == before
+
+
+def test_insert_below_a_cell_without_an_id_needs_the_same_cells(path: Path) -> None:
+    write_v4(path, 4, [markdown(), markdown()])
+    opened = store.load(path)
+    write_v4(path, 4, [markdown(), markdown(), markdown()])
+    before = path.read_bytes()
+    assert store.insert_below(path, "cell-1", "new", only_in=opened) is None
+    assert store.insert_below(path, "cell-1", "new") is None  # it had an id before
+    assert path.read_bytes() == before
+    write_v4(path, 4, [markdown(), markdown()])
+    assert store.insert_below(path, "cell-1", "new", only_in=opened)
+    assert [c.source for c in store.load(path).cells] == ["x", "new", "x"]
+
+
+def test_insert_below_keeps_a_change_by_another_program(
+    path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, cell_id = store.add_cell(path, "anchor")
+    edit_before_replacing(path, monkeypatch, 1)
+    assert store.insert_below(path, cell_id, "new")
+    assert [c.source for c in store.load(path).cells] == ["anchor", "new", "new 0"]
+
+
+def test_insert_below_gives_up_on_a_file_that_keeps_changing(
+    path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, cell_id = store.add_cell(path, "anchor")
+    added = edit_before_replacing(path, monkeypatch, 100)
+    with pytest.raises(store.NotebookError, match="keeps changing"):
+        store.insert_below(path, cell_id, "new")
+    assert [c.source for c in store.load(path).cells] == ["anchor", *added]
+
+
+def test_simultaneous_adds_and_insertions_lose_no_cell(path: Path) -> None:
+    _, cell_id = store.add_cell(path, "anchor")
+    add = "import sys; from zoshyt import store; store.add_cell(sys.argv[1], 'added')"
+    procs = [subprocess.Popen([sys.executable, "-c", add, str(path)]) for _ in range(8)]
+    for _ in range(8):
+        assert store.insert_below(path, cell_id, "inserted")
+    assert [p.wait(timeout=60) for p in procs] == [0] * 8
+    sources = [c.source for c in store.load(path).cells]
+    assert sources == ["anchor"] + ["inserted"] * 8 + ["added"] * 8
+
+
 def with_result(path: Path, source: str, text: str = "1\n", about: str | None = None) -> str:
     """Add a cell that has run, and return its id."""
     _, cell_id = store.add_cell(path, source, about=about)

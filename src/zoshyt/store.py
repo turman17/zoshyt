@@ -204,6 +204,31 @@ def replace_source(
     raise NotebookError(f"{path}: keeps changing; the cell is not saved")
 
 
+def insert_below(
+    path: str | Path, cell_id: str, source: str, *, only_in: NotebookNode | None = None
+) -> str | None:
+    """Insert a code cell below the one with this id, wherever it is now. Return the new id.
+
+    Returns None and writes nothing if that cell is gone. An id that is not in the file only says
+    where the cell was: it needs `only_in`, and the cells must be the same as in that notebook.
+    Like `replace_source`, this never undoes a write by a program that does not use our lock.
+    """
+    new = new_code_cell(source)
+    with _locked(path):
+        for _ in range(_TRIES):
+            stamp = _stamp(path)
+            nb, places = load_with_places(path)
+            number = _number_of(nb, cell_id)
+            if number is None or (only_in is None and cell_id in places):
+                return None
+            if only_in is not None and nb.cells != only_in.cells:
+                return None
+            nb.cells.insert(number, new)
+            if _write(path, nb, stamp):
+                return new.id
+    raise NotebookError(f"{path}: keeps changing; the cell is not inserted")
+
+
 def set_abouts(path: str | Path, abouts: Mapping[str, tuple[str, str]]) -> set[str]:
     """Save generated explanations, given as {cell id: (the code it describes, text)}.
 

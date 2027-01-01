@@ -17,7 +17,8 @@ Zoshyt (зошит, "notebook") is a terminal notebook pane that sits beside a c
 - `src/zoshyt/pictures.py`: images, SVG, formulas and diagrams to PNG, in a helper process
 - `src/zoshyt/diagram.py`: Mermaid text to SVG; the only module that knows `merman`
 - `src/zoshyt/formula.py`: finds formulas in Markdown; readable text for those inside a sentence
-- `src/zoshyt/selection.py`: which cell or card is selected in an open pane, for `show --selected`
+- `src/zoshyt/selection.py`: which cell or card is selected in an open pane, and which plot is zoomed,
+  for `show --selected`
 - `src/zoshyt/table.py`: the table in a cell's HTML output, for the pane and `show`
 - `src/zoshyt/explain.py`: explains code cells in plain words; the only module that knows `claude`
 - `src/zoshyt/updates.py`: asks GitHub for a newer release when a pane opens

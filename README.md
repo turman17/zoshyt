@@ -223,6 +223,11 @@ previous image stays open with the label `old plot` until a replacement appears.
 the run finishes without a matching plot. An opened table or text shows `old output` while it waits
 for a replacement.
 
+If `zoshyt run FILE --all` stops at a cell that fails, the results of later cells stay, and a line above
+each one says so: `Earlier output · run stopped at cell 2`. `zoshyt show` prints the same line, and the
+status line says `Earlier output` while such a result is open. The line goes when the cell runs again
+or its code is edited.
+
 To compare a plot with a later one, pin it:
 
 | Key in a zoomed plot | Action |
@@ -389,6 +394,12 @@ cannot be saved, it prints one warning and the code stays that of the command.
 
 - JupyterLab does not know zoshyt's file lock. With the same notebook open in both, either can
   overwrite the other's changes.
+- `Earlier output` only says that `run --all` did not get to the cell. It does not know whether the
+  result would be different, and single runs or an interrupted `run --all` add no such line. The number
+  is that of the failed cell at the time, also if cells move later. The warning is saved in the
+  `.ipynb`, in the cell's metadata, so it travels with a shared notebook. It is ignored once the
+  cell's id, code, execution count or output differs. If another program runs the cell with exactly
+  the same result and keeps the metadata, the warning stays.
 - The pane uses the mouse, so selecting text needs your terminal's bypass key. That is often
   `Shift`, but it depends on the terminal.
 - Quitting the pane while a cell started with `r` is running leaves the cell running in the kernel.

@@ -305,6 +305,7 @@ class View(Pane):
         self._stamp: tuple[int, int, int] | None = None
         self._nb: NotebookNode | None = None
         self._places: set[str] = set()  # ids that are not in the file
+        self._skipped: set[str] = set()  # cells with a warning above their outputs
         self._pictures = Pictures()  # which starts no helper until one is drawn
         self._formulas = Formulas(self._pictures)
         self._near: set[str] = set()  # the cells whose pictures are drawn
@@ -418,9 +419,10 @@ class View(Pane):
             for cell in nb.cells
             if cell.cell_type == "code" and cell.source.strip() and store.about(cell) is None
         }
+        self._skipped = {cell.id for cell in nb.cells if store.skip_note(cell)}
         follow = not first and not stay and self._at_bottom()
         if self._nb is not None and _content(nb) == _content(self._nb):
-            # Only explanations arrived.
+            # Only explanations or warnings about skipped results arrived.
             chosen = self._selected
             first_seen, last_seen = self._seen() if self._ids else (0, 0)
             self._take(nb, follow=self._stays_at_end())
@@ -764,6 +766,9 @@ class View(Pane):
     def _source(self, item_id: str) -> str:
         return self._nb.cells[self._ids.index(item_id)].source
 
+    def _is_earlier(self, item_id: str) -> bool:
+        return item_id in self._skipped
+
     def _may_return(self, sheet: Sheet) -> bool:
         """A run first clears the outputs of its cell, so one that is missing stays as it was."""
         cell = self._nb.cells[self._ids.index(sheet.output.cell_id)]
@@ -797,7 +802,7 @@ class View(Pane):
 
 
 def _content(nb: NotebookNode) -> list[tuple[str, str, str, list[NotebookNode]]]:
-    """Everything that the pane shows of a notebook, except explanations."""
+    """Everything that the pane shows of a notebook, except what is in the metadata."""
     return [(c.id, c.cell_type, c.source, c.get("outputs", [])) for c in nb.cells]
 
 

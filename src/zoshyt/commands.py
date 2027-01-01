@@ -175,7 +175,10 @@ def _show(
             lines.append(f"about: {_one_line(about)}")
         lines.append(plain(cell.source).rstrip("\n"))
         if cell.get("outputs"):
-            lines += ["--- output", *_output_lines(cell, n, plots, zoomed)]
+            lines.append("--- output")
+            if note := store.skip_note(cell):
+                lines.append(note)
+            lines += _output_lines(cell, n, plots, zoomed)
         plots.remove_old(n)
         blocks.append("\n".join(lines))
     if everything:

@@ -44,6 +44,7 @@ _SHEET_HINTS = "↑↓←→ scroll  g/G ends"
 _PLOT_CLOSE = "any key closes"
 _PLOT_HINTS = "p pin"
 _COMPARE_KEYS = "space flips, others close"
+_EARLIER = "Earlier output"  # the start of the warning on the page
 
 _SELECTED = Style(color="cyan", bold=True)
 _REVERSE = Style(reverse=True)
@@ -324,6 +325,10 @@ class Pane:
     def _source(self, item_id: str) -> str:
         """What makes the outputs of an item; an opened one remembers it for `_may_return`."""
         return ""
+
+    def _is_earlier(self, item_id: str) -> bool:
+        """Whether the outputs of an item have a warning that a batch did not get to it."""
+        return False
 
     def _may_return(self, sheet: Sheet) -> bool:
         """Whether an opened output that its item does not have now stays open, as an old one."""
@@ -798,22 +803,28 @@ class Pane:
         side = ""  # of the comparison with the pinned plot; always first
         if self._sheet:
             # How to leave comes first, and no file name: a pane beside an agent is narrow.
-            place = [_SHEET_CLOSE, place[1], *self._sheet.place(self._columns, self._pane_rows)]
+            is_earlier = not self._sheet.old and self._is_earlier(self._sheet.output.cell_id)
+            earlier = _EARLIER if is_earlier else ""
+            view = self._sheet.place(self._columns, self._pane_rows)
+            place = [_SHEET_CLOSE, earlier, place[1], *view]
             hints = _SHEET_HINTS
         elif self._zoom:
-            what = ""
+            what = earlier = ""
             if self._on_pin:
                 side = "pinned"  # and nothing about the live plot
             elif self._zoom.old:
                 what = "old plot"
-            elif self._NUMBERS_PLOTS:
-                what = f"plot {self._zoom.number + 1} of {self._zoom.count}"
+            else:
+                if self._NUMBERS_PLOTS:
+                    what = f"plot {self._zoom.number + 1} of {self._zoom.count}"
+                if self._is_earlier(self._zoom.cell_id):
+                    earlier = _EARLIER
             if self._pin:
                 side = side or "current"
                 done = "plot pinned" if self._pin_notice else ""
-                place, hints = [done, what, _COMPARE_KEYS, *place], ""
+                place, hints = [done, earlier, what, _COMPARE_KEYS, *place], ""
             else:
-                place, hints = [_PLOT_CLOSE, what, *place], _PLOT_HINTS
+                place, hints = [_PLOT_CLOSE, earlier, what, *place], _PLOT_HINTS
         status = [*place, *self._news(), self._notice]
         urgent = self._urgent()
         paste = self._PASTE_HINT if self._paste_notice else ""

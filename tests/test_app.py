@@ -3794,3 +3794,53 @@ def test_a_pane_that_is_ended_ends_the_editor_and_restores_the_terminal(
     kept = [file.read_text() for file in ten.with_name("drafts").glob("*/*")]
     assert kept == (["mine\n"] if written else [])
     assert _sources(ten)[0] == "c0_0\nc0_1\nc0_2"
+
+
+def _mark_skipped(path: Path) -> None:
+    store.mark_skipped(path, store.load(path), 1)
+
+
+@pytest.mark.parametrize("columns", [94, 46])
+@pytest.mark.parametrize("kind", ["plot", "text"])
+def test_an_opened_result_says_that_it_is_an_earlier_one(
+    path: Path, kind: str, columns: int
+) -> None:
+    last = _plot("b", _png()) if kind == "plot" else _printed("b", _numbered(50))
+    _save(path, _code("a"), last)
+    view = _open(path, columns)
+    _press(view, "G", "z")
+    assert view.opened
+    assert "Earlier output" not in _text(view)[-1]
+    _mark_skipped(path)  # only metadata changes
+    view.poll()
+    assert view.opened and view.changed
+    assert "Earlier output" in _text(view)[-1]
+    view.resize(columns - 4, 11, CELL)
+    assert "Earlier output" in _text(view)[-1]
+    store.set_outputs(path, "b", last.outputs, 1, source=last.source)  # an identical new result
+    view.poll()
+    assert view.opened
+    assert "Earlier output" not in _text(view)[-1]
+
+
+def test_a_pinned_plot_is_not_called_earlier_output(path: Path) -> None:
+    _save(path, _code("a"), _plot("b", _png()))
+    _mark_skipped(path)
+    view = _open(path, 94)
+    _press(view, "G", "z", "p")
+    assert "Earlier output" in _text(view)[-1]
+    _press(view, " ")
+    assert "Earlier output" not in _text(view)[-1]
+
+
+def test_a_mark_keeps_the_place_and_shows_after_reopening(path: Path) -> None:
+    _save(path, _code("a"), _printed("b", "result"), _code("c", 30))
+    view = _open(path)
+    _press(view, "j")
+    _mark_skipped(path)
+    view.poll()
+    assert view.selected == "b"
+    for shown in (view, _open(path)):
+        text = _text(shown)
+        at = next(i for i, line in enumerate(text) if line.endswith("result"))
+        assert text[at - 1].endswith("Earlier output · run stopped at cell 1")

@@ -834,3 +834,21 @@ def test_show_selected_marks_nothing_if_the_pane_counts_other_plots(
     """With the first, both count three, but the second of them is not the same one."""
     count = sum(png != NO_SIZE for png in outputs)
     assert marked(zoomed(path, pane, *outputs, zoom=PlotMark.of(RED, 2, count))) == []
+
+
+def test_show_warns_above_results_that_a_failed_batch_skipped(path: Path, pane: Publisher) -> None:
+    for source in ("print(1)", "print(2)", "print(3)"):
+        store.add_cell(path, source)
+    assert zoshyt("run", path, "--all")[0] == 0
+    store.edit_cell(path, 2, "1 / 0")
+    assert zoshyt("run", path, "--all")[0] == 1
+    pane.set(store.load(path).cells[2].id)
+    skipped = "[3] code\nprint(3)\n--- output\nEarlier output · run stopped at cell 2\n3\n"
+    everything = zoshyt("show", path)[1]
+    assert everything.endswith(f"\n\n{skipped}")
+    assert everything.count("Earlier output") == 1
+    assert zoshyt("show", path, "3")[1] == skipped
+    assert zoshyt("show", path, "--selected")[1] == skipped
+
+    zoshyt("run", path, "3")
+    assert "Earlier output" not in zoshyt("show", path)[1]

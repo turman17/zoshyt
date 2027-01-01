@@ -59,7 +59,7 @@ Zoshyt (зошит, "notebook") is a terminal notebook pane that sits beside a c
 - Conventional Commits, no AI attribution.
 - Test first. Kernel behaviour is tested on a real kernel, not a mock.
 - Image or layout changes are also checked by eye in a Herdr pane, including scroll and resize.
-- Claude builds, Codex cross-reviews (`docs/agents.md`).
+- Claude builds, Antigravity cross-reviews (`docs/agents.md`).
 
 ## Rules
 - The `.ipynb` file is the source of truth: write it atomically and keep it valid for JupyterLab.

@@ -10,7 +10,7 @@ herdr: yes              # yes | no
 | top | claude · opus · medium (high for plan/review) | subscription |
 | mid | claude · sonnet · low | subscription |
 | cheap | claude · haiku | subscription |
-| cross-review | codex · gpt-6.2-sol · high | subscription |
+| cross-review | antigravity · Gemini 4 Hydrogen · high | subscription |
 
 ## Project
 stack: Python, uv, Jupyter kernel and notebook libraries
